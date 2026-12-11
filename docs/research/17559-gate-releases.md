@@ -38,6 +38,11 @@ repeat affected acceptance and package/test/sync the matching final artifacts.
 The earlier test AppImage does not itself close the gate or qualify a stable
 finished-gate release.
 
+Publish the accepted HDD AppImage and matching `source.zip` as Afterdark's
+first stable GitHub release. Use that exact published AppImage for the
+[performance and system-resource pass](17559-roadmap.md#next-phase-after-the-stable-hdd-release)
+before starting Live feature work.
+
 ## Upstream review at each gate
 
 The [upstream integration policy](17559-upstream-integration-policy.md) governs
@@ -85,8 +90,10 @@ it does not substitute for final gate acceptance.
   justified deviations. Pin compiler, dependencies, submodules, configuration,
   patches, source archive and packaging-tool identities.
 - Budget packaging scratch space and the finished artifact before starting.
-  Preserve the absolute **20 GiB free-space floor**. Retain the diagnostic
-  executable; package/strip its staged copy without silently replacing it.
+  Keep local release work on the internal drive and preserve the absolute
+  **20 GiB free-space floor**. Retain the diagnostic executable and strip
+  only its staged copy. Historical build outputs may be compressed after
+  verifying that decompression reproduces their recorded checksums.
 - Launch the finished AppImage itself with isolated fresh and copied state.
   Verify the delivered payload's identity, library resolution, startup,
   configuration and the gate's relevant behavior. Native-ELF test results alone

@@ -140,7 +140,9 @@
 #include <wx/hyperlink.h>
 #include <wx/menu.h>
 #include <wx/msgdlg.h>
+#include <wx/log.h>
 #include <wx/mstream.h>
+#include <wx/wfstream.h>
 #include <wx/panel.h>
 #include <wx/progdlg.h>
 #include <wx/settings.h>
@@ -934,6 +936,7 @@ void EmulatorWindow::PublishLibraryTitles(bool schedule_scan) {
         variant.available = variant.metadata_valid = false;
         variant.presentation = {};
         variant.icon_path.clear();
+        variant.embedded_artwork.reset();
       }
       if (variant.icon_path.empty() && variant.metadata_valid &&
           entry.paths.size() == 1) {
@@ -1453,6 +1456,12 @@ bool EmulatorWindow::Initialize() {
           MenuItem::Type::kString, _("Add read-only files..."),
           [this] { AddMediaReference(false); }));
       media_menu->AddChild(WxMenuItem::Create(
+          MenuItem::Type::kString, _("Copy media folder..."),
+          [this] { AddMediaReference(true, true); }));
+      media_menu->AddChild(WxMenuItem::Create(
+          MenuItem::Type::kString, _("Copy media files..."),
+          [this] { AddMediaReference(false, true); }));
+      media_menu->AddChild(WxMenuItem::Create(
           MenuItem::Type::kString, _("Manage saved sources..."),
           [this] { ManageMediaReferences(); }));
       file_menu->AddChild(std::move(media_menu));
@@ -1545,7 +1554,26 @@ bool EmulatorWindow::Initialize() {
                              std::bind(&EmulatorWindow::InstallContent, this)));
       tools_menu->AddChild(WxMenuItem::Create(
           MenuItem::Type::kString, _("Install System Files..."),
-          std::bind(&EmulatorWindow::InstallSystemFiles, this)));
+          std::bind(&EmulatorWindow::InstallSystemFiles, this, false)));
+#if wxUSE_WEBREQUEST && !XE_PLATFORM_WIN32
+      // The managed download stage requires the POSIX storage backend.
+      tools_menu->AddChild(WxMenuItem::Create(
+          MenuItem::Type::kString, _("Download and Install System Files..."),
+          std::bind(&EmulatorWindow::InstallSystemFiles, this, true)));
+      auto updates = WxMenuItem::Create(MenuItem::Type::kPopup,
+                                        _("Download Console Updates"));
+      const auto append = [&](const wxString &label, ui::ContentUpdate update) {
+        updates->AddChild(
+            WxMenuItem::Create(MenuItem::Type::kString, label, [this, update] {
+              InstallDownloadedContentUpdate(update);
+            }));
+      };
+      append(_("Optional Media Update..."), ui::ContentUpdate::kOptionalMedia);
+      append(_("XNA Launcher 4.0 Update..."), ui::ContentUpdate::kXnaLauncher);
+      append(_("XNA Creators Club TU2..."),
+             ui::ContentUpdate::kXnaCreatorsClub);
+      tools_menu->AddChild(std::move(updates));
+#endif
     }
     tools_menu_ = tools_menu.get();
     main_menu->AddChild(std::move(tools_menu));
@@ -2388,7 +2416,7 @@ bool EmulatorWindow::DashboardIsHome() const {
          std::filesystem::exists(GetInstalledDashboardPath(), ec);
 }
 
-void EmulatorWindow::AddMediaReference(bool folder) {
+void EmulatorWindow::AddMediaReference(bool folder, bool managed_copy) {
   if (!emulator_initialized_) {
     return;
   }
@@ -2408,8 +2436,13 @@ void EmulatorWindow::AddMediaReference(bool folder) {
   picker->set_type(folder ? ui::FilePicker::Type::kDirectory
                           : ui::FilePicker::Type::kFile);
   picker->set_multi_selection(!folder);
-  picker->set_title(folder ? "Select a read-only media folder"
-                           : "Select read-only media files");
+  if (managed_copy) {
+    picker->set_title(folder ? "Select a media folder to copy"
+                             : "Select media files to copy");
+  } else {
+    picker->set_title(folder ? "Select a read-only media folder"
+                             : "Select read-only media files");
+  }
   if (!picker->Show(window_.get()) || emulator_->LifecycleClosing()) {
     return;
   }
@@ -2417,8 +2450,90 @@ void EmulatorWindow::AddMediaReference(bool folder) {
   if (paths.empty()) {
     return;
   }
-  const auto result = kernel->xam_state()->content_manager()->AddMediaReference(
-      paths, folder, *kernel->file_system());
+  auto* manager = kernel->xam_state()->content_manager();
+  auto& fs = *kernel->file_system();
+  if (managed_copy) {
+    auto* wx_window = dynamic_cast<ui::WxWindow*>(window_.get());
+    wxDialog copying(wx_window ? wx_window->frame() : nullptr, wxID_ANY,
+                     _("Copy Media"));
+    auto* layout = new wxBoxSizer(wxVERTICAL);
+    auto* status = new wxStaticText(&copying, wxID_ANY, _("Copying selected media…"));
+    auto* cancel_button = new wxButton(&copying, wxID_CANCEL, _("Cancel"));
+    layout->Add(status, 0, wxEXPAND | wxALL, 12);
+    layout->Add(cancel_button, 0, wxALIGN_RIGHT | wxALL, 12);
+    copying.SetSizerAndFit(layout);
+    copying.CentreOnParent();
+    std::atomic<bool> canceled{false};
+    xe::kernel::xam::ContentManager::MediaReferenceResult result;
+    auto complete = std::make_unique<wxThreadEvent>(wxEVT_THREAD);
+    std::thread worker;
+    const auto cancel = [&] {
+      canceled.store(true, std::memory_order_release);
+      status->SetLabel(_("Finishing cancellation…"));
+      cancel_button->Disable();
+    };
+    copying.Bind(wxEVT_BUTTON, [&](wxCommandEvent&) { cancel(); }, wxID_CANCEL);
+    copying.Bind(wxEVT_CLOSE_WINDOW, [&](wxCloseEvent& event) {
+      cancel();
+      if (event.CanVeto()) {
+        event.Veto();
+      } else if (copying.IsModal()) {
+        copying.EndModal(wxID_CANCEL);
+      }
+    });
+    copying.Bind(wxEVT_THREAD, [&](wxThreadEvent&) {
+      if (copying.IsModal()) {
+        copying.EndModal(wxID_OK);
+      }
+    });
+    copying.Bind(wxEVT_SHOW, [&](wxShowEvent& event) {
+      if (event.IsShown() && complete) {
+        try {
+          worker = std::thread([&, completion = std::move(complete)]() mutable {
+            result = manager->AddMediaCopy(paths, folder, fs, &canceled);
+            wxQueueEvent(&copying, completion.release());
+          });
+        } catch (const std::system_error& error) {
+          result.error = error.code();
+          copying.CallAfter([&] {
+            if (copying.IsModal()) {
+              copying.EndModal(wxID_CANCEL);
+            }
+          });
+        }
+      }
+      event.Skip();
+    });
+    copying.ShowModal();
+    canceled.store(true, std::memory_order_release);
+    // The real lifecycle Producer above and this window outlive the worker.
+    // A queued completion owns no emulator data and cannot outlive this dialog.
+    if (worker.joinable()) {
+      worker.join();
+    }
+    if (emulator_->LifecycleClosing()) {
+      return;
+    }
+    if (result.active) {
+      ShowWindowMessage(window_.get(), _("Media Sources"),
+                        _("The copy is available as a read-only media source."),
+                        wxICON_INFORMATION);
+    } else if (result.error) {
+      if (result.error == std::errc::operation_canceled && !result.persisted) {
+        return;
+      }
+      ShowWindowMessage(
+          window_.get(), _("Media Sources"),
+          (result.pending && result.durable
+               ? _("Copy recovery is pending. ")
+               : (result.durable ? _("The copy was saved but is not active. ")
+                                 : _("The copy did not finish. "))) +
+              wxString::FromUTF8(result.error.message()),
+          wxICON_WARNING);
+    }
+    return;
+  }
+  const auto result = manager->AddMediaReference(paths, folder, fs);
   if (result.error) {
     ShowWindowMessage(
         window_.get(), _("Media Sources"),
@@ -2462,6 +2577,9 @@ void EmulatorWindow::ManageMediaReferences() {
   wxArrayString choices;
   for (const auto& row : rows) {
     auto label = wxString::FromUTF8(row.name);
+    if (row.managed_copy) {
+      label += _(" (copy)");
+    }
     if (!row.active) {
       label += _(" (inactive)");
     }
@@ -2470,7 +2588,7 @@ void EmulatorWindow::ManageMediaReferences() {
   auto* wx_window = dynamic_cast<ui::WxWindow*>(window_.get());
   wxSingleChoiceDialog dialog(
       wx_window ? wx_window->frame() : nullptr,
-      _("Choose a saved reference to remove. Original files are kept."),
+      _("Choose a media source to remove. Original files are kept."),
       _("Media Sources"), choices);
   if (dialog.ShowModal() != wxID_OK || emulator_->LifecycleClosing()) {
     return;
@@ -2479,14 +2597,18 @@ void EmulatorWindow::ManageMediaReferences() {
   if (selected < 0 || size_t(selected) >= rows.size()) {
     return;
   }
-  const auto result = manager->RemoveMediaReference(rows[size_t(selected)].id,
-                                                    *kernel->file_system());
+  const auto& chosen = rows[size_t(selected)];
+  auto& fs = *kernel->file_system();
+  const auto result = chosen.managed_copy
+      ? manager->RemoveMediaCopy(chosen.id, fs)
+      : manager->RemoveMediaReference(chosen.id, fs);
   if (result.error) {
     ShowWindowMessage(
         window_.get(), _("Media Sources"),
-        (result.removed ? _("The saved reference was removed, but its source "
-                            "could not be withdrawn: ")
-                        : _("The reference could not be removed: ")) +
+        (result.pending && result.durable
+             ? _("Copy removal is pending. ")
+             : (result.removed ? _("The source was removed with an incomplete operation. ")
+                               : _("The source could not be removed. "))) +
             wxString::FromUTF8(result.error.message()),
         wxICON_WARNING);
   }
@@ -2933,11 +3055,21 @@ void EmulatorWindow::InstallContent() {
 bool EmulatorWindow::InstallContentPackages(
     const std::vector<std::filesystem::path>& paths,
     const std::optional<ContentInstallTarget>& target) {
+  return InstallContentPackagesImpl(paths, target, {}) ==
+         ContentInstallOutcome::kInstalled;
+}
+
+EmulatorWindow::ContentInstallOutcome EmulatorWindow::InstallContentPackagesImpl(
+    const std::vector<std::filesystem::path>& paths,
+    const std::optional<ContentInstallTarget>& target,
+    filesystem::RetainedFileInput retained) {
+  if (!emulator_ || paths.empty() || (retained.file && paths.size() != 1)) {
+    return ContentInstallOutcome::kFailed;
+  }
   auto producer = emulator_->AdmitLifecyclePreparation();
   if (!producer) {
-    return false;
+    return ContentInstallOutcome::kCancelled;
   }
-  if (paths.empty() || !emulator_) { return false; }
   std::error_code admission_error;
   auto operation = emulator_->TryBeginHostContentImport(admission_error);
   if (!operation) {
@@ -2945,7 +3077,7 @@ bool EmulatorWindow::InstallContentPackages(
         _("Content installation is unavailable while a title or another "
           "storage operation is active. Stop the title and try again."),
         wxICON_INFORMATION);
-    return false;
+    return ContentInstallOutcome::kFailed;
   }
   // One thread-neutral idle admission owns every prepared input/destination.
   // UI rows contain presentation bytes and numeric job IDs only.
@@ -2967,15 +3099,19 @@ bool EmulatorWindow::InstallContentPackages(
     std::thread thread;
     ~JoinedWorker() { if (thread.joinable()) { thread.join(); } }
   } worker;
-  dialog.StartWhenShown([&worker, entries, target, weak_operation] {
+  dialog.StartWhenShown([&worker, &retained, entries, target, weak_operation] {
     const auto operation = weak_operation.lock();
     if (!operation) { return; }
-    auto install = [entries, target, operation] {
+    auto install = [entries, target, operation,
+                    input = std::move(retained)]() mutable {
       for (auto& entry : *entries) {
         try {
           // The backend validates the SAME opened header used for the job;
           // neither title/type/version checks nor path reconstruction live UI-side.
-          if (XFAILED(operation->Prepare(entry.path_, entry, target))) { continue; }
+          if (XFAILED(operation->Prepare(entry.path_, entry, target,
+                                         std::move(input)))) {
+            continue;
+          }
           operation->Install(entry);
         } catch (const std::exception& error) {
           std::lock_guard lock(*entry.mutex_);
@@ -3004,13 +3140,84 @@ bool EmulatorWindow::InstallContentPackages(
   if (worker.thread.joinable()) { worker.thread.join(); }
   operation.reset();  // Dispose prepared native owners before another action.
   if (alive->load() && game_list_panel_) { game_list_panel_->RefreshContent(); }
-  return std::any_of(entries->begin(), entries->end(), [](const auto& entry) {
+  bool failed = false;
+  for (const auto& entry : *entries) {
     std::lock_guard lock(*entry.mutex_);
-    return entry.installation_state_ == Emulator::InstallState::installed;
-  });
+    if (entry.installation_state_ == Emulator::InstallState::installed) {
+      return ContentInstallOutcome::kInstalled;
+    }
+    failed |= entry.installation_state_ == Emulator::InstallState::failed &&
+              entry.installation_result_ != X_STATUS_CANCELLED;
+  }
+  return failed ? ContentInstallOutcome::kFailed
+                : ContentInstallOutcome::kCancelled;
 }
 
-void EmulatorWindow::InstallSystemFiles() {
+void EmulatorWindow::InstallDownloadedContentUpdate(ui::ContentUpdate update) {
+  auto producer = emulator_->AdmitLifecyclePreparation();
+  if (!producer) {
+    return;
+  }
+  if (target_pending_launch_ || emulator_->is_title_open()) {
+    ShowWindowMessage(window_.get(), _("Download Xbox 360 Update"),
+                      _("Close the running title before installing an update."),
+                      wxICON_INFORMATION);
+    return;
+  }
+  auto *wx_window = dynamic_cast<ui::WxWindow *>(window_.get());
+  auto *parent = wx_window ? wx_window->frame() : nullptr;
+  using Result = ui::UpdateDownloadResult;
+  const auto result = ui::WithContentUpdate(
+      parent, emulator_->system_files_path(), update,
+      [&](const std::filesystem::path& package,
+          filesystem::RetainedFileInput retained, uint32_t title,
+          XContentType type, uint32_t version) {
+        if (emulator_->LifecycleClosing()) {
+          return Result::kCancelled;
+        }
+        ContentInstallTarget target;
+        target.title_id = title;
+        target.content_types = {type};
+        if (version) {
+          target.expected_title_version = version;
+        }
+        const auto installed =
+            InstallContentPackagesImpl({package}, target, std::move(retained));
+        if (installed == ContentInstallOutcome::kInstalled) {
+          return Result::kSuccess;
+        }
+        return installed == ContentInstallOutcome::kCancelled
+                   ? Result::kCancelled
+                   : Result::kInstallFailed;
+      });
+
+  wxString error;
+  switch (result) {
+  case Result::kSuccess:
+  case Result::kCancelled:
+  case Result::kInstallFailed:
+    return;
+  case Result::kUnavailable:
+    error = _("Couldn't download the update from Digiex. You can use "
+              "Install Content with the package from a local copy.");
+    break;
+  case Result::kVerificationFailed:
+    error = _("The downloaded archive didn't match the verified update.");
+    break;
+  case Result::kInsufficientSpace:
+    error = _("There isn't enough space to download and stage the update.");
+    break;
+  case Result::kWriteFailed:
+    error = _("Couldn't write the temporary update files.");
+    break;
+  }
+  if (!emulator_->LifecycleClosing()) {
+    ShowWindowMessage(window_.get(), _("Download Xbox 360 Update"), error,
+                      wxICON_ERROR);
+  }
+}
+
+void EmulatorWindow::InstallSystemFiles(bool download_official) {
   auto producer = emulator_->AdmitLifecyclePreparation();
   if (!producer) {
     return;
@@ -3029,40 +3236,55 @@ void EmulatorWindow::InstallSystemFiles() {
         wxICON_INFORMATION);
     return;
   }
-  auto file_picker = xe::ui::FilePicker::Create();
-  file_picker->set_mode(ui::FilePicker::Mode::kOpen);
-  file_picker->set_type(ui::FilePicker::Type::kFile);
-  file_picker->set_title(_("Select a USB System Update").utf8_string());
-  file_picker->set_extensions({
-      {"Zip Archives (*.zip)", "*.zip"},
-      {"All Files", "*"},
-  });
-  if (!file_picker->Show(window_.get()) ||
-      file_picker->selected_files().empty()) {
-    return;
-  }
-  const auto zip_path = file_picker->selected_files().front();
-
   auto* wx_window = dynamic_cast<ui::WxWindow*>(window_.get());
-  ui::SystemFilesInstallOptions options;
-  const auto install = [this, wx_window, &zip_path, &options] {
-    wxProgressDialog progress(_("Install System Files"),
-                              _("Installing the system files..."), 100,
-                              wx_window ? wx_window->frame() : nullptr,
-                              wxPD_APP_MODAL | wxPD_CAN_ABORT | wxPD_AUTO_HIDE);
-    return ui::InstallSystemFiles(
-        zip_path, emulator_->system_files_path(),
-        [&progress](size_t done, size_t total) {
-          return progress.Update(int(done * 100 / total));
-        },
-        options);
-  };
-  auto result = install();
-  if (result == ui::SystemFilesResult::kMissingBaseFont) {
+  auto* parent = wx_window ? wx_window->frame() : nullptr;
+  auto result = ui::SystemFilesResult::kCancelled;
+  const auto install = [&](wxInputStream& zip,
+                           const std::function<bool()>& verify_archive) {
+    if (emulator_->LifecycleClosing()) {
+      return ui::SystemFilesResult::kCancelled;
+    }
+    ui::SystemFilesInstallOptions options;
+    options.verify_archive = verify_archive;
+    const auto install_with_options = [&] {
+      wxProgressDialog progress(
+          _("Install System Files"), _("Installing the system files..."), 100,
+          parent, wxPD_APP_MODAL | wxPD_CAN_ABORT | wxPD_AUTO_HIDE);
+      return ui::InstallSystemFiles(
+          zip, emulator_->system_files_path(),
+          [&progress](size_t done, size_t total) {
+            return progress.Update(int(done * 100 / total));
+          },
+          options);
+    };
+    result = install_with_options();
+    if (result != ui::SystemFilesResult::kMissingBaseFont) {
+      return result;
+    }
+    if (download_official) {
+      const auto font_download = ui::WithDownloadedSystemBaseFont(
+          parent, emulator_->system_files_path(),
+          [&](std::span<const uint8_t> font) {
+            if (emulator_->LifecycleClosing()) {
+              return ui::SystemFilesResult::kCancelled;
+            }
+            options.downloaded_base_font = font;
+            result = install_with_options();
+            options.downloaded_base_font = {};
+            return result;
+          });
+      if (font_download == ui::UpdateDownloadResult::kCancelled ||
+          emulator_->LifecycleClosing()) {
+        result = ui::SystemFilesResult::kCancelled;
+      }
+      if (result != ui::SystemFilesResult::kMissingBaseFont) {
+        return result;
+      }
+    }
     ShowWindowMessage(
         window_.get(), _("Install System Files"),
-        _("This update contains a font patch. Select a compatible base .xtt "
-          "file from your own system files to continue."),
+        _("This update includes a patch for XenonJKLatin.xtt. Select the "
+          "compatible base XenonJKLatin.xtt from your system files."),
         wxICON_INFORMATION);
     auto font_picker = xe::ui::FilePicker::Create();
     font_picker->set_mode(ui::FilePicker::Mode::kOpen);
@@ -3073,12 +3295,63 @@ void EmulatorWindow::InstallSystemFiles() {
         {"System Fonts (*.xtt)", "*.xtt"},
         {"All Files", "*"},
     });
-    if (!font_picker->Show(window_.get()) ||
+    if (!font_picker->Show(window_.get()) || emulator_->LifecycleClosing() ||
         font_picker->selected_files().empty()) {
       result = ui::SystemFilesResult::kCancelled;
     } else {
       options.base_font = font_picker->selected_files().front();
-      result = install();
+      result = install_with_options();
+    }
+    return result;
+  };
+  if (download_official) {
+    using DownloadResult = ui::UpdateDownloadResult;
+    const auto download = ui::WithOfficialSystemUpdate(
+        parent, emulator_->system_files_path(), install);
+    wxString error;
+    switch (download) {
+      case DownloadResult::kSuccess:
+      case DownloadResult::kCancelled:
+      case DownloadResult::kInstallFailed:
+        break;
+      case DownloadResult::kUnavailable:
+        error =
+            _("Couldn't download the update from Microsoft. You can use "
+              "Install System Files with a local ZIP.");
+        break;
+      case DownloadResult::kVerificationFailed:
+        error =
+            _("The downloaded file didn't match the verified Xbox 360 "
+              "2.0.17559.0 update.");
+        break;
+      case DownloadResult::kInsufficientSpace:
+        error =
+            _("There isn't enough space to download and stage the system "
+              "update.");
+        break;
+      case DownloadResult::kWriteFailed:
+        error = _("Couldn't write the temporary system update file.");
+        break;
+    }
+    if (!error.empty() && !emulator_->LifecycleClosing()) {
+      ShowWindowMessage(window_.get(), _("Download Xbox 360 System Update"),
+                        error, wxICON_ERROR);
+    }
+  } else {
+    auto file_picker = xe::ui::FilePicker::Create();
+    file_picker->set_mode(ui::FilePicker::Mode::kOpen);
+    file_picker->set_type(ui::FilePicker::Type::kFile);
+    file_picker->set_title(_("Select a USB System Update").utf8_string());
+    file_picker->set_extensions({
+        {"Zip Archives (*.zip)", "*.zip"},
+        {"All Files", "*"},
+    });
+    if (file_picker->Show(window_.get()) &&
+        !file_picker->selected_files().empty()) {
+      const auto filename = file_picker->selected_files().front();
+      wxLogNull no_wx_log;
+      wxFFileInputStream input(wxString::FromUTF8(path_to_utf8(filename)));
+      result = install(input, {});
     }
   }
   if (result == ui::SystemFilesResult::kSuccess &&

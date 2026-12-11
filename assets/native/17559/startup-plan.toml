@@ -456,6 +456,30 @@ arguments = []
 result = "any"
 caller = "original"
 
+# The two stock GamerProfile scenes share FE 0x21008. Each public entry
+# forwards its caller's local slot and owns the native packet and mode.
+[[phase]]
+identity = "native-public-profile-dialogs-original"
+deferred = true
+
+[[phase.call]]
+identity = "native-public-show-gamer-card"
+rva = 0xD40F0
+code_size = 0x98
+code_sha256 = "ecdf53f26eeb177f03e7cc996b90128a638255963b7a2d2398ac3891ee2375bc"
+arguments = [0]
+result = "any"
+caller = "original"
+
+[[phase.call]]
+identity = "native-public-show-edit-profile"
+rva = 0xD4B40
+code_size = 0x9C
+code_sha256 = "6ebcb3053f06253115d1898087b63e4ba8a5df8114e4b93c3c02bc07654362f0"
+arguments = [0]
+result = "any"
+caller = "original"
+
 # HDD gate derived catalog. Original Guide plan above is preserved byte-for-byte.
 # Actual SYSTEM Task source/index roles are admitted only as a complete family.
 [[phase]]
@@ -506,6 +530,33 @@ code_sha256 = "cb6b5ad7303c2e667fbbbd42ad3058c4317feff68bfab4ec2efe2fe3a69f9e9f"
 arguments = [0, 0, 0, 0]
 result = "hresult"
 caller = "system_task"
+
+[[phase.call]]
+identity = "native-public-package-experience-mode"
+rva = 0xF9AC0
+code_size = 0x9C
+code_sha256 = "7b71588db0590502ec69c1b03a91a4d06d67444b0bb1899be2003bed0575cbdf"
+arguments = [0]
+result = "any"
+caller = "original"
+
+[[phase.call]]
+identity = "native-public-png-decode"
+rva = 0xC11C0
+code_size = 0x78
+code_sha256 = "b37a50415459789660693e8b44b1981fa494c84e36046f6c69c6fdb3ede2e471"
+arguments = [0, 0, 0, 0, 0, 0, 0]
+result = "any"
+caller = "original"
+
+[[phase.call]]
+identity = "native-public-png-encode-ex"
+rva = 0xC1140
+code_size = 0x80
+code_sha256 = "b9ecd24857ed03e8f5c2c76925bd7de86a137b1f869213448e18ddf5c553085d"
+arguments = [0, 0, 0, 0, 0, 0, 0, 0]
+result = "any"
+caller = "original"
 
 [[phase.call]]
 identity = "native-public-show-device-selector"
@@ -719,6 +770,25 @@ arguments = [0, 0, 0, 0]
 caller = 'original'
 result = 'any'
 
+
+# Paired 17559 asset reads share the original F2 producer and lifetime.
+[[phase.call]]
+identity = 'native-public-avatar-get-asset-icon'
+rva = 0x84C18
+code_size = 164
+code_sha256 = '86fd4e18c698c59fa88d757f0bbe669d287994d968991f33f96a577513c16f3a'
+arguments = [0, 0, 0, 0, 0]
+caller = 'original'
+result = 'any'
+
+[[phase.call]]
+identity = 'native-public-avatar-get-asset-binary'
+rva = 0x84B70
+code_size = 164
+code_sha256 = '504b4f01bdece1aae167ec004cd53b1ea1ca7c18cc40b460a4d26b2aa89f6052'
+arguments = [0, 0, 0, 0, 0]
+caller = 'original'
+result = 'any'
 
 # Optional paired periodic factory contract. This is an original deferred stop,
 # never a startup call or a successful drain observation. The typed owner must

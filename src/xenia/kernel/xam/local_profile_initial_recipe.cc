@@ -39,6 +39,20 @@ std::error_code CheckPicture(const TileService::OwnedPng& png,uint32_t side) {
       ? std::error_code{} : Error(std::errc::bad_message);
 }
 }  // namespace
+std::optional<XCONTENT_AGGREGATE_DATA> DescribeLooseLocalProfile(
+    const X_XAMACCOUNTINFO& account, uint64_t xuid) {
+  const auto name = xe::string_util::read_u16string_and_swap(
+      account.gamertag, xe::countof(account.gamertag));
+  if (!xuid || !NameValid(name)) { return {}; }
+  XCONTENT_AGGREGATE_DATA descriptor{};
+  descriptor.content_type = XContentType::kProfile;
+  descriptor.title_id = kDashboardID;
+  descriptor.xuid = xuid;
+  descriptor.set_file_name(fmt::format("{:016X}", xuid));
+  descriptor.set_display_name(name);
+  return descriptor;
+}
+
 std::optional<LocalProfileInitialRecipe> BuildInitialLocalProfile(
     const X_XAMACCOUNTINFO& account, uint64_t xuid,
     std::shared_ptr<const vfs::InstalledSystemSource::Snapshot> installed,
@@ -57,9 +71,8 @@ std::optional<LocalProfileInitialRecipe> BuildInitialLocalProfile(
       account.GetSubscriptionTier()!=X_XAMACCOUNTINFO::kSubscriptionTierNone) {
     error=Error(std::errc::operation_not_supported); return {};
   }
-  const auto name=xe::string_util::read_u16string_and_swap(
-      account.gamertag,xe::countof(account.gamertag));
-  if (!NameValid(name)) { error=Error(std::errc::invalid_argument); return {}; }
+  const auto descriptor = DescribeLooseLocalProfile(account, xuid);
+  if (!descriptor) { error=Error(std::errc::invalid_argument); return {}; }
   try {
     const auto presets=StockAvatarPresets::Capture(installed,error);
     if (!presets) { return {}; }
@@ -126,12 +139,7 @@ std::optional<LocalProfileInitialRecipe> BuildInitialLocalProfile(
     }
     LocalProfileInitialRecipe out;
     out.presets=presets; out.preset_index=preset_index;
-    out.descriptor.device_id=0;  // Selected managed source fills actual device.
-    out.descriptor.content_type=XContentType::kProfile;
-    out.descriptor.title_id=kDashboardID;
-    out.descriptor.xuid=xuid;
-    out.descriptor.set_file_name(fmt::format("{:016X}",xuid));
-    out.descriptor.set_display_name(name);
+    out.descriptor = *descriptor;  // CM fills the selected device.
     out.members.push_back({"Account",std::move(account_bytes),false});
     out.members.push_back({"FFFE07D1.gpd",std::move(dashboard_bytes),false});
     out.members.push_back({"tile_64.png",std::move(large.bytes),false});

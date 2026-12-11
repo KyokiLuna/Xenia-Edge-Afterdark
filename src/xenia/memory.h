@@ -39,6 +39,8 @@ namespace kernel {
 class NativeAvatarService;
 class NativeProfileIdentityOwner;
 class NativeMediaService;
+class NativeSystemContent;
+class NativeSystemUiService;
 namespace test { class NativeAvatarServiceTestAccess; }
 }  // namespace kernel
 
@@ -1204,6 +1206,8 @@ class Memory {
   friend class kernel::NativeAvatarService;
   friend class kernel::NativeProfileIdentityOwner;
   friend class kernel::NativeMediaService;
+  friend class kernel::NativeSystemContent;
+  friend class kernel::NativeSystemUiService;
   friend class kernel::test::NativeAvatarServiceTestAccess;
   // Private exact native-avatar ingress only. No foreign allocation is tagged
   // or adopted, and no caller boolean supplies a SYSTEM allocation owner.

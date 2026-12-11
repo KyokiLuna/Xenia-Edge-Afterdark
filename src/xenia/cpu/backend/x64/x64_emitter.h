@@ -434,6 +434,7 @@ class X64Emitter : public Xbyak::CodeGenerator {
   bool synchronize_stack_on_next_instruction_ = false;
   uint64_t feature_flags_ = 0;
   uint32_t current_guest_function_ = 0;
+  uint32_t dash_import_return_offset_ = 0;
   Xbyak::Label* epilog_label_ = nullptr;
 
   hir::Instr* current_instr_ = nullptr;

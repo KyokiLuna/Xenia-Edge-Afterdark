@@ -54,7 +54,9 @@ class NativeProfileIdentityTaskTestAccess final {
     return *born;
   }
   struct ExecutionBorn {Birth birth;uint64_t producer;Frame frame,publication;};
-  static ExecutionBorn ExecutionAllocate(Ledger&,uint32_t,uint32_t=1,uint32_t=0x901159C8,bool=false,uint32_t=3);
+  static ExecutionBorn ExecutionAllocate(Ledger&,uint32_t,uint32_t=1,uint32_t=0x901159C8,bool=false,uint32_t=3,
+      const std::shared_ptr<identity_detail::NativeTaskTerminalReceipt>& = {});
+  static void ExecutionTerminalReceipt();
   static void ExecutionFree(Ledger&,Birth,uint32_t=0x7080F000);
   struct ProfileDataFixture;
   static void ProfileDataReturnLifecycle(bool);
@@ -996,7 +998,8 @@ class NativeProfileIdentityTaskTestAccess final {
     Ledger corrupt(root);const auto live=Allocate(corrupt,101,0x401708D0);(void)live;
     // Adversarial fixture only: force two live rows to test the real lookup's
     // ambiguous outcome. Observation cannot choose/adopt either generation.
-    corrupt.nodes_[1]=corrupt.nodes_[0];corrupt.nodes_[1]->birth.generation+=1000;
+    corrupt.nodes_.push_back(corrupt.nodes_.front());
+    corrupt.nodes_.back()->birth.generation += 1000;
     CHECK_FALSE(corrupt.ObservedTransportSubject(0x401708D0,&seen));CHECK(seen.kind==Kind::kAmbiguous);
     CHECK_FALSE(corrupt.ObservedTransportSubject(0x401708D0));
   }
@@ -1843,7 +1846,8 @@ TEST_CASE("Profile control receipts reject closed deleting and reused Task gener
 
 NativeProfileIdentityTaskTestAccess::ExecutionBorn
 NativeProfileIdentityTaskTestAccess::ExecutionAllocate(Ledger& ledger,uint32_t task,
-    uint32_t argument,uint32_t callback,bool create,uint32_t thread){
+    uint32_t argument,uint32_t callback,bool create,uint32_t thread,
+    const std::shared_ptr<identity_detail::NativeTaskTerminalReceipt>& terminal_receipt){
  auto producer=F(create?0x816BA668u:0x816BA440u,0x7080FA00,0x90109680);
  producer.thread=thread;producer.pcr+=(thread-3)*0x1000;
  const uint32_t output=0x404E0C60;
@@ -1852,7 +1856,7 @@ NativeProfileIdentityTaskTestAccess::ExecutionAllocate(Ledger& ledger,uint32_t t
  auto allocation=F(0x816B9A18,producer.sp-(create?0x70u:0x90u),create?0x816BA688u:0x816BA46Cu);
  allocation.thread=producer.thread;allocation.pcr=producer.pcr;
  REQUIRE(ledger.EnterExecutionAllocation(serial,allocation,0,allocation.sp+0x50));
- const auto born=ledger.ReturnExecutionAllocation(serial,allocation,0,task);REQUIRE(born);
+ const auto born=ledger.ReturnExecutionAllocation(serial,allocation,0,task,terminal_receipt);REQUIRE(born);
  auto publication=F(0x816B9BB8,producer.sp-0x90,0x816BA4D8);
  publication.thread=producer.thread;publication.pcr=producer.pcr;
  if(!create){
@@ -2025,6 +2029,52 @@ void NativeProfileIdentityTaskTestAccess::ExecutionRefusalsStayLocal(){
  CHECK_FALSE(ledger.lost());CHECK(ledger.FindLiveTask(made.birth.task));
  ExecutionFree(ledger,made.birth);CHECK(ledger.ExecutionClosed());
 }
+void NativeProfileIdentityTaskTestAccess::ExecutionTerminalReceipt() {
+ using Receipt = identity_detail::NativeTaskTerminalReceipt;
+ constexpr uint32_t task = 0x404E0BF0;
+ Ledger ledger(root);
+ const auto old_receipt = std::shared_ptr<Receipt>(new Receipt());
+ const auto old = ExecutionAllocate(ledger, task, 1, 0x816A2C80, false, 3, old_receipt);
+ CHECK_FALSE(old_receipt->retired());
+ REQUIRE(ledger.ReturnExecutionProducer(old.producer, old.frame, 0));
+ CHECK_FALSE(old_receipt->retired());
+ const auto ordinary_close = F(0x816B7490, 0x7080D000, 0x816A281C);
+ REQUIRE(ledger.EnterClose(ordinary_close, task));
+ REQUIRE(ledger.ReturnClose(ordinary_close, 1));
+ CHECK_FALSE(old_receipt->retired());
+
+ const auto late_nonfinal = F(0x816B7490, 0x7080D080, 0x816A281C);
+ REQUIRE(ledger.EnterClose(late_nonfinal, task));
+ const auto final = F(0x816B7490, 0x7080E000, 0x816B9730);
+ REQUIRE(ledger.EnterClose(final, task));
+ const auto destructor = F(0x816B7D98, final.sp - 0x60, 0x816B74E8);
+ REQUIRE(ledger.EnterDeletingDestructor(destructor, task, 1));
+ {
+  Ledger::NeutralObservation neutral(ledger);
+  CHECK_FALSE(ledger.ReturnClose(final, 0)); // Neither destructor nor free has returned.
+ }
+ CHECK_FALSE(old_receipt->retired());
+ const auto free = F(0x816E6AB0, destructor.sp - 0x70, 0x816B7DC8);
+ REQUIRE(ledger.EnterTaskFree(free, task));
+ REQUIRE(ledger.ReturnTaskFree(free));
+ REQUIRE(ledger.ReturnDeletingDestructor(destructor));
+ CHECK_FALSE(old_receipt->retired());
+ REQUIRE(ledger.ReturnClose(final, 0));
+ CHECK(old_receipt->retired());
+
+ const auto new_receipt = std::shared_ptr<Receipt>(new Receipt());
+ const auto fresh = ExecutionAllocate(ledger, task, 2, 0x816A2C80, false, 5, new_receipt);
+ REQUIRE_FALSE(Ledger::SameBirth(old.birth, fresh.birth));
+ CHECK_FALSE(ledger.FindBirthConst(old.birth.generation)); // Slot reused too.
+ REQUIRE(ledger.ReturnClose(late_nonfinal, 1));
+ CHECK(old_receipt->retired());
+ CHECK_FALSE(new_receipt->retired());
+ REQUIRE(ledger.ReturnExecutionProducer(fresh.producer, fresh.frame, 0));
+ ExecutionFree(ledger, fresh.birth);
+ CHECK(new_receipt->retired());
+ CHECK(ledger.ExecutionClosed());
+}
+
 void NativeProfileIdentityTaskTestAccess::ExecutionCanceledSkipAndMissingReturn(){
  Ledger ledger(root);const auto made=ExecutionAllocate(ledger,0x404E0BF0);
  REQUIRE(ledger.ReturnExecutionProducer(made.producer,made.frame,0));
@@ -2208,6 +2258,10 @@ TEST_CASE("Common Task Modify preserves independent fields and actual loaded cal
 }
 TEST_CASE("Common Task producer and dispatcher retain old births through original free and reuse", "[identity_task][execution][lifetime]"){
  NativeProfileIdentityTaskTestAccess::ExecutionFreeReuseRetainsOldFrames();
+}
+TEST_CASE("Retained neutral Task terminal follows the original close through address reuse",
+          "[identity_task][execution][terminal_receipt]") {
+ NativeProfileIdentityTaskTestAccess::ExecutionTerminalReceipt();
 }
 TEST_CASE("Neutral Task metadata refusals preserve unrelated profile state and pending receipts", "[identity_task][execution][failure]"){
  NativeProfileIdentityTaskTestAccess::ExecutionRefusalsStayLocal();

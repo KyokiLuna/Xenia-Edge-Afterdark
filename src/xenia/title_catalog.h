@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -150,6 +151,10 @@ struct TitleCatalogVariant {
   vfs::TitleResourcesStatus resources_status =
       vfs::TitleResourcesStatus::kNotRequested;
   vfs::TitlePresentationDescriptor presentation;
+  int64_t default_last_played = 0;
+  // Bounded embedded icon from this verified physical variant's scan.
+  // A release-level icon_path cannot establish the same provenance.
+  std::shared_ptr<const std::vector<uint8_t>> embedded_artwork;
 };
 
 struct CatalogVariantName {
@@ -175,13 +180,17 @@ inline std::string CatalogVariantFileName(const TitleCatalogVariant &variant) {
   return result;
 }
 
+inline bool IsCatalogVariantFileName(std::string_view name) {
+  return (name.size() == 20 || name.size() == 36) &&
+         std::toupper(static_cast<unsigned char>(name[0])) == 'X' &&
+         std::toupper(static_cast<unsigned char>(name[1])) == 'L' &&
+         std::toupper(static_cast<unsigned char>(name[2])) == 'I' &&
+         std::toupper(static_cast<unsigned char>(name[3])) == 'B';
+}
+
 inline std::optional<CatalogVariantName>
 ParseCatalogVariantFileName(std::string_view name) {
-  if ((name.size() != 20 && name.size() != 36) ||
-      std::toupper(static_cast<unsigned char>(name[0])) != 'X' ||
-      std::toupper(static_cast<unsigned char>(name[1])) != 'L' ||
-      std::toupper(static_cast<unsigned char>(name[2])) != 'I' ||
-      std::toupper(static_cast<unsigned char>(name[3])) != 'B') {
+  if (!IsCatalogVariantFileName(name)) {
     return std::nullopt;
   }
   auto number = [&](size_t at, size_t count) -> std::optional<uint64_t> {
@@ -223,6 +232,37 @@ inline bool IsSharedXbligHost(uint32_t title_id) {
   return title_id == 0x584E07D1 || title_id == 0x584E07D2;
 }
 
+// The rooted path distinguishes an explicit library launch from the
+// host's optional executable hint, which is allowed to retry default.xex.
+inline constexpr std::string_view kCatalogLaunchModuleRoot = "GAME:\\";
+inline constexpr uint32_t kTitleLaunchPathBytes = 0x104;
+
+inline std::optional<std::string> CatalogLaunchModule(std::string_view name) {
+  if (name.empty()) {
+    return std::string{};
+  }
+  if (name.size() >= kTitleLaunchPathBytes - kCatalogLaunchModuleRoot.size() ||
+      name.find(':') != std::string_view::npos) {
+    return std::nullopt;
+  }
+  std::string result(kCatalogLaunchModuleRoot);
+  while (!name.empty()) {
+    const auto end = name.find_first_of("\\/");
+    const auto component = name.substr(0, end);
+    if (component.empty() || component == "." || component == ".." ||
+        component.find(char{0}) != std::string_view::npos) {
+      return std::nullopt;
+    }
+    result.append(component);
+    if (end == std::string_view::npos) {
+      return result;
+    }
+    result.push_back('\\');
+    name.remove_prefix(end + 1);
+  }
+  return std::nullopt;
+}
+
 inline std::string CatalogFamilyKey(const TitleCatalogVariant &variant) {
   if (!variant.title_id || IsSharedXbligHost(variant.title_id)) {
     // The host's title ID does not identify the independent game it hosts.
@@ -235,18 +275,74 @@ inline std::string CatalogFamilyKey(const TitleCatalogVariant &variant) {
          std::to_string(family);
 }
 
+struct CatalogLaunchOptions {
+  std::vector<size_t> choices;
+  std::optional<size_t> preferred;
+};
+
+inline CatalogLaunchOptions
+ResolveCatalogLaunchOptions(std::span<const TitleCatalogVariant> variants,
+                            std::string_view family) {
+  CatalogLaunchOptions options;
+  std::vector<size_t> full;
+  for (size_t i = 0; i < variants.size(); ++i) {
+    const auto& variant = variants[i];
+    if (!variant.available || !variant.metadata_valid || variant.path.empty() ||
+        CatalogFamilyKey(variant) != family) {
+      continue;
+    }
+    options.choices.push_back(i);
+    if (variant.presentation.entitlement == vfs::TitleEntitlement::kFull) {
+      full.push_back(i);
+    }
+  }
+  if (!full.empty()) {
+    options.choices = std::move(full);
+  }
+  if (options.choices.size() == 1) {
+    options.preferred = options.choices.front();
+    return options;
+  }
+  // The current default of a previously played release is remembered. An
+  // automatic default on an unplayed release and tied timestamps do not
+  // establish a preference across several physical releases.
+  int64_t latest = 0;
+  for (const auto index : options.choices) {
+    const auto stamp = variants[index].default_last_played;
+    if (stamp > latest) {
+      latest = stamp;
+      options.preferred = index;
+    } else if (stamp == latest) {
+      options.preferred.reset();
+    }
+  }
+  return options;
+}
+
+// Keep the physical record type separate from semantic library classification.
+inline XContentType CatalogVariantContentType(const TitleCatalogVariant& variant) {
+  return variant.content_type == XContentType::kInvalid
+             ? XContentType::kXbox360Title
+             : variant.content_type;
+}
+
 inline std::vector<size_t>
-PreferredCatalogVariants(std::span<const TitleCatalogVariant> variants) {
+PreferredCatalogVariants(std::span<const TitleCatalogVariant> variants,
+                         std::optional<XContentType> content_type = std::nullopt) {
   std::vector<size_t> result;
   std::unordered_map<std::string, size_t> groups;
   auto rank = [](const TitleCatalogVariant &variant) {
-    return (variant.available ? 8 : 0) + (variant.metadata_valid ? 4 : 0) +
-           (variant.presentation.entitlement == vfs::TitleEntitlement::kFull
-                ? 2
-                : 0) +
-           (variant.is_default ? 1 : 0);
+    const int priority =
+        (variant.available ? 8 : 0) + (variant.metadata_valid ? 4 : 0) +
+        (variant.presentation.entitlement == vfs::TitleEntitlement::kFull ? 2
+                                                                           : 0) +
+        (variant.is_default ? 1 : 0);
+    return std::pair(priority, variant.default_last_played);
   };
   for (size_t i = 0; i < variants.size(); ++i) {
+    if (content_type && CatalogVariantContentType(variants[i]) != *content_type) {
+      continue;
+    }
     const auto [where, inserted] =
         groups.emplace(CatalogFamilyKey(variants[i]), result.size());
     if (inserted) {

@@ -13,12 +13,18 @@
 #include "third_party/mbedtls/include/mbedtls/sha256.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/base/mutex.h"
+#include "xenia/base/utf8.h"
+#include "xenia/cpu/guest_call_abi.h"
+#include "xenia/cpu/export_resolver.h"
+#include "xenia/emulator.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/thread_state.h"
 #include "xenia/cpu/xex_module.h"
 #include "xenia/kernel/guest_runtime_call_executor.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/native_import_domain.h"
+#include "xenia/kernel/native_media_contract.h"
+#include "xenia/kernel/native_media_service.h"
 #include "xenia/kernel/native_system_allocation_authority.h"
 #include "xenia/kernel/native_system_ui_startup.h"
 #include "xenia/kernel/user_module.h"
@@ -39,11 +45,22 @@ constexpr uint32_t kRequest=0x816A3128, kRequestEx=0x816A31C8,
     kFree=0x816E6AB0,kEnvelopeBytes=0x1C;
 constexpr uint32_t kIdentityServiceProducer=0x81830878,kIdentityServiceAccept=0x818CD588,
     kIdentityServiceComplete=0x816A2588,kIdentityServiceCancel=0x816A26F8;
+constexpr uint32_t kFlashSourceList = NativeXmsgProvenance::kDashImportCaller;
+constexpr uint32_t kFlashSourceListCall = NativeXmsgProvenance::kDashImportInstruction;
+constexpr uint32_t kFlashSourceListBranch = NativeXmsgProvenance::kDashImportInstructionWord;
+constexpr uint32_t kFlashXmsgImport = NativeXmsgProvenance::kDashImportThunk;
+constexpr uint32_t kHostGuestCallReturn = 0xBCBCBCBC;
 constexpr size_t kCaptureLimit=128,kProviderDepthLimit=256;
 constexpr uint32_t kCopyBudgetLimit=1024*1024;
 struct Code {uint32_t address,bytes;const char* hash;};
 // Complete selected original bodies, not guessed callback allowlists. The
 // eight-byte direct Start leaf is its actual tail wrapper, not a new frame.
+using VideoStart = NativeMediaDashVideoStart;
+constexpr uint32_t kVideoPrivateWait = 0x816A2898;
+constexpr Code kVideoStartCode[]={
+ {kVideoPrivateWait,0x90,"ff635319bb88d7c6818d50721d16104ea3cd2349909dbddc457818210d71669b"},
+ {VideoStart::kTlsStore,0x18,"ad7a2b1528e3b330c957f7692054933abcb4f0315a826aef61046cdcb1bbee0d"},
+};
 constexpr Code kCode[]={
  {kIdentityServiceProducer,352,"2d25796d52b308dec369b0f1e2de415d0688950364c1cfc3cbcd042118ab230e"},
  {kIdentityServiceAccept,252,"c8980e538f08e68fb8a1202e4e3b447d01388d885abb38d83dc3e06ecc096361"},
@@ -61,10 +78,81 @@ constexpr Code kCode[]={
  {kCallback,108,"21da95341366e83781ab2e46696f0c04afa43d71ae7c11f91dc8e108d1b1db94"},
  {kFree,96,"cd4506be3ef237ff9fa71650947f227043d3e76d06559fea0ed12f6693a78149"},
 };
+constexpr uint32_t kDashStartCopyReturned = 0x816A2D30;
+constexpr uint32_t kDashStartAppNotFound = 0x816A2F6C;
+constexpr uint32_t kDashStartEventCreated = 0x816A2DA8;
+constexpr uint32_t kDashStartPending = 0x816A2E84;
+constexpr uint32_t kDashStartScheduleReturned = 0x816A2EC8;
+constexpr uint32_t kDashStartWaitReturned = 0x816A2F10;
+constexpr uint32_t kDashStartFailureRefsReleased = 0x816A2F28;
+constexpr uint32_t kDashStartCloseReturned = 0x816A2F4C;
+constexpr uint32_t kDashStartFreeReturned = 0x816A2F68;
+constexpr uint32_t kDashStartRestore = 0x816A2F7C;
+constexpr uint32_t kDashCompletePublished = 0x816A2634;
+constexpr uint32_t kDashCompleteSignalReturned = 0x816A2694;
+constexpr uint32_t kDashCompleteEventReleaseReturned = 0x816A269C;
+constexpr uint32_t kDashCompleteClose = 0x816A26DC;
+constexpr uint32_t kDashCompleteCloseReturned = 0x816A26E0;
+constexpr uint32_t kDashCompleteFreeReturned = 0x816A26E8;
+constexpr uint32_t kTitleStartPendingStored = 0x816A2E88;
+constexpr uint32_t kTitleStartFailureStatusStored = 0x816A2F38;
+constexpr uint32_t kTitleStartFree = 0x816A2F64;
+constexpr uint32_t kTitleCompleteTaskExchange = 0x816A26D0;
+constexpr uint32_t kTitleCompleteFree = 0x816A26E4;
+constexpr uint32_t kTitleWorkerCreate = 0x816B9748;
+constexpr uint32_t kTitleWorkerCreateCall = 0x816B97C0;
+constexpr uint32_t kTitleWorkerCreateReturn = 0x816B97C4;
+constexpr Code kTitleWorkerCreateCode{
+    kTitleWorkerCreate, 324, "72506e54e11ba77d38d3d634f5bc97027478f88a6f76a8891565aa5941e8702b"};
+// The original callback returns to common Task (already instrumented).
+// Other pinned cuts deliberately use the known post-BL return instruction.
+constexpr std::array<NativeXmsgProvenance::InstructionSite,
+    NativeXmsgProvenance::kDashTerminalSiteCount> kDashCuts{{
+ {kStart,kDashStartCopyReturned,0x7C7C1B79},
+ {kStart,kDashStartAppNotFound,0x3F808007},
+ {kStart,kDashStartEventCreated,0x2C030000},
+ {kStart,kDashStartPending,0x917B0000},
+ {kStart,kDashStartScheduleReturned,0x7C7C1B78},
+ {kStart,kDashStartWaitReturned,0x80610078},
+ {kStart,kDashStartFailureRefsReleased,0x2F1C0000},
+ {kStart,kDashStartCloseReturned,0x2F1C0000},
+ {kStart,kDashStartFreeReturned,0x4800000C},
+ {kStart,kDashStartRestore,0x4808A48C},
+ {kIdentityServiceComplete,kDashCompletePublished,0x419A00B4},
+ {kIdentityServiceComplete,kDashCompleteSignalReturned,0x807F0010},
+ {kIdentityServiceComplete,kDashCompleteEventReleaseReturned,0x815F0018},
+ {kIdentityServiceComplete,kDashCompleteClose,0x480154A5},
+ {kIdentityServiceComplete,kDashCompleteCloseReturned,0x7FE3FB78},
+ {kIdentityServiceComplete,kDashCompleteFreeReturned,0x7F03C378},
+ {kStart,VideoStart::kTlsStoreReturned,0x48000010},
+ {kStart,kTitleStartPendingStored,0x483CF44D},
+ {kStart,kTitleStartFailureStatusStored,0x39610060},
+ {kStart,kTitleStartFree,0x48043B4D},
+ {kIdentityServiceComplete,kTitleCompleteTaskExchange,0x7D234B78},
+ {kIdentityServiceComplete,kTitleCompleteFree,0x480443CD},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kRetryContextEmpty,0x419A00C4},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kClaimContext,0x815F0018},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kTakeTask,0x7D3D4B78},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kRestoreContext,0x2B1D0000},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kCancelTask,0x48017E59},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kCancelTask+4,0x2F1B0000},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kWaitTask,0x48017E51},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kWaitTask+4,0x7FA3EB78},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kCloseTask,0x48015369},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kCloseTask+4,0x483CFAA9},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kInitialContextEmpty,0x7F83E378},
+ {kIdentityServiceCancel,NativeMediaTitleReadCancel::kStatusSettled,0x38600000},
+ {kTitleWorkerCreate,kTitleWorkerCreateCall,0x483B8B55},
+ {kTitleWorkerCreate,kTitleWorkerCreateReturn,0x3D608000},
+}};
+
 constexpr std::array<NativeXmsgProvenance::InstructionSite,1> kSites{{
  {kInvoke,0x816A2A1C,0x7D6903A6}
 }};
 std::mutex registry_mutex;
+// An exact live imported record can cross native SYSTEM workers. Keep the
+// common terminal cuts cheap when no such record is owned anywhere.
+std::atomic<size_t> active_dash_imports{0};
 std::map<KernelState*,std::weak_ptr<NativeXmsgProvenance>> registry;
 std::optional<uint32_t> Dword(uint64_t raw) noexcept {
  const auto low=uint32_t(raw);
@@ -117,18 +205,255 @@ bool Hash(std::span<const uint8_t> bytes,const char* expected) {
   if(expected[n*2]!=hex[digest[n]>>4] || expected[n*2+1]!=hex[digest[n]&15])return false;
  return true;
 }
+object_ref<UserModule> CurrentFlashImportTitle(cpu::ppc::PPCContext& c,
+    uint64_t& generation, bool stopping_allowed = false) {
+  auto* kernel = c.kernel_state;
+  auto* thread = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
+  if (!kernel || !thread || thread->kernel_state() != kernel ||
+      thread->native_frame_thread_identity().process_type != X_PROCTYPE_TITLE) return {};
+  auto* emulator = kernel->emulator();
+  if (!emulator || !emulator->OwnsTitleExecution(kernel)) return {};
+  auto title = kernel->GetExecutableModule();
+  const auto active = emulator->title_execution_state().snapshot();
+  if (!title || !title->xex_module() || !title->hmodule_ptr() || !title->load_generation() ||
+      !active.generation || active.hmodule != title->hmodule_ptr() ||
+      (active.phase != TitleExecutionState::Phase::kRunning &&
+       !(stopping_allowed && active.phase == TitleExecutionState::Phase::kStopping))) return {};
+  generation = active.generation;
+  return title;
+}
+
+bool FlashCodeMapped(KernelState& kernel, cpu::XexModule& module, uint32_t at) {
+  xex2_section_type type;
+  return kernel.processor()->LookupModule(at) == &module && module.GetPageSectionType(at, &type) &&
+      type == XEX_SECTION_CODE && module.TranslateCode(at) == kernel.memory()->TranslateVirtual<const uint8_t*>(at);
+}
+
+bool FlashWrapperCodeCurrent(KernelState& kernel, UserModule& title) {
+  std::array<uint8_t, 0x84> bytes;
+  auto& module = *title.xex_module();
+  auto read = global_critical_region::AcquireDirect();
+  if (!FlashCodeMapped(kernel, module, kFlashSourceList) ||
+      !FlashCodeMapped(kernel, module, kFlashSourceList + uint32_t(bytes.size()) - 4) ||
+      !internal::ReadNativeWaitSnapshot(*kernel.memory(), kFlashSourceList, bytes)) return false;
+  return Value(bytes, kFlashSourceListCall - kFlashSourceList) == kFlashSourceListBranch &&
+      Hash(bytes, "49abd47acc0f965fbd300af74d6c15fc6f14db79e2dc4a0433bb0432f723203c");
+}
+
+bool FlashCodeMatches(KernelState& kernel, cpu::XexModule& module, uint32_t address,
+                      std::span<uint8_t> bytes, const char* digest) {
+  for (size_t offset = 0; offset < bytes.size(); offset += 4) {
+    if (!FlashCodeMapped(kernel, module, address + uint32_t(offset))) return false;
+  }
+  for (size_t offset = 0; offset < bytes.size(); offset += 0x100) {
+    const auto chunk = bytes.subspan(offset, std::min<size_t>(0x100, bytes.size() - offset));
+    if (!internal::ReadNativeWaitSnapshot(*kernel.memory(), address + uint32_t(offset),
+                                          chunk)) return false;
+  }
+  return Hash(bytes, digest);
+}
+
+bool FlashTitleReadCodeCurrent(KernelState& kernel, UserModule& title, bool video_owner) {
+  using Owner = NativeXmsgProvenance;
+  auto read = global_critical_region::AcquireDirect();
+  auto& module = *title.xex_module();
+  std::array<uint8_t, 0x2B0> caller{};
+  std::array<uint8_t, 0x18> wrapper{};
+  using Video = NativeMediaDashVideoQuery;
+  const auto caller_start = video_owner ? Video::kPublicRead.function : Owner::kDashTitleReadCaller;
+  const auto call = video_owner ? Video::kPublicRead.instruction : Owner::kDashTitleReadCall;
+  const auto window = std::span(caller).first(video_owner ? 0x1A8 : caller.size());
+  const auto digest = video_owner
+      ? "fccd719e8e0a88c3993f9bf05f23f34f8ccd80ac1cf9214dd7982ebe9e9755e8"
+      : "07bfad255278fc5bcbe08cb2402107d4bdb1f17fd27b6d4ca48d22d5d81f0236";
+  return FlashCodeMatches(kernel, module, caller_start, window, digest) &&
+         FlashCodeMatches(kernel, module, Owner::kDashTitleReadWrapper, wrapper,
+                 "a228384913d72e51acb003e36bef5099108f5105d6660875bb6d05771175a7d2") &&
+         Owner::IsDashTitleReadLink(caller_start, call, Value(window, call - caller_start),
+                                    Owner::kDashTitleReadWrapper) &&
+         Owner::IsDashTitleReadTail(Owner::kDashTitleReadWrapper, Owner::kDashTitleReadTail,
+             Value(wrapper, Owner::kDashTitleReadTail - Owner::kDashTitleReadWrapper),
+             Owner::kDashTitleReadThunk);
+}
+
+bool FlashTitleCancelCodeCurrent(KernelState& kernel, UserModule& title, bool video_owner) {
+  using Owner = NativeXmsgProvenance;
+  auto read = global_critical_region::AcquireDirect();
+  auto& module = *title.xex_module();
+  std::array<uint8_t, 0x108> caller{};
+  std::array<uint8_t, 0x28> wrapper{};
+  using Video = NativeMediaDashVideoQuery;
+  const auto caller_start = video_owner ? Video::kPublicCancel.function : Owner::kDashTitleCancelCaller;
+  const auto call = video_owner ? Video::kPublicCancel.instruction : Owner::kDashTitleCancelCall;
+  const auto window = std::span(caller).first(video_owner ? 0x74 : caller.size());
+  const auto digest = video_owner
+      ? "4fc54af3c1572d74fc9c6f013fa4e3d40ce799294b22454193c8a9dd6a786ac6"
+      : "9836144786710fcc868a111abc0b7334cd0400f6c813394933f66eb07eb96a3a";
+  return FlashCodeMatches(kernel, module, caller_start, window, digest) &&
+         FlashCodeMatches(kernel, module, Owner::kDashTitleCancelWrapper, wrapper,
+             "8bc71469fbe6418481790bd4d56b84e062d705680df93e8feff16aa4113d477b") &&
+         Owner::IsDashTitleCancelCall(caller_start, call, Value(window, call - caller_start),
+                                      Owner::kDashTitleCancelWrapper) &&
+         Owner::IsDashTitleCancelLink(Owner::kDashTitleCancelWrapper, Owner::kDashTitleCancelLink,
+             Value(wrapper, Owner::kDashTitleCancelLink - Owner::kDashTitleCancelWrapper),
+             Owner::kDashTitleCancelThunk);
+}
+
+bool DashTitleMediaStartArguments(Memory& memory, const cpu::ppc::PPCContext& context,
+                                  uint32_t ordinal_sp, uint32_t start_lr,
+                                  const NativeMediaTitleReadRequest& request) {
+  std::array<uint32_t, 6> args{};
+  for (size_t i = 0; i < args.size(); ++i) {
+    const auto word = Dword(context.r[i + 3]);
+    if (!word) return false;
+    args[i] = *word;
+  }
+  if (ordinal_sp < NativeMediaTitleReadOrdinal::kDepth) return false;
+  const auto sp = ordinal_sp - NativeMediaTitleReadOrdinal::kDepth;
+  std::array<uint8_t, 0x28> bytes{};
+  if (!internal::ReadNativeWaitSnapshot(memory, sp + 0x58, bytes)) return false;
+  const std::array<uint32_t, 2> options{Value(bytes, 0), Value(bytes, 4)};
+  return request.MatchesStart(ordinal_sp, start_lr, args, options, std::span(bytes).subspan(8));
+}
+
+std::optional<std::array<uint32_t, 5>> DashVideoArguments(
+    Memory& memory, const cpu::ppc::PPCContext& context, Frame caller,
+    std::span<const uint32_t, 6> args) {
+  if (!VideoStart::Fits(caller.sp, VideoStart::kCallerDepth +
+                                 VideoStart::kPayload + VideoStart::kResultBytes)) return {};
+  std::array<uint8_t, 8> options{};
+  std::array<uint8_t, VideoStart::kPayloadBytes> payload{};
+  const auto descriptor = Dword(context.r[31]);
+  if (!descriptor || !VideoStart::Fits(*descriptor, VideoStart::kDescriptorBytes) ||
+      !internal::ReadNativeWaitSnapshot(memory, caller.sp + VideoStart::kOptions, options) ||
+      !internal::ReadNativeWaitSnapshot(memory, caller.sp + VideoStart::kPayload, payload) ||
+      !VideoStart::MatchesArguments(caller.sp, args,
+          std::array{Value(options, 0), Value(options, 4)})) return {};
+  std::array<uint32_t, 5> words{};
+  for (size_t i = 0; i < words.size(); ++i) words[i] = Value(payload, i * 4);
+  const auto parent_return = Word(memory, caller.sp + VideoStart::kSavedParentLr);
+  const auto filter = Word(memory, caller.sp + VideoStart::kCallerDepth + 0x50);
+  const auto flags = Word(memory, *descriptor + 0x28C);
+  if (!parent_return || !filter || !flags ||
+      !VideoStart::MatchesPayload(caller.sp, *parent_return, *descriptor, *flags,
+                                  *filter, words)) return {};
+  return words;
+}
+
+bool DashImportArguments(cpu::ppc::PPCContext& c, Frame frame) {
+  return frame.sp <= UINT32_MAX - 0x64 && Dword(c.r[3]) == std::optional(0xFAu) &&
+      Dword(c.r[4]) == std::optional(0x7002Bu) && Dword(c.r[5]) == std::optional(0u) &&
+      Dword(c.r[6]) == std::optional(frame.sp + 0x50) && Dword(c.r[7]) == std::optional(0x14u);
+}
+
+bool MappedFlashExtern(KernelState& kernel, UserModule& title,
+                       const cpu::GuestFunction& actual_extern,
+                       uint16_t ordinal = 0x1F7,
+                       uint32_t thunk_address = kFlashXmsgImport) {
+  auto& module = *title.xex_module();
+  const auto* expected = kernel.processor()->export_resolver()->GetExportByOrdinal("xam.xex", ordinal);
+  if (!expected || expected->get_type() != cpu::Export::Type::kFunction ||
+      actual_extern.module() != &module ||
+      actual_extern.behavior() != cpu::Function::Behavior::kExtern || !actual_extern.extern_handler() ||
+      actual_extern.export_data() != expected ||
+      actual_extern.extern_handler() != reinterpret_cast<cpu::GuestFunction::ExternHandler>(
+          expected->function_data.trampoline)) return false;
+  auto read = global_critical_region::AcquireDirect();
+  if (actual_extern.address() != thunk_address ||
+      module.LookupSymbol(thunk_address, false) != &actual_extern ||
+      !FlashCodeMapped(kernel, module, thunk_address) ||
+      !FlashCodeMapped(kernel, module, thunk_address + 12)) return false;
+  const auto& libraries = *module.import_libraries();
+  bool found = false;
+  for (const auto& library : libraries) {
+    if (!utf8::equal_case(library.name, "xam")) continue;
+    for (const auto& entry : library.imports) {
+      if (entry.ordinal != ordinal || entry.thunk_address != thunk_address) continue;
+      if (found) return false;
+      found = true;
+    }
+  }
+  std::array<uint8_t, 16> thunk;
+  return found && internal::ReadNativeWaitSnapshot(*kernel.memory(), thunk_address, thunk) &&
+      Value(thunk, 0) == 0x44000042 && Value(thunk, 4) == 0x4E800020 &&
+      Value(thunk, 8) == 0x60000000 && Value(thunk, 12) == 0x60000000;
+}
 }  // namespace
 
 NativeXmsgProvenance::State::State(Config value):config(std::move(value)),
     kernel(config.catalog->calls()->kernel()),
     root{config.allocation->owner().kernel_epoch,config.domain->id(),config.domain->root().generation}{}
 NativeXmsgProvenance::State::~State() {
- for(const auto& weak:records)if(const auto record=weak.lock())
-  record->CloseAvailability();
+  // The last shared State owner has gone. This is host retirement of
+  // observations, so no notice can establish a native result.
+  TerminalNotices notices;
+  for (const auto& weak : records) {
+    if (const auto record = weak.lock()) CloseAvailability(*record, notices);
+  }
+  DeliverTerminalNotices(std::move(notices));
+}
+
+void NativeXmsgProvenance::State::CloseDispatch(
+    Record& record, TerminalNotices& notices) noexcept {
+  record.facts_available.store(false, std::memory_order_release);
+  if (record.terminal_notice) {
+    record.terminal_notice->next = std::move(notices);
+    notices = std::move(record.terminal_notice);
+  }
+}
+
+void NativeXmsgProvenance::State::CloseAvailability(
+    Record& record, TerminalNotices& notices) noexcept {
+  CloseDispatch(record, notices);
+  record.identity_envelope_available.store(false, std::memory_order_release);
+}
+
+void NativeXmsgProvenance::State::ObserveStartReturn(
+    Record& record, std::optional<uint32_t> status,
+    TerminalNotices& notices) noexcept {
+  record.start_returned = true;
+  // 17559 Start checks the exact Copy return at 816A2D30. A negative
+  // result branches at 816A2D34 to the own-return, before envelope setup or
+  // dispatch. Requiring the exact same returned HRESULT distinguishes this
+  // path from a later provider or scheduling failure.
+  if (status && record.copy_failure_status == status && record.copy_entered &&
+      record.copy_returned && !record.copy_serial && !record.envelope &&
+      !record.inprocess_entered && !record.schedule_entered &&
+      !record.callback_entered) {
+    Invalidate(record, notices);
+  }
+}
+
+void NativeXmsgProvenance::State::DeliverTerminalNotices(
+    TerminalNotices pending) noexcept {
+  while (pending) {
+    auto notice = std::move(pending);
+    pending = std::move(notice->next);
+    try {
+      notice->notify();
+    } catch (...) {
+      // Notification failure has no authority over the native operation.
+    }
+  }
+}
+
+NativeXmsgProvenance::State::TerminalHookExit::~TerminalHookExit() {
+  if (!entered) return;
+  // Keep the original hook's rundown borrow until its own handoff ends.
+  State::DeliverTerminalNotices(std::move(notices));
+  std::lock_guard lock(state.mutex);
+  --state.hooks;
 }
 bool NativeXmsgProvenance::State::CodeCurrent(uint32_t at) const {
-  const auto found=std::find_if(std::begin(kCode),std::end(kCode),[&](const Code& c){return c.address==at;});
-  if(found==std::end(kCode) || !kernel || !config.catalog || !config.domain || !config.domain->active() ||
+  const auto original=std::find_if(std::begin(kCode),std::end(kCode),[&](const Code& c){return c.address==at;});
+  const auto* found = original != std::end(kCode) ? original :
+      at == kTitleWorkerCreate && kDashTitleReadOwnsRetirement ? &kTitleWorkerCreateCode : nullptr;
+  if (!found && kDashTitleReadOwnsRetirement) {
+    const auto video = std::find_if(std::begin(kVideoStartCode), std::end(kVideoStartCode),
+                                    [at](const Code& code) { return code.address == at; });
+    if (video != std::end(kVideoStartCode)) found = video;
+  }
+  if(!found || !kernel || !config.catalog || !config.domain || !config.domain->active() ||
      !config.allocation || !config.allocation->MatchesDomain(config.domain))return false;
   const auto calls=config.catalog->calls();const auto module=calls?calls->module():nullptr;
   if(!module || !module->xex_module() || !module->native_import_ready() ||
@@ -192,24 +517,29 @@ bool NativeXmsgProvenance::State::Execution(const Record& r,const NativeProfileI
 
 std::shared_ptr<const std::vector<uint8_t>> NativeXmsgProvenance::State::ReadCopiedPayload(
     Memory& memory,uint32_t address,uint32_t size) {
- if(size>kCopyBudgetLimit || uint64_t(address)+size>uint64_t(UINT32_MAX)+1)return {};
+ // The largest currently observed request is FE/20001 (0x268); FE/20012
+ // and FE/20016 also exceed the wait-record default. Keep the actual packet
+ // bound independent of the general capture budget.
+ constexpr uint32_t kNativePacketLimit = 0x268;
+ if(size>kNativePacketLimit || uint64_t(address)+size>uint64_t(UINT32_MAX)+1)return {};
  auto bytes=std::make_shared<std::vector<uint8_t>>(size);
- if(size && !internal::ReadNativeWaitSnapshot(memory,address,*bytes))return {};
+ if(size && !internal::ReadNativeWaitSnapshot<kNativePacketLimit>(memory,address,*bytes))return {};
  return bytes; // Owned bytes only: no raw pointer/page/allocator pin escapes.
 }
-void NativeXmsgProvenance::State::Revoke(uint32_t pointer) noexcept {
+void NativeXmsgProvenance::State::Revoke(uint32_t pointer, TerminalNotices& notices) noexcept {
  if(!pointer)return;
  for(const auto& weak:records)if(const auto r=weak.lock();r && !r->released &&
      (pointer==r->envelope || pointer==r->task)){
   // Generic dispatch authority always ends, including on temporary Task
   // free. Only actual envelope free ends an already transferred FC envelope.
   if(pointer==r->envelope)r->identity_envelope_available.store(false,std::memory_order_release);
-  r->revoked=true;r->facts_available.store(false,std::memory_order_release);++r->version;
+  r->revoked=true;CloseDispatch(*r, notices);++r->version;
  }
 }
 bool NativeXmsgProvenance::State::BindCopiedPayload(Record& r,uint64_t expected_version,
     bool success,bool valid,uint32_t envelope,uint32_t copied_argument,
-    std::shared_ptr<const std::vector<uint8_t>> payload) noexcept {
+    std::shared_ptr<const std::vector<uint8_t>> payload, TerminalNotices& notices,
+    std::optional<uint32_t> failure_status) noexcept {
  if(!Live(r) || !r.copy_entered || r.version!=expected_version || r.copy_returned)return false;
  r.copy_returned=true;
  if(!valid || (success && (!envelope || (envelope&3) ||
@@ -217,10 +547,13 @@ bool NativeXmsgProvenance::State::BindCopiedPayload(Record& r,uint64_t expected_
        (!payload || payload->size()!=r.producer.argument_bytes)) ||
      uint64_t(envelope)+kEnvelopeBytes+r.producer.argument_bytes>uint64_t(UINT32_MAX)+1 ||
      copied_argument!=(r.producer.argument?envelope+kEnvelopeBytes:0) ||
-     !next_copy || next_copy==UINT64_MAX))){r.Invalidate();return false;}
+     !next_copy || next_copy==UINT64_MAX))){Invalidate(r, notices);return false;}
  if(success){r.copy_serial=next_copy++;r.envelope=envelope;r.copied_argument=copied_argument;
   r.copied_bytes=std::move(payload);
   if(r.identity_service_metadata_only)r.identity_envelope_available.store(true,std::memory_order_release);
+ } else if (r.producer.app == 0xFB && failure_status &&
+            static_cast<int32_t>(*failure_status) < 0) {
+  r.copy_failure_status = failure_status;
  }
  ++r.version;return true;
 }
@@ -252,6 +585,17 @@ NativeXmsgProvenance::State::AcceptedIdentityServiceEnvelope(const Record& r) co
  return r.accepted_identity_service;
 }
 
+void NativeXmsgProvenance::Capture::Record::CountDashLifetime() noexcept {
+  if((!UsesPrivateWait() && !media_title_start) || dash_lifetime_counted)return;
+  dash_lifetime_counted=true;
+  active_dash_imports.fetch_add(1,std::memory_order_release);
+}
+NativeXmsgProvenance::Capture::Record::~Record() {
+  if(dash_lifetime_counted)active_dash_imports.fetch_sub(1,std::memory_order_release);
+}
+bool NativeXmsgProvenance::HasActiveDashImport() noexcept {
+  return active_dash_imports.load(std::memory_order_acquire)!=0;
+}
 NativeXmsgProvenance::NativeXmsgProvenance(std::shared_ptr<State> state)
     :state_(std::move(state)){}
 std::shared_ptr<NativeXmsgProvenance> NativeXmsgProvenance::Lookup(KernelState* kernel) {
@@ -263,6 +607,9 @@ std::shared_ptr<NativeXmsgProvenance> NativeXmsgProvenance::CreateBeforeWorkers(
     Config config,std::string* error) {
  const auto fail=[&](const char* why)->std::shared_ptr<NativeXmsgProvenance>{if(error)*error=why;return {};};
  if(!config.catalog || !config.domain || !config.allocation)return fail("Missing actual XMsg root owners");
+ if(bool(config.dash_import_dispatch)!=bool(config.dash_import_retire) ||
+    bool(config.dash_video_dispatch)!=bool(config.dash_video_retire))
+  return fail("Dash XMsg ingress and actual terminal owner must be supplied together");
  auto state=std::make_shared<State>(std::move(config));
  if(!state->kernel || !state->root.kernel || !state->root.domain || !state->root.generation)
   return fail("Missing actual XMsg root identity");
@@ -301,6 +648,11 @@ std::optional<NativeXmsgProvenance::Capture> NativeXmsgProvenance::Begin(
  }
  const auto& p=capsule.fields_;
  const bool identity_service=bool(capsule.identity_service_);
+ if(p.indexed_package && (identity_service || p.producer.function!=0x816E8D40 ||
+    p.producer_instruction!=0x816E8D8C || p.wrapper!=kStartWrapper ||
+    p.form!=Form::kDirectStart || p.app!=0xFE || p.message!=0x25002 ||
+    p.argument_bytes!=16 || p.overlap || p.copied_bytes_budget!=16))return {};
+
  if(identity_service && (p.producer.function!=kIdentityServiceProducer || p.wrapper!=kStartWrapper ||
     p.form!=Form::kDirectStart || p.app!=0xFC || p.message!=0x58001 ||
     p.argument_bytes!=0x568 || p.overlap || p.copied_bytes_budget))return {};
@@ -343,6 +695,699 @@ std::optional<NativeXmsgProvenance::Capture> NativeXmsgProvenance::Begin(
  return Capture(std::move(record));
 }catch(...){return {};}
 
+bool NativeXmsgProvenance::State::ImportedWrapperFrame(const Record& r,
+    const cpu::ppc::PPCContext& c, Frame frame, const void* thread) const noexcept {
+  const auto& import = r.imported_start;
+  return r.producer.form == Form::kImportedStart && import && !r.wrapper_entered &&
+         Live(r) && r.producer.root == root && r.producer_thread == thread &&
+         import->context == &c && import->cpu == c.thread_state &&
+         SameThread(frame, import->hle) && import->hle.sp >= cpu::kGuestCallExecuteStackPadding &&
+         frame.sp == import->hle.sp - cpu::kGuestCallExecuteStackPadding &&
+         frame.lr == kHostGuestCallReturn && frame.function == kStartWrapper;
+}
+
+std::unique_ptr<NativeXmsgProvenance::DashImportBranch>
+NativeXmsgProvenance::ObserveDashImportBranch(void* raw,
+    const cpu::GuestFunction& caller, uint32_t instruction, uint32_t word) noexcept try {
+  if (!raw || instruction != kFlashSourceListCall || word != kFlashSourceListBranch ||
+      caller.address() != kFlashSourceList ||
+      global_critical_region::is_held_by_current_thread()) return {};
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  auto* kernel = c.kernel_state;
+  const auto owner = Lookup(kernel);
+  if (!owner) return {};
+  const auto frame = Actual(*kernel, c, kFlashSourceList);
+  if (!frame || !DashImportArguments(c, *frame)) return {};
+  auto* thread = XThread::GetCurrentThread();
+  uint64_t foreground_generation = 0;
+  const auto title = CurrentFlashImportTitle(c, foreground_generation);
+  if (!title || caller.module() != title->xex_module() ||
+      !FlashWrapperCodeCurrent(*kernel, *title)) return {};
+  auto proof = std::unique_ptr<DashImportBranch>(new DashImportBranch);
+  proof->root = owner->state_->root;
+  proof->title = {title->hmodule_ptr(), title->load_generation()};
+  proof->foreground_generation = foreground_generation;
+  proof->branch = *frame;
+  proof->context = &c;
+  proof->thread = thread;
+  proof->cpu = c.thread_state;
+  return proof;
+} catch (...) { return {}; }
+
+std::optional<NativeXmsgProvenance::Capture>
+NativeXmsgProvenance::BindDashImportStart(void* raw, const cpu::GuestFunction& actual_extern,
+    std::unique_ptr<DashImportBranch> proof) noexcept try {
+  if (!raw || !proof || proof->context != raw || actual_extern.address() != kFlashXmsgImport ||
+      global_critical_region::is_held_by_current_thread()) return {};
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(c.kernel_state);
+  if (!owner) return {};
+  auto& s = *owner->state_;
+  struct HookExit {
+    State& state;
+    ~HookExit() { std::lock_guard lock(state.mutex); --state.hooks; }
+  };
+  {
+    std::lock_guard lock(s.mutex);
+    if (s.retired || s.stopping || !s.kernel || proof->root != s.root || s.hooks == SIZE_MAX) return {};
+    ++s.hooks;
+  }
+  HookExit exit{s};
+  const auto frame = Actual(*s.kernel, c, kFlashSourceList);
+  if (!frame || frame->lr != kFlashSourceListCall + 4 || frame->sp != proof->branch.sp ||
+      !SameThread(*frame, proof->branch) || c.thread_state != proof->cpu ||
+      XThread::GetCurrentThread() != proof->thread || !DashImportArguments(c, *frame)) return {};
+  uint64_t foreground_generation = 0;
+  const auto title = CurrentFlashImportTitle(c, foreground_generation);
+  if (!title || foreground_generation != proof->foreground_generation ||
+      Module{title->hmodule_ptr(), title->load_generation()} != proof->title ||
+      !MappedFlashExtern(*s.kernel, *title, actual_extern) || !s.CodeCurrent(kStartWrapper)) return {};
+  auto record = std::make_shared<Capture::Record>();
+  auto& p = record->producer;
+  p.root = s.root;
+  p.producer = *frame;
+  p.producer_instruction = kFlashSourceListCall;
+  p.wrapper = kStartWrapper;
+  p.form = Form::kImportedStart;
+  p.app = 0xFA;
+  p.message = 0x7002B;
+  p.argument = frame->sp + 0x50;
+  p.argument_bytes = 0x14;
+  p.copied_bytes_budget = 0x14;
+  p.public_invocation = {0, proof->title, proof->title, kFlashSourceList,
+                         kFlashSourceListCall, *frame};
+  record->owner = owner->state_;
+  record->producer_thread = proof->thread;
+  record->imported_start = Capture::Record::ImportedStart{
+      &c, c.thread_state, proof->title, foreground_generation, *frame};
+  std::lock_guard lock(s.mutex);
+  s.Prune();
+  if (s.stopping || s.retired || s.records.size() >= kCaptureLimit || !s.next_capture ||
+      s.next_capture == UINT64_MAX) return {};
+  for (const auto& weak : s.records) if (const auto old = weak.lock(); old && s.Live(*old) &&
+      old->producer_thread == record->producer_thread && old->producer.producer == *frame &&
+      old->producer.producer_instruction == kFlashSourceListCall) return {};
+  record->capture = s.next_capture++;
+  p.public_invocation.invocation = record->capture;
+  s.records.push_back(record);
+  // The local strong owner exists until the caller admits or abandons it.
+  // Last-record release also covers exceptions before native Start executes.
+  record->CountDashLifetime();
+  return Capture(std::move(record));
+} catch (...) { return {}; }
+
+bool NativeXmsgProvenance::MatchesDashHostCallReturn(uint64_t base, size_t bytes,
+    uint32_t offset, uint64_t actual) noexcept {
+  return base && offset && offset < bytes && actual >= base && actual - base == offset;
+}
+
+std::unique_ptr<NativeXmsgProvenance::DashImportBranch>
+NativeXmsgProvenance::DashImportFromJitReturn(void* raw,
+    const cpu::GuestFunction& actual_extern, uint64_t host_return) noexcept try {
+  if (!raw || !host_return || global_critical_region::is_held_by_current_thread()) return {};
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  uint64_t foreground_generation = 0;
+  const auto title = CurrentFlashImportTitle(c, foreground_generation);
+  if (!title || actual_extern.address() != kDashImportThunk ||
+      !MappedFlashExtern(*c.kernel_state, *title, actual_extern)) return {};
+  auto* symbol = title->xex_module()->LookupSymbol(kFlashSourceList, false);
+  if (!symbol || symbol->type() != cpu::Symbol::Type::kFunction) return {};
+  const auto& caller = *static_cast<cpu::GuestFunction*>(symbol);
+  // Compare to the one emitted CALL return offset of THIS compiled caller.
+  // Looking up the exact current module symbol also refuses old code-cache
+  // frames after title replacement without scanning the global code map.
+  if (!MatchesDashHostCallReturn(reinterpret_cast<uintptr_t>(caller.machine_code()),
+        caller.machine_code_length(), caller.dash_import_return_offset(), host_return)) return {};
+  // The actual extern's first PPC instruction is sc2. The BL has installed
+  // LR, and the caller's SP and input operands are still the original values.
+  return ObserveDashImportBranch(&c, caller, kFlashSourceListCall, kFlashSourceListBranch);
+} catch (...) { return {}; }
+
+std::optional<NativeXmsgProvenance::DashTitleReadBranch>
+NativeXmsgProvenance::DashTitleReadFromJitReturn(
+    void* raw, const cpu::GuestFunction& actual_extern, uint64_t host_return) noexcept try {
+  if (!raw || !host_return || global_critical_region::is_held_by_current_thread()) return {};
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  uint64_t foreground_generation = 0;
+  const auto title = CurrentFlashImportTitle(context, foreground_generation);
+  if (!title || !MappedFlashExtern(*context.kernel_state, *title, actual_extern,
+                                  0x250, kDashTitleReadThunk)) return {};
+  using Video = NativeMediaDashVideoQuery;
+  const bool video_owner = Dword(context.lr) == Video::kPublicRead.instruction + 4;
+  const auto caller_start = video_owner ? Video::kPublicRead.function : kDashTitleReadCaller;
+  const auto call = video_owner ? Video::kPublicRead.instruction : kDashTitleReadCall;
+  auto& module = *title->xex_module();
+  auto* caller_symbol = module.LookupSymbol(caller_start, false);
+  if (!caller_symbol || caller_symbol->type() != cpu::Symbol::Type::kFunction) return {};
+  const auto& caller = *static_cast<cpu::GuestFunction*>(caller_symbol);
+  if (caller.module() != &module ||
+      !MatchesDashHostCallReturn(reinterpret_cast<uintptr_t>(caller.machine_code()),
+          caller.machine_code_length(), caller.dash_import_return_offset(), host_return) ||
+      !FlashTitleReadCodeCurrent(*context.kernel_state, *title, video_owner)) return {};
+
+  const auto frame = Actual(*context.kernel_state, context, caller_start);
+  if (!frame || frame->lr != call + 4) return {};
+  if (video_owner) {
+    const auto owner = Dword(context.r[29]), handle = Dword(context.r[31]),
+               overlap = Dword(context.r[27]), phase = Dword(context.r[26]),
+               rows = Dword(context.r[24]), count = Dword(context.r[30]),
+               stride = Dword(context.r[28]);
+    if (!owner || !handle || !overlap || !phase || !rows || !count || !stride ||
+        !Video::MatchesOwner(*owner, *handle, *overlap) ||
+        Video::RowBytesForPhase(*phase) != *stride ||
+        Dword(context.r[5]) != rows || Dword(context.r[8]) != overlap) return {};
+    DashTitleReadBranch result{{title->hmodule_ptr(), title->load_generation()},
+        foreground_generation, *frame, *owner, 0, 0, *owner, 0, 0,
+        *stride, {}, true, *phase, *count};
+    // This stock successor is reachable only after consuming the folder
+    // overlap and closing its handle. Save/validate its real parent frame as
+    // well as the already-authenticated public read site.
+    if (*phase == Video::kFilePhase && frame->sp <= UINT32_MAX - 0xA8) {
+      auto read = global_critical_region::AcquireDirect();
+      if (Word(*context.kernel_state->memory(), frame->sp + 0xA8) == 0x922B73FCu) {
+        std::array<uint8_t, 0x230> completion_consumer{};
+        result.consumes_video_folder_result = FlashCodeMatches(*context.kernel_state,
+            module, 0x922B71D0, completion_consumer,
+            "edaec7494c7078a117ac41e157bd1aef5d276bb9093cc6d7a8aee22adec25883");
+      }
+    }
+    for (size_t i = 0; i < result.arguments.size(); ++i) {
+      const auto value = Dword(context.r[i + 3]);
+      if (!value) return {};
+      result.arguments[i] = *value;
+    }
+    return result;
+  }
+  const auto browser = Dword(context.r[31]), index = Dword(context.r[24]),
+             offset = Dword(context.r[23]), record = Dword(context.r[11]),
+             row_count_slot = Dword(context.r[19]), rows_slot = Dword(context.r[21]),
+             row_bytes = Dword(context.r[20]);
+  if (!frame || frame->lr != kDashTitleReadCall + 4 || !browser || !index ||
+      !offset || !record || !row_count_slot || !rows_slot || !row_bytes) return {};
+  DashTitleReadBranch result{{title->hmodule_ptr(), title->load_generation()},
+      foreground_generation, *frame, *browser, *index, *offset, *record,
+      *row_count_slot, *rows_slot, *row_bytes, {}};
+  for (size_t i = 0; i < result.arguments.size(); ++i) {
+    const auto value = Dword(context.r[i + 3]);
+    if (!value) return {};
+    result.arguments[i] = *value;
+  }
+  return result;
+} catch (...) { return {}; }
+
+std::optional<NativeXmsgProvenance::Capture> NativeXmsgProvenance::BeginDashTitleReadStart(
+    void* raw, const DashTitleReadBranch& origin, FrameFact ordinal,
+    const NativeMediaTitleReadRequest& request) noexcept try {
+  if (!raw || global_critical_region::is_held_by_current_thread()) return {};
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(context.kernel_state);
+  if (!owner) return {};
+  auto& s = *owner->state_;
+  struct HookExit {
+    State& state;
+    ~HookExit() { std::lock_guard lock(state.mutex); --state.hooks; }
+  };
+  {
+    std::lock_guard lock(s.mutex);
+    if (s.retired || s.stopping || !s.kernel || s.hooks == SIZE_MAX) return {};
+    ++s.hooks;
+  }
+  HookExit exit{s};
+  using Ordinal = NativeMediaTitleReadOrdinal;
+  const auto frame = Actual(*s.kernel, context, Ordinal::kEntry);
+  uint64_t generation = 0;
+  const auto title = CurrentFlashImportTitle(context, generation);
+  if (!frame || !title || generation != origin.foreground_generation ||
+      ModuleFact{title->hmodule_ptr(), title->load_generation()} != origin.title ||
+      !SameThread(*frame, ordinal) || !SameThread(ordinal, origin.frame) ||
+      ordinal.function != Ordinal::kEntry || ordinal.lr != kHostGuestCallReturn ||
+      origin.frame.sp < cpu::kGuestCallExecuteStackPadding ||
+      ordinal.sp != origin.frame.sp - cpu::kGuestCallExecuteStackPadding ||
+      ordinal.sp < Ordinal::kDepth || frame->sp != ordinal.sp - Ordinal::kDepth ||
+      !s.CodeCurrent(kStart) || !s.CodeCurrent(kCopy) ||
+      !DashTitleMediaStartArguments(*s.kernel->memory(), context, ordinal.sp,
+                                   Ordinal::kStart + 4, request)) return {};
+  const auto xam = s.ModuleAt(Ordinal::kStart);
+  const auto call = origin.video_owner ? NativeMediaDashVideoQuery::kPublicRead.instruction
+                                       : kDashTitleReadCall;
+  const auto caller = s.ModuleAt(call, false);
+  if (!xam || caller != std::optional(origin.title)) return {};
+  auto record = std::make_shared<Capture::Record>();
+  auto& p = record->producer;
+  p.root = s.root;
+  p.public_invocation = {0, *xam, origin.title, Ordinal::kEntry, call, origin.frame};
+  p.producer = *frame;
+  p.producer_instruction = Ordinal::kStart;
+  p.wrapper = kStart;
+  p.form = Form::kMediaTitleStartEx;
+  p.app = kNativeMediaApp;
+  p.message = uint32_t(context.r[4]); // Verified by MatchesStart.
+  p.argument = frame->sp + 0x60;
+  p.argument_bytes = p.copied_bytes_budget = 0x20;
+  p.overlap = request.overlap();
+  record->owner = owner->state_;
+  record->producer_thread = XThread::GetCurrentThread();
+  record->media_title_start = Capture::Record::MediaTitleStart{ordinal.sp, request};
+  record->media_terminal = std::make_unique<Capture::Record::MediaTerminal>();
+  record->CountDashLifetime();
+  std::lock_guard lock(s.mutex);
+  s.Prune();
+  if (s.stopping || s.retired || s.records.size() >= kCaptureLimit || !s.next_capture ||
+      s.next_capture == UINT64_MAX) return {};
+  for (const auto& weak : s.records) {
+    const auto earlier = weak.lock();
+    if (!earlier || earlier->released || !earlier->media_title_start ||
+        earlier->producer.overlap != p.overlap) continue;
+    const auto destination = earlier->dash_read_destination.load(std::memory_order_acquire);
+    if (destination == DashReadDestination::kPublished) continue;
+    // The media reservation separately joins the exact browser and ranges.
+    // Here, accept the consumed folder overlap even if the earlier host
+    // post-store observer has yet to run on its other guest CPU.
+    if (destination == DashReadDestination::kCompleting &&
+        origin.consumes_video_folder_result && earlier->producer.message == kNativeMediaQueryRead &&
+        earlier->producer_thread == record->producer_thread &&
+        earlier->producer.public_invocation.caller_module == origin.title) continue;
+    return {};
+  }
+  record->capture = s.next_capture++;
+  p.public_invocation.invocation = record->capture;
+  s.records.push_back(record);
+  return Capture(std::move(record));
+} catch (...) { return {}; }
+
+void NativeXmsgProvenance::FinishDashTitleReadOrdinal(const Capture& capture,
+    uint32_t result) noexcept try {
+  const auto& record = capture.record_;
+  if (!record || !record->media_title_start || !record->media_terminal) return;
+  const auto state = record->owner.lock();
+  if (!state) return;
+  std::lock_guard lock(state->mutex);
+  if (state->retired || record->released || record->unavailable ||
+      record->media_terminal->original_return) return;
+  record->media_terminal->original_return = result;
+} catch (...) {}
+
+bool NativeXmsgProvenance::CurrentDashTitleReadStart(void* raw,
+    const Capture& capture) noexcept try {
+  if (!raw || !capture.record_) return false;
+  const auto& record = *capture.record_;
+  const auto s = record.owner.lock();
+  if (!s) return false;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  std::lock_guard lock(s->mutex);
+  if (s->retired || !s->kernel || context.kernel_state != s->kernel || !s->Live(record) ||
+      !record.media_title_start || !record.start_entered || record.copy_entered ||
+      record.producer.form != Form::kMediaTitleStartEx ||
+      record.producer_thread != XThread::GetCurrentThread()) return false;
+  const auto frame = Actual(*s->kernel, context, kStart);
+  return frame && *frame == record.start && s->PublicArguments(record, context, true);
+} catch (...) { return false; }
+
+std::optional<NativeXmsgProvenance::DashTitleReadDispatch>
+NativeXmsgProvenance::CurrentDashTitleReadDispatch(void* raw) noexcept try {
+  if (!raw) return {};
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(context.kernel_state);
+  if (!owner) return {};
+  auto& s = *owner->state_;
+  std::shared_ptr<Capture::Record> record;
+  {
+    std::lock_guard lock(s.mutex);
+    if (s.retired || !s.kernel || s.kernel != context.kernel_state) return {};
+    const auto frame = Actual(*s.kernel, context, kInvoke);
+    const auto* provider = frame ? s.Innermost(*frame, XThread::GetCurrentThread()) : nullptr;
+    if (!provider || provider->message != NativeMediaTitleReadProvider::kQueuedControl) return {};
+    record = provider->record.lock();
+    if (!record || !record->media_title_start) return {};
+  }
+  Capture capture(std::move(record));
+  return DashTitleReadDispatch{capture, CurrentDispatch(raw, capture)};
+} catch (...) { return {}; }
+
+std::optional<NativeXmsgProvenance::DashTitleCancelEntryFact>&
+NativeXmsgProvenance::DashTitleCancelEntryCell() noexcept {
+  // The fixed wrapper executes no intervening guest call between its actual
+  // entry and its nested 1F8 BL. The slot owns no guest resource and cannot
+  // keep a replaced context alive. Every witnessed wrapper entry resets it.
+  static thread_local std::optional<DashTitleCancelEntryFact> incoming;
+  return incoming;
+}
+
+void NativeXmsgProvenance::ObserveDashTitleCancelEntry(void* raw,
+    uint64_t host_return) noexcept try {
+  auto& slot = DashTitleCancelEntryCell();
+  slot.reset();
+  if (!raw || !host_return || global_critical_region::is_held_by_current_thread()) return;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  uint64_t generation = 0;
+  const auto title = CurrentFlashImportTitle(context, generation, true);
+  if (!title || cpu::ThreadState::Get() != context.thread_state) return;
+  const auto frame = Actual(*context.kernel_state, context, kDashTitleCancelWrapper);
+  using Video = NativeMediaDashVideoQuery;
+  const bool video_owner = frame && frame->lr == Video::kPublicCancel.instruction + 4;
+  const auto call = video_owner ? Video::kPublicCancel.instruction : kDashTitleCancelCall;
+  const auto caller_start = video_owner ? Video::kPublicCancel.function : kDashTitleCancelCaller;
+  const auto browser = Dword(context.r[video_owner ? 31 : 30]);
+  const auto offset = video_owner ? std::optional(0u) : Dword(context.r[31]);
+  const auto record = video_owner ? browser : Dword(context.r[11]);
+  const auto overlap = Dword(context.r[3]);
+  if (!frame || frame->lr != call + 4 ||
+      !browser || !offset || !record || !overlap || !*overlap ||
+      (video_owner && !Video::MatchesOwner(*browser, *browser + Video::kQueryHandle, *overlap))) return;
+  auto& module = *title->xex_module();
+  auto* symbol = module.LookupSymbol(caller_start, false);
+  if (!symbol || symbol->type() != cpu::Symbol::Type::kFunction) return;
+  const auto& caller = *static_cast<cpu::GuestFunction*>(symbol);
+  if (caller.module() != &module ||
+      !MatchesDashHostCallReturn(reinterpret_cast<uintptr_t>(caller.machine_code()),
+          caller.machine_code_length(), caller.dash_import_return_offset(), host_return) ||
+      !FlashTitleCancelCodeCurrent(*context.kernel_state, *title, video_owner)) return;
+  slot.emplace(DashTitleCancelEntryFact{{title->hmodule_ptr(), title->load_generation()},
+      generation, *frame, raw, context.thread_state, XThread::GetCurrentThread(),
+      *browser, *offset, *record, *overlap, video_owner});
+} catch (...) {}
+
+void NativeXmsgProvenance::ClearDashTitleCancelEntry(void* raw) noexcept {
+  auto& slot = DashTitleCancelEntryCell();
+  if (slot && slot->context == raw) slot.reset();
+}
+
+std::optional<NativeXmsgProvenance::DashTitleCancelBranch>
+NativeXmsgProvenance::TakeDashTitleCancelFromJit(
+    void* raw, const cpu::GuestFunction& actual_extern, uint64_t wrapper_host_return) noexcept try {
+  // Consume even when the inner return or operands fail authentication.
+  const auto entry = std::exchange(DashTitleCancelEntryCell(), std::nullopt);
+  if (!raw || !entry || entry->context != raw || !wrapper_host_return ||
+      global_critical_region::is_held_by_current_thread()) return {};
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  uint64_t generation = 0;
+  const auto title = CurrentFlashImportTitle(context, generation, true);
+  if (!title || generation != entry->foreground_generation ||
+      ModuleFact{title->hmodule_ptr(), title->load_generation()} != entry->title ||
+      context.thread_state != entry->thread_state ||
+      cpu::ThreadState::Get() != context.thread_state ||
+      XThread::GetCurrentThread() != entry->thread ||
+      !MappedFlashExtern(*context.kernel_state, *title, actual_extern,
+                        0x1F8, kDashTitleCancelThunk)) return {};
+  auto& module = *title->xex_module();
+  auto* symbol = module.LookupSymbol(kDashTitleCancelWrapper, false);
+  if (!symbol || symbol->type() != cpu::Symbol::Type::kFunction) return {};
+  const auto& wrapper = *static_cast<cpu::GuestFunction*>(symbol);
+  if (wrapper.module() != &module ||
+      !MatchesDashHostCallReturn(reinterpret_cast<uintptr_t>(wrapper.machine_code()),
+          wrapper.machine_code_length(), wrapper.dash_import_return_offset(), wrapper_host_return)) return {};
+  const auto frame = Actual(*context.kernel_state, context, kDashTitleCancelWrapper);
+  if (!frame || !SameThread(*frame, entry->frame) || frame->lr != kDashTitleCancelLink + 4 ||
+      !NativeMediaDashReadRecord::MatchesCancelFrame(entry->frame.sp, frame->sp,
+          entry->overlap, Dword(context.r[3]).value_or(0)) ||
+      Word(*context.kernel_state->memory(), frame->sp + NativeMediaDashReadRecord::kCancelWrapperSavedLr) !=
+          std::optional(entry->frame.lr) ||
+      Dword(context.r[4]) != std::optional(1u)) return {};
+  if (entry->video_owner) {
+    if (Dword(context.r[31]) != std::optional(entry->browser)) return {};
+  } else if (Dword(context.r[30]) != std::optional(entry->browser) ||
+             Dword(context.r[31]) != std::optional(entry->record_offset) ||
+             Dword(context.r[11]) != std::optional(entry->record)) return {};
+  return DashTitleCancelBranch{entry->title, generation, *frame, entry->browser,
+                               entry->record_offset, entry->record, entry->overlap,
+                               entry->video_owner};
+} catch (...) { return {}; }
+
+bool NativeXmsgProvenance::TryDashQueryInit(
+    void* raw, const cpu::GuestFunction& actual_extern, uint64_t host_return) noexcept try {
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  if (!host_return || Dword(c.r[3]) != std::optional(kNativeMediaApp) ||
+      Dword(c.r[6]) != std::optional(0u) ||
+      global_critical_region::is_held_by_current_thread()) return false;
+  auto site = std::find_if(std::begin(kDashQueryInitSites), std::end(kDashQueryInitSites),
+      [&](const auto& candidate) {
+        return Dword(c.r[4]) == std::optional(candidate.message) &&
+               Dword(c.lr) == std::optional(candidate.instruction + 4);
+      });
+  if (site == std::end(kDashQueryInitSites)) {
+    if (!kDashTitleReadOwnsRetirement ||
+        Dword(c.r[4]) != std::optional(kDashVideoInitSite.message) ||
+        Dword(c.lr) != std::optional(kDashVideoInitSite.instruction + 4)) return false;
+    site = &kDashVideoInitSite;
+  }
+  uint64_t generation = 0;
+  const auto title = CurrentFlashImportTitle(c, generation);
+  if (!title || !MappedFlashExtern(*c.kernel_state, *title, actual_extern, 0x1F4,
+                                   kDashQueryInitThunk)) return false;
+  auto* symbol = title->xex_module()->LookupSymbol(site->function, false);
+  if (!symbol || symbol->type() != cpu::Symbol::Type::kFunction) return false;
+  const auto& caller = *static_cast<cpu::GuestFunction*>(symbol);
+  if (caller.module() != title->xex_module() ||
+      !MatchesDashHostCallReturn(reinterpret_cast<uintptr_t>(caller.machine_code()),
+          caller.machine_code_length(), caller.dash_import_return_offset(), host_return)) return false;
+  const auto frame = Actual(*c.kernel_state, c, site->function);
+  if (!frame || !NativeMediaDashInitPayloadMatches(frame->sp, Dword(c.r[5]).value_or(0))) return false;
+  std::array<uint8_t, 0x150> code{};
+  const auto window = std::span(code).first(site->bytes);
+  {
+    auto read = global_critical_region::AcquireDirect();
+    auto& module = *title->xex_module();
+    if (!FlashCodeMapped(*c.kernel_state, module, site->function) ||
+        !FlashCodeMapped(*c.kernel_state, module, site->function + site->bytes - 4) ||
+        !internal::ReadNativeWaitSnapshot(*c.kernel_state->memory(), site->function,
+                                          window.first(0x100)) ||
+        !internal::ReadNativeWaitSnapshot(*c.kernel_state->memory(), site->function + 0x100,
+                                          window.subspan(0x100)) ||
+        Value(window, site->instruction - site->function) != site->word ||
+        !Hash(window, site->sha256)) return false;
+  }
+  return NativeMediaService::DispatchDashQueryInit(
+      raw, site->function, generation, title->load_generation());
+} catch (...) { return false; }
+
+bool NativeXmsgProvenance::MatchesDashVideoFactory(void* raw, uint32_t output) noexcept try {
+  using Video = NativeMediaDashVideoQuery;
+  if (!kDashTitleReadOwnsRetirement || !raw ||
+      global_critical_region::is_held_by_current_thread()) return false;
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  uint64_t generation = 0;
+  const auto title = CurrentFlashImportTitle(c, generation);
+  if (!title) return false;
+  const auto frame = Actual(*c.kernel_state, c, Video::kCreate.function);
+  if (!frame || frame->lr != Video::kCreate.instruction + 4 ||
+      frame->sp > UINT32_MAX - 0x134 || Dword(c.r[28]) != std::optional(output)) return false;
+  // Provisional factory only. The independently authenticated 1F4 call
+  // binds the exact cursor/owner and selected source after real 24F.
+  auto read = global_critical_region::AcquireDirect();
+  std::array<uint8_t, kDashVideoInitSite.bytes> code{};
+  return FlashCodeMatches(*c.kernel_state, *title->xex_module(), Video::kCreate.function,
+                          code, kDashVideoInitSite.sha256) &&
+         Value(code, Video::kCreate.instruction - Video::kCreate.function) == Video::kCreate.word &&
+         Word(*c.kernel_state->memory(), frame->sp + 0x134) == std::optional(output);
+} catch (...) { return false; }
+
+std::optional<NativeXmsgProvenance::DashVideoStartBranch>
+NativeXmsgProvenance::DashVideoStartFromJitReturn(
+    void* raw, const cpu::GuestFunction& actual_extern, uint64_t host_return) noexcept try {
+  if (!kDashTitleReadOwnsRetirement || !raw || !host_return ||
+      global_critical_region::is_held_by_current_thread()) return {};
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  uint64_t generation = 0;
+  const auto title = CurrentFlashImportTitle(c, generation);
+  if (!title || !MappedFlashExtern(*c.kernel_state, *title, actual_extern,
+                                  0x1FC, VideoStart::kThunk)) return {};
+  auto& module = *title->xex_module();
+  auto* symbol = module.LookupSymbol(VideoStart::kCaller, false);
+  if (!symbol || symbol->type() != cpu::Symbol::Type::kFunction) return {};
+  const auto& caller = *static_cast<cpu::GuestFunction*>(symbol);
+  if (caller.module() != &module ||
+      !MatchesDashHostCallReturn(reinterpret_cast<uintptr_t>(caller.machine_code()),
+          caller.machine_code_length(), caller.dash_import_return_offset(), host_return)) return {};
+  const auto frame = Actual(*c.kernel_state, c, VideoStart::kCaller);
+  if (!frame || frame->lr != VideoStart::kCall + 4) return {};
+  auto global = global_critical_region::AcquireDirect();
+  std::array<uint8_t, 0x9C> wrapper{};
+  std::array<uint8_t, 0xE0> parent{};
+  std::array<uint8_t, 0x48> selector{};
+  std::array<uint8_t, 0x44> getter{};
+  std::array<uint8_t, 0x20> tls_read{};
+  if (!FlashCodeMatches(*c.kernel_state, module, VideoStart::kCaller, wrapper,
+            "73f47e3803f9dbc14feafd282977537766472abff20c5107e6f4cfd0aef9cb77") ||
+      !FlashCodeMatches(*c.kernel_state, module, VideoStart::kParent, parent,
+            "9a43135f554f7854b741bc2a564050f7b32acd927441f10ce7284c917ad5e363") ||
+      !FlashCodeMatches(*c.kernel_state, module, 0x922AD968, selector,
+            "656f93229e71bea2fbad45230cd3e7bb2ab4a5f278066b0408d08df80e1749a9") ||
+      !FlashCodeMatches(*c.kernel_state, module, 0x92192450, getter,
+            "74eaad60df054be69c29eb09e4967daf31260abefd517ba775fa85db22dc30cb") ||
+      !FlashCodeMatches(*c.kernel_state, module, 0x921979A0, tls_read,
+            "8a3d8e91bd13bea61c9cf2c5f069ae0a4a5fd1a8e6643d0034ee14881e511095") ||
+      !VideoStart::MatchesLink(VideoStart::kCaller, VideoStart::kCall,
+          Value(wrapper, VideoStart::kCall - VideoStart::kCaller), VideoStart::kThunk)) return {};
+  DashVideoStartBranch origin;
+  origin.title_ = {title->hmodule_ptr(), title->load_generation()};
+  origin.foreground_generation_ = generation;
+  origin.frame_ = *frame;
+  origin.context_ = raw;
+  for (size_t i = 0; i < origin.arguments_.size(); ++i) {
+    const auto word = Dword(c.r[i + 3]);
+    if (!word) return {};
+    origin.arguments_[i] = *word;
+  }
+  const auto words = DashVideoArguments(*c.kernel_state->memory(), c, *frame, origin.arguments_);
+  if (!words) return {};
+  origin.words_ = *words;
+  return origin;
+} catch (...) { return {}; }
+
+std::optional<NativeXmsgProvenance::Capture> NativeXmsgProvenance::BeginDashVideoStart(
+    void* raw, const DashVideoStartBranch& origin) noexcept try {
+  if (!kDashTitleReadOwnsRetirement || !raw || origin.context_ != raw ||
+      global_critical_region::is_held_by_current_thread()) return {};
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(c.kernel_state);
+  if (!owner) return {};
+  auto& s = *owner->state_;
+  State::TerminalHookExit exit{s};
+  {
+    std::lock_guard lock(s.mutex);
+    if (s.retired || s.stopping || !s.kernel || s.hooks == SIZE_MAX ||
+        !s.config.dash_video_dispatch || !s.config.dash_video_retire) return {};
+    ++s.hooks;
+    exit.entered = true;
+  }
+  uint64_t generation = 0;
+  const auto title = CurrentFlashImportTitle(c, generation);
+  const auto frame = Actual(*s.kernel, c, VideoStart::kCaller);
+  if (!title || generation != origin.foreground_generation() ||
+      ModuleFact{title->hmodule_ptr(), title->load_generation()} != origin.title() ||
+      frame != std::optional(origin.frame()) || frame->pcr > UINT32_MAX - 0x150 ||
+      Word(*s.kernel->memory(), frame->pcr + 0x150) != std::optional(0u) ||
+      !s.CodeCurrent(kStart) ||
+      !s.CodeCurrent(kCopy) || !s.CodeCurrent(kVideoPrivateWait) ||
+      !s.CodeCurrent(VideoStart::kTlsStore) ||
+      DashVideoArguments(*s.kernel->memory(), c, *frame, origin.arguments()) !=
+          std::optional(origin.words())) return {};
+  const auto xam = s.ModuleAt(kStart);
+  if (!xam) return {};
+  auto record = std::make_shared<Capture::Record>();
+  auto& p = record->producer;
+  p.root = s.root;
+  p.public_invocation = {0, *xam, origin.title(), VideoStart::kCaller, VideoStart::kCall, *frame};
+  p.producer = *frame;
+  p.producer_instruction = VideoStart::kCall;
+  p.wrapper = kStart;
+  p.form = Form::kMediaVideoStartEx;
+  p.app = VideoStart::kApp;
+  p.message = VideoStart::kMessage;
+  p.argument = origin.arguments()[3];
+  p.argument_bytes = p.copied_bytes_budget = VideoStart::kPayloadBytes;
+  record->owner = owner->state_;
+  record->producer_thread = XThread::GetCurrentThread();
+  record->media_video_start.emplace(Capture::Record::MediaVideoStart{origin});
+  std::lock_guard lock(s.mutex);
+  s.Prune();
+  if (s.stopping || s.retired || s.records.size() >= kCaptureLimit ||
+      !s.next_capture || s.next_capture == UINT64_MAX) return {};
+  for (const auto& weak : s.records) if (const auto old = weak.lock(); old &&
+      !old->released && old->media_video_start &&
+      old->producer_thread == record->producer_thread && old->producer.producer == *frame) return {};
+  record->capture = s.next_capture++;
+  p.public_invocation.invocation = record->capture;
+  s.records.push_back(record);
+  record->CountDashLifetime();
+  return Capture(std::move(record));
+} catch (...) { return {}; }
+
+bool NativeXmsgProvenance::CurrentDashVideoStart(void* raw, const Capture& capture) noexcept try {
+  if (!raw || !capture.record_) return false;
+  const auto& record = *capture.record_;
+  const auto s = record.owner.lock();
+  if (!s) return false;
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  std::lock_guard lock(s->mutex);
+  if (s->retired || !s->kernel || s->kernel != c.kernel_state || !s->Live(record) ||
+      !record.media_video_start || !record.start_entered || record.copy_entered ||
+      record.media_video_start->origin.context_ != raw ||
+      record.producer_thread != XThread::GetCurrentThread()) return false;
+  return Actual(*s->kernel, c, kStart) == std::optional(record.start) &&
+         s->PublicArguments(record, c, true) &&
+         Dword(c.r[8]) == std::optional(record.parameters);
+} catch (...) { return false; }
+
+std::optional<NativeXmsgProvenance::DashVideoDispatch>
+NativeXmsgProvenance::CurrentDashVideoDispatch(void* raw) noexcept try {
+  if (!raw) return {};
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(c.kernel_state);
+  if (!owner) return {};
+  auto& s = *owner->state_;
+  std::shared_ptr<Capture::Record> record;
+  {
+    std::lock_guard lock(s.mutex);
+    if (s.retired || !s.kernel || s.kernel != c.kernel_state) return {};
+    const auto frame = Actual(*s.kernel, c, kInvoke);
+    const auto* provider = frame ? s.Innermost(*frame, XThread::GetCurrentThread()) : nullptr;
+    if (!provider || provider->message != NativeMediaTitleReadProvider::kQueuedControl) return {};
+    record = provider->record.lock();
+    if (!record || !record->media_video_start) return {};
+  }
+  Capture capture(std::move(record));
+  return DashVideoDispatch{capture, CurrentDispatch(raw, capture)};
+} catch (...) { return {}; }
+
+void NativeXmsgProvenance::DispatchDashImportExtern(void* raw, uint64_t actual_extern,
+    uint64_t host_return) {
+  auto* c = static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto* symbol = reinterpret_cast<const cpu::GuestFunction*>(actual_extern);
+  if (!c || !symbol || !symbol->extern_handler()) return;
+  if (kDashTitleReadOwnsRetirement && symbol->address() == VideoStart::kThunk) {
+    DashVideoDispatchCallback dispatch = nullptr;
+    if (const auto owner = Lookup(c->kernel_state)) {
+      std::lock_guard lock(owner->state_->mutex);
+      const auto& state = *owner->state_;
+      if (!state.stopping && !state.retired && state.config.dash_video_retire)
+        dispatch = state.config.dash_video_dispatch;
+    }
+    const auto origin = dispatch ? DashVideoStartFromJitReturn(c, *symbol, host_return) : std::nullopt;
+    if (!origin || !dispatch(c, *origin)) symbol->extern_handler()(c, c->kernel_state);
+    return;
+  }
+  if (symbol->address() == kDashQueryInitThunk) {
+    if (!TryDashQueryInit(c, *symbol, host_return)) symbol->extern_handler()(c, c->kernel_state);
+    return;
+  }
+  if (kDashTitleReadOwnsRetirement && symbol->address() == kDashTitleReadThunk) {
+    const auto origin = DashTitleReadFromJitReturn(c, *symbol, host_return);
+    if (!origin || !NativeMediaService::DispatchDashTitleRead(c, *origin)) {
+      symbol->extern_handler()(c, c->kernel_state);
+    }
+    return;
+  }
+  if (kDashTitleReadOwnsRetirement && symbol->address() == kDashTitleCancelThunk) {
+    using Result = NativeMediaService::DashTitleCancelResult;
+    const auto origin = TakeDashTitleCancelFromJit(c, *symbol, host_return);
+    const auto result = origin ? NativeMediaService::DispatchDashTitleReadCancel(c, *origin)
+                               : Result::kFallback;
+    if (result == Result::kNativeReturned) return;
+    if (result == Result::kUncertain) NativeMediaService::FailOwnedDashTitleCancel();
+    // If no native Cancel ran, the fallback export owns the liveness check.
+    symbol->extern_handler()(c, c->kernel_state);
+    return;
+  }
+  DashImportDispatch dispatch = nullptr;
+  if (Dword(c->r[3]) == std::optional(0xFAu) && Dword(c->r[4]) == std::optional(0x7002Bu) &&
+      Dword(c->lr) == std::optional(kFlashSourceListCall + 4) &&
+      !global_critical_region::is_held_by_current_thread()) {
+    if (const auto owner = Lookup(c->kernel_state)) {
+      std::lock_guard lock(owner->state_->mutex);
+      if (!owner->state_->retired && !owner->state_->stopping) dispatch = owner->state_->config.dash_import_dispatch;
+    }
+  }
+  if (dispatch) {
+    auto witness = DashImportFromJitReturn(c, *symbol, host_return);
+    // The typed adapter receives the actual CallExtern symbol, consumes this
+    // scoped branch witness in BindDashImportStart, and owns the HLE result.
+    // No pending slot, guessed origin, or foreign handler lookup is involved.
+    if (witness && dispatch(c, *symbol, std::move(witness))) return;
+  }
+  symbol->extern_handler()(c, c->kernel_state);
+}
+
 bool NativeXmsgProvenance::FactsAvailable(const Capture& capture) noexcept {
  return capture.record_ && capture.record_->facts_available.load(std::memory_order_acquire);
 }
@@ -353,10 +1398,35 @@ NativeXmsgProvenance::Observe(const Capture& capture) noexcept {
  std::lock_guard lock(state->mutex);
  return ObservationState{record->released,record->revoked,record->unavailable,state->retired};
 }
+bool NativeXmsgProvenance::SubscribeToTerminal(
+    const Capture& capture, std::function<void()> on_terminal) noexcept try {
+  const auto record = capture.record_;
+  if (!record || record->producer.app != 0xFB || !on_terminal) return false;
+  const auto state = record->owner.lock();
+  if (!state) return false;
+  auto notice = std::make_unique<TerminalNotice>();
+  notice->notify = std::move(on_terminal);
+  {
+    std::lock_guard lock(state->mutex);
+    if (record->terminal_subscribed) return false;
+    record->terminal_subscribed = true;
+    if (state->Live(*record)) record->terminal_notice = std::move(notice);
+  }
+  State::DeliverTerminalNotices(std::move(notice));
+  return true;
+} catch (...) {
+  return false;
+}
+
 void NativeXmsgProvenance::Release(const Capture& capture) noexcept {
  const auto record=capture.record_;
  if(record)if(const auto state=record->owner.lock()){
-  std::lock_guard lock(state->mutex);record->released=true;record->CloseAvailability();++record->version;
+  State::TerminalNotices pending;
+  {
+   std::lock_guard lock(state->mutex);
+   record->released=true;state->CloseAvailability(*record, pending);++record->version;
+  }
+  State::DeliverTerminalNotices(std::move(pending));
  }
  // The handle remains historical metadata. Leaving its shared_ptr unchanged
  // also permits a real concurrent CurrentDispatch/Release without a data race
@@ -388,39 +1458,1020 @@ bool NativeXmsgProvenance::RetainedForActualKernelStop(
 }
 bool NativeXmsgProvenance::RetireAfterActualKernelStop() noexcept {
  if(XThread::IsInThread() || global_critical_region::is_held_by_current_thread())return false;
- std::lock_guard retirement(state_->retirement_mutex);
- // Only the service's factual joined-CPU hook calls this. Keep a defensive
- // check against accidental early withdrawal, without inferring native drain.
- KernelState* observed=nullptr;
- {std::lock_guard lock(state_->mutex);observed=state_->kernel;}
- if(observed)for(const auto& thread:observed->object_table()->GetObjectsByType<XThread>(XObject::Type::Thread))
-  if(thread->is_running())return false;
- Config retired;KernelState* kernel=nullptr;
+ State::TerminalNotices pending;
  {
-  std::lock_guard lock(state_->mutex);
-  if(!state_->stopping || state_->hooks)return false;
-  if(state_->retired)return true;
-  state_->retired=true;kernel=std::exchange(state_->kernel,nullptr);
-  for(const auto& weak:state_->records)if(const auto r=weak.lock()){r->revoked=true;r->CloseAvailability();r->released=true;++r->version;}
-  state_->providers.clear();state_->records.clear();retired=std::move(state_->config);
+  std::lock_guard retirement(state_->retirement_mutex);
+  // Only the service's factual joined-CPU hook calls this. Keep a defensive
+  // check against accidental early withdrawal, without inferring native drain.
+  KernelState* observed=nullptr;
+  {std::lock_guard lock(state_->mutex);observed=state_->kernel;}
+  if(observed)for(const auto& thread:observed->object_table()->GetObjectsByType<XThread>(XObject::Type::Thread))
+   if(thread->is_running())return false;
+  Config retired;KernelState* kernel=nullptr;
+  {
+   std::lock_guard lock(state_->mutex);
+   if(!state_->stopping || state_->hooks)return false;
+   if(state_->retired)return true;
+   state_->retired=true;kernel=std::exchange(state_->kernel,nullptr);
+   for(const auto& weak:state_->records)if(const auto r=weak.lock()){
+    r->revoked=true;state_->CloseAvailability(*r, pending);r->released=true;++r->version;
+   }
+   state_->providers.clear();state_->records.clear();retired=std::move(state_->config);
+  }
+  {std::lock_guard lock(registry_mutex);const auto found=registry.find(kernel);
+   if(found!=registry.end() && found->second.lock().get()==this)registry.erase(found);}
+  // Existing shared service owners drop only at the caller's factual stopped
+  // boundary, outside provenance/registry/GCRC; no PPC destructor is invoked.
  }
- {std::lock_guard lock(registry_mutex);const auto found=registry.find(kernel);
-  if(found!=registry.end() && found->second.lock().get()==this)registry.erase(found);}
- // Existing shared service owners drop only at the caller's factual stopped
- // boundary, outside provenance/registry/GCRC; no PPC destructor is invoked.
+ State::DeliverTerminalNotices(std::move(pending));
  return true;
 }
+
+std::span<const NativeXmsgProvenance::InstructionSite>
+NativeXmsgProvenance::DashTerminalSites() noexcept { return kDashCuts; }
+
+bool NativeXmsgProvenance::CurrentDashStart(void* raw, const Capture& capture) noexcept try {
+ if(!raw || !capture.record_)return false;
+ const auto& r=*capture.record_;
+ const auto owner=r.owner.lock();if(!owner)return false;
+ auto& c=*static_cast<cpu::ppc::PPCContext*>(raw);
+ std::lock_guard lock(owner->mutex);
+ if(!owner->kernel || c.kernel_state!=owner->kernel || !owner->Live(r) ||
+    !r.imported_start || !r.start_entered || r.copy_entered ||
+    r.imported_start->context!=raw || r.producer_thread!=XThread::GetCurrentThread())return false;
+ const auto frame=Actual(*owner->kernel,c,kStart);
+ return frame && *frame==r.start && owner->PublicArguments(r,c,true);
+}catch(...){return false;}
+
+bool NativeXmsgProvenance::IndexedPackageTerminal(
+    const Capture& capture, uint32_t original_result) noexcept try {
+ const auto& record=capture.record_;
+ const auto state=record?record->owner.lock():nullptr;
+ if(!state)return false;
+ std::lock_guard lock(state->mutex);
+ if(!record->producer.indexed_package || record->released)return false;
+ if(record->terminal_receipt)
+  return NativeProfileIdentityOwner::ObservedTerminalTaskClose(record->terminal_receipt);
+ // Caller returned a real negative result without publishing a Task. If
+ // native Start copied an envelope, its original free must have withdrawn it.
+ return int32_t(original_result)<0 && !record->birth_generation && !record->task &&
+     !record->callback_entered && !record->unavailable &&
+     (!record->schedule_entered || record->indexed_allocator_failure) &&
+     (!record->envelope || record->revoked);
+}catch(...){return false;}
+
+void NativeXmsgProvenance::RetireDashIfJoined(const Capture& capture) noexcept try {
+ if(global_critical_region::is_held_by_current_thread())return;
+ const auto& r=capture.record_;if(!r)return;
+ const auto state=r->owner.lock();if(!state)return;
+ DashImportRetire retire=nullptr;
+ KernelState* kernel=nullptr;
+ {
+  std::lock_guard lock(state->mutex);
+  if(state->retired || r->released || r->dash.notified || !r->imported_start ||
+     !r->dash.Joined(r->schedule_entered,bool(r->envelope),r->callback_entered,bool(r->birth_generation)))return;
+  retire=state->config.dash_import_retire;
+  kernel=state->kernel;
+  if(!retire || !kernel || state->hooks==SIZE_MAX)return;
+  ++state->hooks; // Preserve Kernel/config while making the cross-owner call.
+  r->dash.notified=true;
+ }
+ retire(kernel,capture);
+ std::lock_guard lock(state->mutex);
+ --state->hooks;
+}catch(...){}
+
+bool NativeXmsgProvenance::OriginalTaskRetired(const Capture& capture) noexcept try {
+ const auto& record = capture.record_;
+ if (!record) return false;
+ const auto state = record->owner.lock();
+ if (!state) return false;
+ std::lock_guard lock(state->mutex);
+ return NativeProfileIdentityOwner::ObservedTerminalTaskClose(record->terminal_receipt);
+} catch (...) {
+ return false;
+}
+
+NativeXmsgProvenance::DashReadDestination
+NativeXmsgProvenance::DashReadDestinationOf(const Capture& capture) noexcept {
+  if (!capture.record_) return DashReadDestination::kInFlight;
+  return capture.record_->dash_read_destination.load(std::memory_order_acquire);
+}
+
+bool NativeXmsgProvenance::OriginalTitleMediaRetired(
+    const Capture& capture, uint32_t overlap) noexcept try {
+ constexpr uint32_t kReadPacketBytes = 8 * sizeof(uint32_t);
+ const auto& record = capture.record_;
+ if (!record || !overlap) return false;
+ const auto state = record->owner.lock();
+ if (!state) return false;
+ std::lock_guard lock(state->mutex);
+ if (state->retired || record->released || record->unavailable ||
+     record->producer.root != state->root || !record->capture || record->imported_start ||
+     record->identity_service_metadata_only || !record->media_terminal ||
+     record->producer.app != kNativeMediaApp || record->producer.overlap != overlap ||
+     record->producer.argument_bytes != kReadPacketBytes ||
+     !NativeMediaTitleReadProvider::FamilyBranch(record->producer.message))
+   return false;
+ const bool copied = record->copy_serial != 0;
+ const bool born = record->birth_generation != 0;
+ if (copied != bool(record->envelope) || born != bool(record->task)) return false;
+ if (copied && (!record->copy_returned || !record->copied_bytes ||
+                record->copied_bytes->size() != kReadPacketBytes ||
+                record->copied_argument != record->envelope + kEnvelopeBytes))
+   return false;
+ if (born && !record->birth_origin) return false;
+ const bool task_retired =
+     NativeProfileIdentityOwner::ObservedTerminalTaskClose(record->terminal_receipt);
+ return record->media_terminal->Joined(copied, born, task_retired);
+} catch (...) {
+ return false;
+}
+
+bool NativeXmsgProvenance::OriginalTitleMediaPostBirthFailureRetainable(
+    const Capture& capture, uint32_t overlap) noexcept try {
+  const auto& record = capture.record_;
+  if (!record || !overlap) return false;
+  const auto state = record->owner.lock();
+  if (!state) return false;
+  std::lock_guard lock(state->mutex);
+  if (state->retired || record->released || record->unavailable ||
+      record->producer.root != state->root || !record->capture || !record->media_title_start ||
+      !record->media_terminal || record->producer.overlap != overlap ||
+      record->producer.form != Form::kMediaTitleStartEx || !record->copy_returned ||
+      !record->copy_serial || !record->envelope || !record->copied_bytes ||
+      !record->task || !record->birth_generation || !record->terminal_receipt ||
+      record->callback_entered || record->execution) return false;
+  const auto& start = *record->media_title_start;
+  const auto& terminal = *record->media_terminal;
+  return start.request.MatchesCopiedRequest(record->envelope, record->copied_argument,
+                                            *record->copied_bytes) &&
+         start.worker_create_argument && start.worker_create_failure &&
+         int32_t(*start.worker_create_failure) < 0 &&
+         start.schedule_result && int32_t(*start.schedule_result) < 0 &&
+         start.start_restore_result == start.schedule_result &&
+         terminal.submission == Capture::Record::MediaTerminal::Submission::kFailedWithTaskBirth &&
+         terminal.start_returned && terminal.original_return &&
+         *terminal.original_return != 0 && *terminal.original_return != 997 &&
+         terminal.failed_context_restored && terminal.failed_status_published &&
+         !terminal.completion && !terminal.envelope_free_returned &&
+         !terminal.worker_callback_returned;
+} catch (...) { return false; }
+
+bool NativeXmsgProvenance::FinishDashImportCall(void* raw, const Capture& capture,
+    bool executed,uint32_t result) noexcept try {
+ if(!raw || !capture.record_ || !executed)return false;
+ const auto& r=capture.record_;
+ const auto state=r->owner.lock();if(!state)return false;
+ auto& c=*static_cast<cpu::ppc::PPCContext*>(raw);
+ {
+  std::lock_guard lock(state->mutex);
+  if(state->retired || c.kernel_state!=state->kernel || !r->imported_start || r->released ||
+     r->imported_start->context!=raw || r->producer_thread!=XThread::GetCurrentThread())return false;
+  const auto frame=Actual(*state->kernel,c,kFlashSourceList);
+  auto& d=r->dash;
+  if(!frame || *frame!=r->imported_start->hle || !d.start_restore ||
+     d.hle_returned || result!=d.return_status)return false;
+  d.hle_returned=true;
+ }
+ RetireDashIfJoined(capture);
+ return true;
+}catch(...){return false;}
+
+NativeXmsgProvenance::DashVideoStartDisposition NativeXmsgProvenance::FinishDashVideoStart(
+    void* raw, const Capture& capture, bool executed, uint32_t result) noexcept try {
+  using Disposition = DashVideoStartDisposition;
+  if (!raw || !capture.record_) return Disposition::kRetained;
+  const auto& record = capture.record_;
+  const auto state = record->owner.lock();
+  if (!state) return Disposition::kRetained;
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  {
+    std::lock_guard lock(state->mutex);
+    if (state->retired || state->kernel != c.kernel_state || !record->media_video_start ||
+        record->released || record->unavailable ||
+        record->media_video_start->origin.context_ != raw ||
+        record->producer_thread != XThread::GetCurrentThread() ||
+        Actual(*state->kernel, c, VideoStart::kCaller) !=
+            std::optional(record->media_video_start->origin.frame())) return Disposition::kRetained;
+    if (!executed && !record->start_entered) return Disposition::kNotEntered;
+    auto& d = record->dash;
+    if (!executed || !record->start_returned || !d.start_restore || d.hle_returned ||
+        d.return_status != result || (d.event && !d.handle_closed)) return Disposition::kRetained;
+    d.hle_returned = true;
+    // A clean pre-submit refusal never used provider output. Normal success
+    // needs the real private wait, publish and native TLS helper return.
+    if (int32_t(result) < 0) {
+      if (!d.Joined(record->schedule_entered, bool(record->envelope),
+                    record->callback_entered, bool(record->birth_generation)))
+        return Disposition::kRetained;
+    } else if (!d.event || !d.wait_returned || !d.published ||
+               !record->media_video_start->tls_returned) {
+      return Disposition::kRetained;
+    }
+  }
+  NotifyDashVideoIfRetired(capture);
+  return Disposition::kNativeReturned;
+} catch (...) { return DashVideoStartDisposition::kRetained; }
+
+bool NativeXmsgProvenance::DashVideoStartRetired(const Capture& capture) noexcept try {
+  const auto& record = capture.record_;
+  if (!record) return false;
+  const auto state = record->owner.lock();
+  if (!state) return false;
+  std::lock_guard lock(state->mutex);
+  if (state->retired || record->released || record->unavailable ||
+      record->producer.root != state->root || !record->media_video_start ||
+      !record->start_returned || !record->dash.Joined(record->schedule_entered,
+          bool(record->envelope), record->callback_entered, bool(record->birth_generation))) return false;
+  if (int32_t(record->dash.return_status) < 0) return !record->terminal_receipt;
+  return record->media_video_start->tls_returned &&
+         NativeProfileIdentityOwner::ObservedTerminalTaskClose(record->terminal_receipt);
+} catch (...) { return false; }
+
+void NativeXmsgProvenance::NotifyDashVideoIfRetired(const Capture& capture) noexcept try {
+  if (global_critical_region::is_held_by_current_thread() || !DashVideoStartRetired(capture)) return;
+  const auto& record = capture.record_;
+  const auto state = record->owner.lock();
+  if (!state) return;
+  DashVideoRetireCallback callback = nullptr;
+  KernelState* kernel = nullptr;
+  State::TerminalHookExit exit{*state};
+  {
+    std::lock_guard lock(state->mutex);
+    if (state->retired || !state->kernel || record->released || record->unavailable ||
+        record->dash.notified || !state->config.dash_video_retire || state->hooks == SIZE_MAX) return;
+    callback = state->config.dash_video_retire;
+    kernel = state->kernel;
+    record->dash.notified = true;
+    ++state->hooks;
+    exit.entered = true;
+  }
+  callback(kernel, capture);
+} catch (...) {}
+
+void NativeXmsgProvenance::NotifyDashTitleReadIfRetired(const Capture& capture) noexcept try {
+  const auto record = capture.record_;
+  if (!record || !record->media_title_start || global_critical_region::is_held_by_current_thread() ||
+      !OriginalTitleMediaRetired(capture, record->producer.overlap)) return;
+  const auto state = record->owner.lock();
+  if (!state) return;
+  KernelState* kernel = nullptr;
+  {
+    std::lock_guard lock(state->mutex);
+    if (state->retired || !state->kernel || state->hooks == SIZE_MAX) return;
+    kernel = state->kernel;
+    ++state->hooks;
+  }
+  NativeMediaService::RetireDashTitleReadCapture(kernel, capture);
+  std::lock_guard lock(state->mutex);
+  --state->hooks;
+} catch (...) {}
+
+void NativeXmsgProvenance::ObserveDashTitleTaskRetired(KernelState* kernel,
+    const std::shared_ptr<const identity_detail::NativeTaskTerminalReceipt>& receipt) noexcept try {
+  if (!kDashTitleReadOwnsRetirement || !HasActiveDashImport() ||
+      !NativeProfileIdentityOwner::ObservedTerminalTaskClose(receipt)) return;
+  const auto owner = Lookup(kernel);
+  if (!owner) return;
+  auto& s = *owner->state_;
+  std::shared_ptr<Capture::Record> selected;
+  {
+    std::lock_guard lock(s.mutex);
+    for (const auto& weak : s.records) {
+      auto record = weak.lock();
+      if (!record || record->released ||
+          (!record->media_title_start && !record->media_video_start) ||
+          record->terminal_receipt != receipt) continue;
+      if (selected) return;
+      selected = std::move(record);
+    }
+  }
+  if (selected) {
+    if (selected->media_video_start) NotifyDashVideoIfRetired(Capture(std::move(selected)));
+    else NotifyDashTitleReadIfRetired(Capture(std::move(selected)));
+  }
+} catch (...) {}
+
+void NativeXmsgProvenance::ObserveDashTitleCompleteEntry(void* raw) noexcept try {
+  if (!raw || !HasActiveDashImport()) return;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  if (Dword(context.lr) != std::optional(NativeMediaTitleReadProvider::kCompleteCall + 4)) return;
+  const auto current = CurrentDashTitleReadDispatch(raw);
+  if (!current || !current->fact) return;
+  const auto provider = NativeMediaService::DashTitleReadCompletionInput(raw, *current);
+  if (!provider) return;
+  const auto record = current->capture.record_;
+  const auto state = record->owner.lock();
+  if (!state || !state->CodeCurrent(kIdentityServiceComplete)) return;
+  const auto frame = Actual(*context.kernel_state, context, kIdentityServiceComplete);
+  const uint32_t status = (*provider)[0] & 0x80000000u ? 0x65B : 0;
+  if (!frame || Dword(context.r[3]) != std::optional(record->producer.overlap) ||
+      Dword(context.r[4]) != std::optional(status) ||
+      Dword(context.r[5]) != std::optional((*provider)[2]) ||
+      Dword(context.r[6]) != std::optional((*provider)[1])) return;
+
+  std::lock_guard lock(state->mutex);
+  if (!state->Live(*record) || !record->media_title_start || !record->media_terminal ||
+      !record->media_title_start->pending || record->media_title_start->complete ||
+      !record->execution || !current->fact->task ||
+      !SameExecution(*record->execution, *current->fact->task)) return;
+  record->media_title_start->complete =
+      Capture::Record::MediaTitleStart::Complete{*frame, *provider};
+  record->media_terminal->completion.emplace();
+  record->dash_read_destination.store(DashReadDestination::kCompleting,
+                                      std::memory_order_release);
+} catch (...) {}
+
+bool NativeXmsgProvenance::BindDashTitleReadCancel(void* raw, const Capture& capture,
+    const DashTitleCancelBranch& origin) noexcept try {
+  if (!raw || !capture.record_ || global_critical_region::is_held_by_current_thread()) return false;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto state = capture.record_->owner.lock();
+  if (!state || !context.kernel_state || !state->CodeCurrent(kIdentityServiceCancel)) return false;
+  uint64_t generation = 0;
+  const auto title = CurrentFlashImportTitle(context, generation, true);
+  const auto wrapper = Actual(*context.kernel_state, context, kDashTitleCancelWrapper);
+  if (!title || !wrapper || *wrapper != origin.frame ||
+      generation != origin.foreground_generation ||
+      ModuleFact{title->hmodule_ptr(), title->load_generation()} != origin.title ||
+      Dword(context.r[3]) != std::optional(origin.overlap) ||
+      Dword(context.r[4]) != std::optional(1u)) return false;
+  std::lock_guard lock(state->mutex);
+  auto& record = *capture.record_;
+  if (state->retired || state->kernel != context.kernel_state || record.released ||
+      !record.media_title_start || !record.media_terminal || record.media_title_start->cancel ||
+      record.media_terminal->cancellation || !record.media_terminal->original_return ||
+      record.producer.overlap != origin.overlap ||
+      record.producer.public_invocation.caller_module != origin.title ||
+      !SameThread(record.producer.public_invocation.frame, *wrapper)) return false;
+  // Dispatch may already be revoked by an actual packet Free. This record
+  // lends no provider authority: the original wait=1 caller can still owe
+  // the no-envelope branch and true Status wait.
+  record.media_title_start->cancel = Capture::Record::MediaTitleStart::Cancel{*wrapper};
+  return true;
+} catch (...) { return false; }
+
+bool NativeXmsgProvenance::WithdrawUnenteredDashTitleCancel(const Capture& capture,
+    const DashTitleCancelBranch& origin) noexcept try {
+  if (!capture.record_) return false;
+  const auto state = capture.record_->owner.lock();
+  if (!state) return false;
+  std::lock_guard lock(state->mutex);
+  auto& record = *capture.record_;
+  if (record.released || !record.media_title_start || !record.media_terminal ||
+      record.media_terminal->cancellation || record.producer.overlap != origin.overlap) return false;
+  auto& cancel = record.media_title_start->cancel;
+  if (!cancel || cancel->wrapper != origin.frame || cancel->native) return false;
+  cancel.reset();
+  return true;
+} catch (...) { return false; }
+
+bool NativeXmsgProvenance::DashTitleCancelSettled(const Capture& capture,
+    const DashTitleCancelBranch& origin) noexcept try {
+  if (!capture.record_) return false;
+  const auto state = capture.record_->owner.lock();
+  if (!state) return false;
+  std::lock_guard lock(state->mutex);
+  const auto& record = *capture.record_;
+  if (record.released || !record.media_title_start || !record.media_terminal ||
+      record.producer.overlap != origin.overlap) return false;
+  const auto& cancel = record.media_title_start->cancel;
+  const auto& result = record.media_terminal->cancellation;
+  return cancel && cancel->wrapper == origin.frame && cancel->native &&
+         result && result->Settled();
+} catch (...) { return false; }
+
+void NativeXmsgProvenance::ObserveDashTitleNativeCancelEntry(void* raw) noexcept try {
+  if (!raw || !HasActiveDashImport()) return;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(context.kernel_state);
+  if (!owner) return;
+  auto& state = *owner->state_;
+  const auto frame = Actual(*context.kernel_state, context, NativeMediaTitleReadCancel::kEntry);
+  if (!frame || frame->lr != kHostGuestCallReturn || Dword(context.r[4]) != std::optional(1u)) return;
+  std::lock_guard lock(state.mutex);
+  if (state.retired || state.kernel != context.kernel_state) return;
+  std::shared_ptr<Capture::Record> selected;
+  for (const auto& weak : state.records) {
+    auto record = weak.lock();
+    if (!record || record->released || !record->media_title_start ||
+        !record->media_terminal || record->media_terminal->cancellation ||
+        Dword(context.r[3]) != std::optional(record->producer.overlap)) continue;
+    const auto& cancel = record->media_title_start->cancel;
+    if (!cancel || cancel->native || !SameThread(cancel->wrapper, *frame) ||
+        cancel->wrapper.sp < cpu::kGuestCallExecuteStackPadding ||
+        frame->sp != cancel->wrapper.sp - cpu::kGuestCallExecuteStackPadding) continue;
+    if (selected) return;
+    selected = std::move(record);
+  }
+  if (!selected) return;
+  selected->media_title_start->cancel->native = *frame;
+  selected->media_terminal->cancellation.emplace();
+} catch (...) {}
+
+void NativeXmsgProvenance::ObserveDashTitleNativeCancelReturn(void* raw) noexcept try {
+  if (!raw || !HasActiveDashImport()) return;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(context.kernel_state);
+  if (!owner) return;
+  auto& state = *owner->state_;
+  const auto frame = Actual(*context.kernel_state, context, NativeMediaTitleReadCancel::kEntry);
+  if (!frame || Dword(context.r[3]) != std::optional(0u)) return;
+  std::lock_guard lock(state.mutex);
+  if (state.retired || state.kernel != context.kernel_state) return;
+  for (const auto& weak : state.records) {
+    const auto record = weak.lock();
+    if (!record || record->released || !record->media_title_start || !record->media_terminal ||
+        !record->media_terminal->cancellation) continue;
+    const auto& cancel = record->media_title_start->cancel;
+    if (!cancel || !cancel->native || *cancel->native != *frame) continue;
+    // This own-return alone does not establish the Status wait or prove
+    // that native Cancel, Wait, or Close returned on the owning branch.
+    record->media_terminal->cancellation->original_returned = true;
+    return;
+  }
+} catch (...) {}
+
+void NativeXmsgProvenance::ObserveDashTitleCancelInstruction(void* raw,
+    uint32_t address) noexcept try {
+  if (!raw || !HasActiveDashImport()) return;
+  using Cancel = NativeMediaTitleReadCancel;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(context.kernel_state);
+  if (!owner) return;
+  auto& state = *owner->state_;
+  auto frame = Actual(*context.kernel_state, context, Cancel::kEntry);
+  if (!frame || frame->sp > UINT32_MAX - Cancel::kDepth) return;
+  frame->sp += Cancel::kDepth;
+  auto global = global_critical_region::AcquireDirect();
+  const auto saved_lr = Word(*context.kernel_state->memory(), frame->sp - 8);
+  if (!saved_lr) return;
+  frame->lr = *saved_lr;
+  std::lock_guard lock(state.mutex);
+  if (state.retired || state.kernel != context.kernel_state) return;
+  std::shared_ptr<Capture::Record> chosen;
+  for (const auto& weak : state.records) {
+    auto record = weak.lock();
+    if (!record || record->released || !record->media_title_start ||
+        !record->media_terminal || !record->media_terminal->cancellation ||
+        record->media_terminal->cancellation->original_returned ||
+        Dword(context.r[28]) != std::optional(record->producer.overlap) ||
+        Dword(context.r[30]) != std::optional(record->producer.overlap + 8) ||
+        Dword(context.r[27]) != std::optional(1u)) continue;
+    const auto& cancel = record->media_title_start->cancel;
+    if (!cancel || !cancel->native || *cancel->native != *frame) continue;
+    if (chosen) return;
+    chosen = std::move(record);
+  }
+  if (!chosen) return;
+  auto& route = *chosen->media_title_start->cancel;
+  auto& proof = *chosen->media_terminal->cancellation;
+  const auto previous = Dword(context.r[9]), envelope = Dword(context.r[31]),
+             returned_lr = Dword(context.lr), argument = Dword(context.r[3]);
+  const bool claimed_envelope = proof.context == Cancel::Context::kClaimedEnvelope &&
+      chosen->envelope && envelope == std::optional(chosen->envelope);
+  const bool owning = claimed_envelope && proof.exchange == Cancel::Exchange::kOwnReference &&
+      proof.context_restored && chosen->task &&
+      Dword(context.r[29]) == std::optional(chosen->task | 1u);
+
+  switch (address) {
+    case Cancel::kInitialContextEmpty:
+      if (proof.context == Cancel::Context::kUnobserved && envelope == std::optional(0u))
+        proof.context = Cancel::Context::kNoEnvelope;
+      break;
+    case Cancel::kRetryContextEmpty:
+      if (proof.context == Cancel::Context::kUnobserved &&
+          Dword(context.r[11]) == std::optional(0u)) route.retry_observed_empty = true;
+      break;
+    case Cancel::kClaimContext:
+      // The preceding compare/branch accepted the successful old Context.
+      // Another thread can already have exchanged the live word again.
+      if (proof.context == Cancel::Context::kUnobserved && chosen->envelope &&
+          envelope == std::optional(chosen->envelope) && Dword(context.r[11]) == envelope)
+        proof.context = Cancel::Context::kClaimedEnvelope;
+      break;
+    case Cancel::kTakeTask:
+      if (!claimed_envelope || proof.exchange != Cancel::Exchange::kUnobserved || !previous) break;
+      if (!*previous) proof.exchange = Cancel::Exchange::kEmpty;
+      else if (chosen->task && *previous == (chosen->task | 1u))
+        proof.exchange = Cancel::Exchange::kOwnReference;
+      break;
+    case Cancel::kRestoreContext:
+      // This cut follows the original successful reservation-loop store.
+      // Never require the restored live word to survive a concurrent Complete.
+      if (claimed_envelope && proof.exchange != Cancel::Exchange::kUnobserved)
+        proof.context_restored = true;
+      break;
+    case Cancel::kCancelTask:
+      if (owning && argument == std::optional(chosen->task | 1u)) route.cancel_entered = true;
+      break;
+    case Cancel::kCancelTask + 4:
+      if (route.cancel_entered && returned_lr == std::optional(address)) proof.cancel_returned = true;
+      break;
+    case Cancel::kWaitTask:
+      if (owning && proof.cancel_returned && argument == std::optional(chosen->task | 1u))
+        route.wait_entered = true;
+      break;
+    case Cancel::kWaitTask + 4:
+      if (route.wait_entered && returned_lr == std::optional(address)) proof.task_wait_returned = true;
+      break;
+    case Cancel::kCloseTask:
+      if (owning && proof.task_wait_returned && argument == std::optional(chosen->task | 1u))
+        route.close_entered = true;
+      break;
+    case Cancel::kCloseTask + 4:
+      if (route.close_entered && returned_lr == std::optional(address)) proof.close_returned = true;
+      // The original Context retry takes this same target when it loses to
+      // a real Clear. There has not been a previous-reference exchange.
+      else if (route.retry_observed_empty && returned_lr != std::optional(address) &&
+               proof.context == Cancel::Context::kUnobserved &&
+               Dword(context.r[11]) == std::optional(0u))
+        proof.context = Cancel::Context::kNoEnvelope;
+      break;
+    case Cancel::kStatusSettled: {
+      const auto status = Dword(context.r[11]);
+      if (status && *status != 997 && (proof.context == Cancel::Context::kNoEnvelope ||
+          (claimed_envelope && proof.context_restored &&
+           (proof.exchange == Cancel::Exchange::kEmpty || proof.close_returned))))
+        proof.status_wait_returned = true;
+      break;
+    }
+  }
+} catch (...) {}
+
+void NativeXmsgProvenance::ObserveDashTitleWorkerCreate(void* raw,
+    uint32_t address) noexcept try {
+  if (!raw || !HasActiveDashImport()) return;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(context.kernel_state);
+  if (!owner) return;
+  auto& state = *owner->state_;
+  const auto frame = Actual(*context.kernel_state, context, kTitleWorkerCreate);
+  constexpr uint32_t kWorkerDepth = 0x90;
+  constexpr uint32_t kFromSchedule = 0x90 + 0x80 + kWorkerDepth;
+  if (!frame || frame->sp > UINT32_MAX - kFromSchedule ||
+      !state.CodeCurrent(kTitleWorkerCreate)) return;
+  auto global = global_critical_region::AcquireDirect();
+  auto& memory = *context.kernel_state->memory();
+  if (Word(memory, frame->sp + kWorkerDepth - 8) != std::optional(0x816B9D44u)) return;
+  const auto task = Dword(context.r[30]), item = Dword(context.r[31]);
+  if (!task || !*task || *task > UINT32_MAX - 0x34 ||
+      !item || !*item || *item > UINT32_MAX - 0x1C) return;
+
+  std::lock_guard lock(state.mutex);
+  if (state.retired || state.kernel != context.kernel_state) return;
+  std::shared_ptr<Capture::Record> selected;
+  for (const auto& weak : state.records) {
+    auto record = weak.lock();
+    if (!record || record->released || record->unavailable || !record->media_title_start ||
+        !record->media_terminal || !record->media_title_start->pending ||
+        !record->schedule_entered || record->schedule_returned || record->callback_entered ||
+        record->delivery != Delivery::kQueuedTask || !record->birth_generation ||
+        !record->terminal_receipt || record->task != *task || !record->envelope ||
+        record->schedule.sp != frame->sp + kFromSchedule ||
+        !SameThread(record->schedule, *frame)) continue;
+    if (selected) return;
+    selected = std::move(record);
+  }
+  if (!selected || Word(memory, selected->envelope + 0x18) != std::optional(*task | 1u) ||
+      Word(memory, *task + 0x30) != std::optional(kCallback) ||
+      Word(memory, *task + 0x34) != std::optional(selected->envelope) ||
+      !NativeMediaTitleReadOrdinal::MatchesDedicatedWorker(Word(memory, *task + 8).value_or(0))) return;
+  auto& media = *selected->media_title_start;
+  if (address == kTitleWorkerCreateCall &&
+      Dword(context.r[3]) == std::optional(*item + 0x1C) &&
+      Dword(context.r[4]) == std::optional(0x10000u) &&
+      Dword(context.r[5]) == std::optional(0u) &&
+      Dword(context.r[6]) == std::optional(0u) &&
+      Dword(context.r[7]) == std::optional(NativeMediaTitleReadOrdinal::kWorkerEntry) &&
+      Dword(context.r[8]) == item &&
+      Dword(context.r[9]) == std::optional(NativeMediaTitleReadOrdinal::kWorkerCreateFlags) &&
+      !media.worker_create_argument) {
+    media.worker_create_argument = *item;
+  } else if (address == kTitleWorkerCreateReturn && media.worker_create_argument == *item &&
+             frame->lr == kTitleWorkerCreateReturn && !media.worker_create_failure) {
+    const auto status = Dword(context.r[3]);
+    // The kernel's original ExCreateThread bridge returns negative before
+    // publishing a KTHREAD. The selected mode-2 worker is initially suspended
+    // and this exact negative original branch never executes the Resume path.
+    if (status && int32_t(*status) < 0) media.worker_create_failure = *status;
+  }
+} catch (...) {}
+
+void NativeXmsgProvenance::ObserveDashTitleTerminalInstruction(void* raw,
+    uint32_t address) noexcept try {
+  if (!raw || !HasActiveDashImport()) return;
+  const auto cut = std::find_if(kDashCuts.begin(), kDashCuts.end(),
+      [address](const auto& site) { return site.address == address; });
+  if (cut == kDashCuts.end()) return;
+  if (cut->function == kIdentityServiceCancel) {
+    ObserveDashTitleCancelInstruction(raw, address);
+    return;
+  }
+  if (cut->function == kTitleWorkerCreate) {
+    ObserveDashTitleWorkerCreate(raw, address);
+    return;
+  }
+  const bool start = cut->function == kStart;
+  const uint32_t depth = start ? (address == kDashStartRestore ? 0 : 0xD0) : 0xA0;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(context.kernel_state);
+  if (!owner) return;
+  auto& s = *owner->state_;
+  auto frame = Actual(*context.kernel_state, context, cut->function);
+  if (!frame || frame->sp > UINT32_MAX - depth) return;
+  frame->sp += depth;
+  auto global = global_critical_region::AcquireDirect();
+  auto& memory = *context.kernel_state->memory();
+  const auto saved_lr = Word(memory, frame->sp - 8);
+  if (!saved_lr) return;
+  frame->lr = *saved_lr;
+  std::unique_lock lock(s.mutex);
+  if (s.retired || s.kernel != context.kernel_state) return;
+  std::shared_ptr<Capture::Record> selected;
+  for (const auto& weak : s.records) {
+    auto record = weak.lock();
+    if (!record || record->released || record->unavailable || !record->media_title_start ||
+        !record->media_terminal || !record->start_entered) continue;
+    const auto& media = *record->media_title_start;
+    if (start ? (record->start_returned || record->start != *frame)
+              : (!media.complete || media.complete->frame != *frame))
+      continue;
+    if (selected) return;
+    selected = std::move(record);
+  }
+  if (!selected) return;
+  auto& record = *selected;
+  auto& media = *record.media_title_start;
+  auto& terminal = *record.media_terminal;
+  const auto overlap = record.producer.overlap;
+  const auto value = Dword(context.r[3]);
+  if (start) {
+    const auto envelope = Dword(context.r[30]);
+    const auto requested = Dword(context.r[27]);
+    const auto result = Dword(context.r[28]);
+    switch (address) {
+      case kDashStartAppNotFound:
+        if (!record.envelope) media.no_packet = true;
+        break;
+      case kDashStartCopyReturned:
+        if (value && int32_t(*value) < 0 && !record.envelope) media.no_packet = true;
+        break;
+      case kTitleStartPendingStored:
+        if (record.envelope && record.copy_serial && envelope == std::optional(record.envelope) &&
+            requested == std::optional(overlap) && Word(memory, overlap) == std::optional(997u) &&
+            Word(memory, overlap + 8) == std::optional(record.envelope) &&
+            Word(memory, record.envelope + 8) == std::optional(overlap) &&
+            Word(memory, record.envelope + 0x10) == std::optional(0u) &&
+            Word(memory, record.envelope + 0x14) == std::optional(0u)) media.pending = true;
+        break;
+      case kDashStartScheduleReturned:
+        if (media.pending && record.schedule_entered && !media.schedule_result && value)
+          media.schedule_result = *value;
+        break;
+      case kDashStartFailureRefsReleased:
+        if (media.pending && envelope == std::optional(record.envelope) &&
+            requested == std::optional(overlap) && result && int32_t(*result) < 0 &&
+            Word(memory, overlap + 8) == std::optional(0u)) terminal.failed_context_restored = true;
+        break;
+      case kTitleStartFailureStatusStored:
+        if (terminal.failed_context_restored && requested == std::optional(overlap) &&
+            Word(memory, overlap) == std::optional(0x65Bu)) terminal.failed_status_published = true;
+        break;
+      case kTitleStartFree:
+        if (record.envelope && value == std::optional(record.envelope) &&
+            envelope == value && result && int32_t(*result) < 0 &&
+            Word(memory, record.envelope + 0x18) == std::optional(0u))
+          media.failed_free_entered = true;
+        break;
+      case kDashStartFreeReturned:
+        if (media.failed_free_entered && record.revoked && envelope == std::optional(record.envelope) &&
+            Dword(context.lr) == std::optional(kDashStartFreeReturned)) terminal.envelope_free_returned = true;
+        break;
+      case kDashStartRestore:
+        if (!value || value != result || media.start_restore_result) break;
+        media.start_restore_result = *value;
+        // Classify this original path independently of resource retirement.
+        // A post-birth failure with a tagged output can still own the packet.
+        terminal.submission = NativeMediaTitleReadTermination::ClassifyStart(*value,
+            media.pending, media.no_packet, bool(record.envelope), bool(record.birth_generation),
+            bool(record.terminal_receipt), media.schedule_result, media.allocation_failure);
+        break;
+    }
+    return;
+  }
+
+  auto& complete = *media.complete;
+  auto& completion = *terminal.completion;
+  if (Dword(context.r[31]) != std::optional(record.envelope) || !record.envelope) return;
+  using Exchange = Capture::Record::MediaTerminal::TaskExchange;
+  switch (address) {
+    case kDashCompletePublished: {
+      if (Dword(context.r[30]) != std::optional(overlap) || completion.result_published) break;
+      const auto status = Dword(context.r[28]);
+      const auto length = Dword(context.r[26]);
+      const auto extended = Dword(context.r[27]);
+      if (!status || !length || !extended) break;
+      // The matched Complete just executed the actual Status store. Its
+      // pinned instructions cleared Context and stored Length/Extended using
+      // these registers. The idle eventless request has no other user fields.
+      // Do not reread the client's memory, which may belong to the successor.
+      const std::array<uint32_t, 7> result{*status, *length, 0, 0, 0, 0, *extended};
+      if (!media.request.MatchesPublishedResult(complete.provider[0], complete.provider[1],
+                                                complete.provider[2], result)) break;
+      completion.result_published = true;
+      record.dash_read_destination.store(DashReadDestination::kPublished, std::memory_order_release);
+      auto* kernel = s.kernel;
+      lock.unlock();
+      global.unlock();
+      NativeMediaService::ReleaseDashTitleReadClientBacking(kernel, Capture(std::move(selected)));
+      return;
+    }
+    case kTitleCompleteTaskExchange: {
+      const auto previous = Dword(context.r[9]);
+      if (!completion.result_published || completion.exchange != Exchange::kUnobserved || !previous) break;
+      if (!*previous) completion.exchange = Exchange::kEmpty;
+      else if (record.task && *previous == (record.task | 1u)) completion.exchange = Exchange::kOwnReference;
+      break;
+    }
+    case kDashCompleteClose:
+      if (completion.exchange == Exchange::kOwnReference && value == std::optional(record.task | 1u))
+        complete.close_entered = true;
+      break;
+    case kDashCompleteCloseReturned:
+      if (complete.close_entered && Dword(context.lr) == std::optional(kDashCompleteCloseReturned))
+        completion.close_returned = true;
+      break;
+    case kTitleCompleteFree:
+      if (value == std::optional(record.envelope) &&
+          (completion.exchange == Exchange::kEmpty || completion.close_returned)) complete.free_entered = true;
+      break;
+    case kDashCompleteFreeReturned:
+      if (complete.free_entered && record.revoked && Dword(context.lr) == std::optional(kDashCompleteFreeReturned))
+        terminal.envelope_free_returned = true;
+      break;
+  }
+} catch (...) {}
+
+void NativeXmsgProvenance::ObserveDashCompleteEntry(void* raw) noexcept try {
+ if (kDashTitleReadOwnsRetirement) ObserveDashTitleCompleteEntry(raw);
+ if(!HasActiveDashImport() || !raw)return;
+ auto& c=*static_cast<cpu::ppc::PPCContext*>(raw);
+ if(Dword(c.lr)!=std::optional(0x81706798u))return;
+ const auto owner=Lookup(c.kernel_state);if(!owner)return;
+ auto& s=*owner->state_;
+ std::shared_ptr<Capture::Record> r;
+ State::TerminalNotices notices;
+ {
+  std::lock_guard lock(s.mutex);
+  if(s.retired || !s.kernel ||
+      (!s.config.dash_import_dispatch && !s.config.dash_video_dispatch))return;
+  const auto frame=Actual(*s.kernel,c,kIdentityServiceComplete);
+  if(!frame)return;
+  r=s.Unique(notices, [&](const auto& item){
+    return item.UsesPrivateWait() && item.callback_entered && !item.dash.completion.function &&
+        SameThread(*frame,item.callback) && Dword(c.r[3])==std::optional(item.dash.overlap);
+  });
+ }
+ // Only imported FA records match. No SAVE observer can be bound here.
+ State::DeliverTerminalNotices(std::move(notices));
+ if(!r)return;
+ // Validate the complete original body once for this admitted completion.
+ // Entry has not modified r4/r5 or the private overlap yet.
+ if(!s.CodeCurrent(kIdentityServiceComplete))return;
+ const auto fact=CurrentDispatch(raw,Capture(r));
+ if(!fact || fact->delivery!=Delivery::kQueuedTask || fact->provider_callback!=0x816FF868 ||
+    fact->provider_message!=0x80000007 || fact->provider_argument!=fact->envelope ||
+    fact->app!=0xFA || fact->message!=r->producer.message || !fact->task ||
+    (r->media_video_start && (!fact->task->original_queued_flags ||
+      !NativeMediaTitleReadOrdinal::MatchesDedicatedWorker(*fact->task->original_queued_flags))))return;
+ const auto status=Dword(c.r[4]),extended=Dword(c.r[5]);
+ if(!status || (*status!=0 && *status!=0x65B) || !extended)return;
+ std::lock_guard lock(s.mutex);
+ if(!s.Live(*r) || !r->dash.pending || !r->dash.event_ref ||
+    r->native_overlap!=r->dash.overlap ||
+    r->dash.completion.function || !s.kernel)return;
+ const auto frame=Actual(*s.kernel,c,kIdentityServiceComplete);
+ if(!frame || !s.CurrentProvider(*r,*frame,XThread::GetCurrentThread()) ||
+    Dword(c.r[3])!=std::optional(r->dash.overlap))return;
+ r->dash.completion=*frame;
+ r->dash.backend_status=*status;
+ r->dash.extended=*extended;
+}catch(...){}
+
+void NativeXmsgProvenance::ObserveDashTerminalInstruction(void* raw,uint32_t address) noexcept try {
+ if (kDashTitleReadOwnsRetirement) ObserveDashTitleTerminalInstruction(raw, address);
+ if(!HasActiveDashImport() || !raw)return;
+ const auto cut=std::find_if(kDashCuts.begin(),kDashCuts.end(),
+     [address](const auto& site){return site.address==address;});
+ if(cut==kDashCuts.end() || cut->function==kIdentityServiceCancel ||
+    cut->function==kTitleWorkerCreate)return;
+ const bool caller=cut->function==kStart;
+ auto& c=*static_cast<cpu::ppc::PPCContext*>(raw);
+ const auto owner=Lookup(c.kernel_state);if(!owner)return;
+ auto& s=*owner->state_;
+ struct Exit {State& state;bool entered=false;
+  ~Exit(){if(entered){std::lock_guard lock(state.mutex);--state.hooks;}}
+ } exit{s};
+ {
+  std::lock_guard lock(s.mutex);
+  if(s.retired || (!s.config.dash_import_dispatch && !s.config.dash_video_dispatch) ||
+      !s.kernel || s.hooks==SIZE_MAX)return;
+  ++s.hooks;exit.entered=true;
+ }
+ // Original Start/Complete entry pinned the function while the root was
+ // live. Compile-time instruction cuts plus the retained exact frame identify
+ // the continuation without rehashing native text on each terminal edge.
+ auto body=Actual(*s.kernel,c,cut->function);
+ const uint32_t depth=caller?(address==kDashStartRestore?0u:0xD0u):0xA0u;
+ if(!body || body->sp>UINT32_MAX-depth)return;
+ body->sp+=depth;
+ const auto value=Dword(c.r[3]);
+ // ReadNativeWaitSnapshot uses GCRC. Respect the established GCRC -> State
+ // order whenever a cut also reads packet/overlap words.
+ auto read=global_critical_region::AcquireDirect();
+ // A real intervening BL changes the live PPC LR. Both pinned prologues
+ // saved incoming r12 at original SP-8; use that original frame identity.
+ const auto saved_lr=Word(*s.kernel->memory(),body->sp-8);
+ if(!saved_lr)return;
+ body->lr=*saved_lr;
+ std::lock_guard lock(s.mutex);
+ std::shared_ptr<Capture::Record> selected;
+ for(const auto& weak:s.records) {
+  auto r=weak.lock();
+  if(!r || r->released || !r->UsesPrivateWait() || !r->start_entered ||
+     (caller?r->start!=*body:r->dash.completion!=*body))continue;
+  if(selected)return; // Ambiguity never earns a positive receipt.
+  selected=std::move(r);
+ }
+ if(!selected)return;
+ auto& d=selected->dash;
+ auto& memory=*s.kernel->memory();
+ const uint32_t sp=body->sp-depth;
+ switch(address) {
+  case kDashStartCopyReturned:
+   if(value && int32_t(*value)<0)d.no_packet=true;
+   break;
+  case kDashStartAppNotFound:
+   d.no_packet=true;
+   break;
+  case kDashStartEventCreated: {
+   if(d.create_seen || !value || sp>UINT32_MAX-0x78)break;
+   d.create_seen=true;
+   if(int32_t(*value)<0)d.event_result_known=true;
+   else {
+    d.event=Word(memory,sp+0x6C).value_or(0);
+    if(d.event){d.overlap=sp+0x60;d.event_result_known=true;}
+   }
+   break;
+  }
+  case kDashStartPending:
+   if(d.event && d.overlap && selected->envelope &&
+      Dword(c.r[27])==std::optional(d.overlap) && Dword(c.r[30])==std::optional(selected->envelope) &&
+      Word(memory,selected->envelope+8)==std::optional(d.overlap) &&
+      Word(memory,d.overlap+8)==std::optional(selected->envelope) &&
+      Word(memory,selected->envelope+0x14)==std::optional(0u)) {
+    d.event_ref=Word(memory,selected->envelope+0x10).value_or(0);
+    d.pending=bool(d.event_ref);
+   }
+   break;
+  case kDashStartScheduleReturned:
+   if(d.pending && selected->schedule_entered && selected->delivery==Delivery::kQueuedTask &&
+      !d.schedule_returned && value) {
+    d.schedule_returned=true;d.schedule_failed=int32_t(*value)<0;
+    // This original BA440 return can propagate the exact allocator failure.
+    // Missing birth metadata or a later worker/queue failure cannot do so.
+    d.schedule_refused_before_birth=d.schedule_failed && !selected->birth_generation &&
+        d.allocator_failure==value;
+   }
+   break;
+  case kDashStartWaitReturned: {
+   const auto status = d.overlap ? Word(memory, d.overlap) : std::nullopt;
+   if(d.schedule_returned && !d.schedule_failed && d.overlap &&
+      Dword(c.r[27])==std::optional(d.overlap) &&
+      (status==std::optional(0u) || status==std::optional(0x65Bu))) {
+    auto& video = selected->media_video_start;
+    if (!video) {
+     d.wait_returned = true;
+    } else if (value == status && d.published &&
+               Word(memory, d.overlap + 0x18) == std::optional(d.extended)) {
+     video->extended_after_wait = d.extended;
+     d.wait_returned = true;
+    }
+   }
+   break;
+  }
+  case VideoStart::kTlsStoreReturned:
+   if (auto& video = selected->media_video_start; video &&
+       d.wait_returned && video->extended_after_wait &&
+       body->pcr && body->pcr <= UINT32_MAX - 0x150 &&
+       Word(memory, body->pcr + 0x150) == std::optional(0u)) {
+    const auto tls = Word(memory, body->pcr + 0x100);
+    if (tls && *tls && *tls <= UINT32_MAX - 0x160 &&
+        Word(memory, *tls + 0x160) == video->extended_after_wait)
+      video->tls_returned = true;
+   }
+   break;
+  case kDashStartFailureRefsReleased:
+   if(d.pending && Dword(c.r[28]) && int32_t(*Dword(c.r[28]))<0 &&
+      Dword(c.r[30])==std::optional(selected->envelope))
+    d.failure_refs_released=true;
+   break;
+  case kDashStartCloseReturned:
+   if(d.event && value && int32_t(*value)>=0 && Dword(c.r[27])==std::optional(d.overlap))
+    d.handle_closed=true;
+   break;
+  case kDashStartFreeReturned:
+   if(selected->envelope && Dword(c.r[30])==std::optional(selected->envelope))
+    d.packet_freed=true;
+   break;
+  case kDashStartRestore:
+   if(!d.start_restore && value && Dword(c.r[28])==value) {
+    d.return_status=*value;d.start_restore=true;
+   }
+   break;
+  case kDashCompletePublished:
+   if(d.pending && Dword(c.r[30])==std::optional(d.overlap) &&
+      Dword(c.r[31])==std::optional(selected->envelope) &&
+      Word(memory,d.overlap)==std::optional(d.backend_status) &&
+      Word(memory,d.overlap+0x18)==std::optional(d.extended))
+    d.published=true;
+   break;
+  case kDashCompleteSignalReturned:
+   if(d.published && Dword(c.r[31])==std::optional(selected->envelope) &&
+      Word(memory,selected->envelope+0x10)==std::optional(d.event_ref))
+    d.signalled=true;
+   break;
+  case kDashCompleteEventReleaseReturned:
+   if(d.signalled)d.event_ref_released=true;
+   break;
+  case kDashCompleteClose:
+   if(d.event_ref_released && selected->task && value==std::optional(selected->task|1u) &&
+      Dword(c.r[31])==std::optional(selected->envelope))
+    d.task_close_entered=true;
+   break;
+  case kDashCompleteCloseReturned:
+   if(d.task_close_entered)d.task_ref_closed=true;
+   break;
+  case kDashCompleteFreeReturned:
+   if(d.task_ref_closed && Dword(c.r[31])==std::optional(selected->envelope))
+    d.packet_freed=true;
+   break;
+ }
+}catch(...){}
+
+void NativeXmsgProvenance::ObserveDashCallbackReturn(void* raw) noexcept try {
+ if(!HasActiveDashImport() || !raw)return;
+ auto& c=*static_cast<cpu::ppc::PPCContext*>(raw);
+ const auto task=Dword(c.r[31]);
+ if(Dword(c.lr)!=std::optional(0x816B8B64u) || !task || !*task)return;
+ // This builtin runs immediately before the neutral ledger settles the
+ // same common post-BL cut. CurrentTaskExecution still proves its selected
+ // birth and callback operands, even though generic packet facts closed.
+ const auto actual=NativeProfileIdentityOwner::CurrentTaskExecution(raw,*task);
+ if(!actual || actual->callback!=kCallback || actual->callback_lr!=0x816B8B64u ||
+    Dword(c.r[1])!=std::optional(actual->body_sp))return;
+ const auto owner=Lookup(c.kernel_state);if(!owner)return;
+ auto& s=*owner->state_;
+ std::shared_ptr<Capture::Record> record;
+ {
+  std::lock_guard lock(s.mutex);
+  if(s.retired || !s.kernel)return;
+  for(const auto& weak:s.records) {
+   auto r=weak.lock();
+   if(!r || r->released || !r->execution || !SameExecution(*r->execution,*actual))continue;
+   const bool imported = r->UsesPrivateWait() && r->dash.packet_freed;
+   const bool public_read = kDashTitleReadOwnsRetirement && r->media_title_start &&
+       r->media_terminal && r->media_terminal->envelope_free_returned;
+   if (!imported && !public_read) continue;
+   if(record)return;
+   record=std::move(r);
+  }
+  if(!record)return;
+  if (record->media_title_start) record->media_terminal->worker_callback_returned = true;
+  else record->dash.callback_returned = true;
+ }
+ Capture observed(std::move(record));
+ if (kDashTitleReadOwnsRetirement && observed.record_->media_title_start)
+   NotifyDashTitleReadIfRetired(observed);
+ else if (observed.record_->media_video_start)
+   NotifyDashVideoIfRetired(observed);
+ else RetireDashIfJoined(observed);
+}catch(...){}
 
 void NativeXmsgProvenance::ObserveEntry(void* raw,uint64_t address) noexcept {
  if(!raw || address>UINT32_MAX || !HooksFunction(uint32_t(address)))return;
  auto& c=*static_cast<cpu::ppc::PPCContext*>(raw);
  if(uint32_t(address)==kIdentityServiceComplete){
-  (void)NativeProfileIdentityOwner::ObserveIdentityServiceFastBoundary(raw,uint32_t(address),false);return;
+  (void)NativeProfileIdentityOwner::ObserveIdentityServiceFastBoundary(raw,uint32_t(address),false);
+  ObserveDashCompleteEntry(raw);
+  return;
  }
  if(uint32_t(address)==kFree && NativeProfileIdentityOwner::ObserveIdentityServiceFastBoundary(
       raw,uint32_t(address),false))return;
  const auto owner=Lookup(c.kernel_state);if(!owner)return;auto& s=*owner->state_;
- struct Exit{State& state;bool entered=false;~Exit(){if(entered){std::lock_guard lock(state.mutex);--state.hooks;}}} exit{s};
+ State::TerminalHookExit exit{s};
  std::shared_ptr<Capture::Record> touched;
  const auto at=uint32_t(address);
  try {
@@ -442,6 +2493,8 @@ void NativeXmsgProvenance::ObserveEntry(void* raw,uint64_t address) noexcept {
   }
   if(at==kIdentityServiceProducer || at==kIdentityServiceAccept ||
      at==kIdentityServiceComplete || at==kIdentityServiceCancel){
+   if (kDashTitleReadOwnsRetirement && at == kIdentityServiceCancel)
+     ObserveDashTitleNativeCancelEntry(raw);
    NativeProfileIdentityOwner::ObserveIdentityServiceBoundary(raw,at,false);return;
   }
   if(at==kStartWrapper){
@@ -460,33 +2513,70 @@ void NativeXmsgProvenance::ObserveEntry(void* raw,uint64_t address) noexcept {
    NativeProfileIdentityOwner::ObserveIdentityServiceBoundary(raw,at,false);
    const auto pointer=Dword(c.r[3]);if(!pointer)return;
    std::lock_guard lock(s.mutex);
-   s.Revoke(*pointer);
+   s.Revoke(*pointer, exit.notices);
    return; // Revocation, never a native free/completion/refcount receipt.
   }
   if(at==kRequest || at==kRequestEx || at==kStartWrapper){
-   std::lock_guard lock(s.mutex);
-   auto record=s.Unique([&](const auto& r){return r.producer_thread==thread &&
-       !r.wrapper_entered && r.producer.wrapper==at &&
-       EnteredFrom(*frame,r.producer.producer,r.producer.producer_instruction,0);});
+   std::unique_lock lock(s.mutex);
+   auto record=s.Unique(exit.notices, [&](const auto& r){
+    if(r.imported_start)return s.ImportedWrapperFrame(r,c,*frame,thread);
+    return r.producer_thread==thread && !r.wrapper_entered && r.producer.wrapper==at &&
+       EnteredFrom(*frame,r.producer.producer,r.producer.producer_instruction,0);
+   });
+   if(record && record->imported_start){
+    touched=record;
+    const auto version=record->version;
+    const auto expected=record->imported_start->title;
+    const uint64_t required_foreground=record->imported_start->foreground_generation;
+    lock.unlock();
+    uint64_t foreground_generation=0;
+    const auto title=CurrentFlashImportTitle(c,foreground_generation,true);
+    const bool current=title && foreground_generation==required_foreground &&
+        Module{title->hmodule_ptr(),title->load_generation()}==expected;
+    lock.lock();
+    if(record->version!=version || !s.ImportedWrapperFrame(*record,c,*frame,thread))return;
+    if(!current || !s.PublicArguments(*record,c,true)){s.Invalidate(*record, exit.notices);return;}
+    record->wrapper=*frame;record->wrapper_entered=true;++record->version;return;
+   }
    bool inner=false;
    if(!record && at==kRequest){
-    record=s.Unique([&](const auto& r){return r.producer_thread==thread &&
+    record=s.Unique(exit.notices, [&](const auto& r){return r.producer_thread==thread &&
       r.producer.wrapper==kRequestEx && r.wrapper_entered && !r.wrapper_returned &&
       !r.inner_entered && EnteredFrom(*frame,r.wrapper,0x816A327C,0x90);});inner=bool(record);
    }
    if(!record)return;touched=record;
    if(!s.PublicArguments(*record,c,record->producer.form==Form::kDirectStart)){
-    record->Invalidate();return;
+    s.Invalidate(*record, exit.notices);return;
    }
    if(inner){record->inner_wrapper=*frame;record->inner_entered=true;}
    else {record->wrapper=*frame;record->wrapper_entered=true;}
    ++record->version;return;
   }
   if(at==kStart){
+   std::optional<decltype(global_critical_region::AcquireDirect())> media_memory;
+   if (kDashTitleReadOwnsRetirement &&
+       (frame->lr == NativeMediaTitleReadOrdinal::kStart + 4 ||
+        frame->lr == kHostGuestCallReturn)) {
+    // Keep the alias/packet read's GCRC -> metadata lock order. The disabled
+    // or unrelated common Start route does not acquire a new allocator lock.
+    media_memory.emplace(global_critical_region::AcquireDirect());
+   }
    std::lock_guard lock(s.mutex);
-   const auto r=s.Unique([&](const auto& r){
+   const auto r=s.Unique(exit.notices, [&](const auto& r){
+    if (r.media_video_start) {
+     return r.producer.form == Form::kMediaVideoStartEx && r.producer_thread == thread &&
+         r.media_video_start->origin.context_ == raw && !r.start_entered &&
+         frame->lr == kHostGuestCallReturn && SameThread(*frame, r.producer.producer) &&
+         r.producer.producer.sp >= cpu::kGuestCallExecuteStackPadding &&
+         frame->sp == r.producer.producer.sp - cpu::kGuestCallExecuteStackPadding;
+    }
+    if (r.media_title_start) {
+     return r.producer.form == Form::kMediaTitleStartEx && r.producer_thread == thread &&
+         !r.start_entered && EnteredFrom(*frame, r.producer.producer, r.producer.producer_instruction, 0);
+    }
     if(r.producer_thread!=thread || !r.wrapper_entered || r.wrapper_returned || r.start_entered)return false;
-    if(r.producer.form==Form::kDirectStart)return SameThread(*frame,r.wrapper) &&
+    if(r.producer.form==Form::kDirectStart || r.producer.form==Form::kImportedStart)
+     return SameThread(*frame,r.wrapper) &&
       frame->sp==r.wrapper.sp && frame->lr==r.wrapper.lr;
     if(r.producer.wrapper==kRequestEx && !r.inner_entered)
      return EnteredFrom(*frame,r.wrapper,0x816A3230,0x90);
@@ -494,33 +2584,47 @@ void NativeXmsgProvenance::ObserveEntry(void* raw,uint64_t address) noexcept {
     return !r.inner_returned && EnteredFrom(*frame,parent,0x816A318C,0x80);
    });
    if(!r)return;touched=r;
+   if (r->media_title_start && !DashTitleMediaStartArguments(*s.kernel->memory(), c,
+           r->media_title_start->ordinal_sp, frame->lr, r->media_title_start->request)) {
+    s.Invalidate(*r, exit.notices);
+    return;
+   }
    const auto options=Dword(c.r[8]);
-   const uint32_t expected_options=frame->lr==0x816A3234?frame->sp+0x50:0;
-   if(!s.PublicArguments(*r,c,true) || !options || *options!=expected_options){r->Invalidate();return;}
+   if (r->media_video_start) {
+    const auto& origin = r->media_video_start->origin;
+    if (DashVideoArguments(*s.kernel->memory(), c, origin.frame(), origin.arguments()) !=
+        std::optional(origin.words())) { s.Invalidate(*r, exit.notices); return; }
+   }
+   const uint32_t expected_options = r->media_video_start ?
+       r->media_video_start->origin.arguments()[5] :
+       r->media_title_start ? frame->sp + 0x58 :
+       frame->lr == 0x816A3234 ? frame->sp + 0x50 : 0;
+   if(!s.PublicArguments(*r,c,true) || !options || *options!=expected_options){s.Invalidate(*r, exit.notices);return;}
    r->start=*frame;r->start_entered=true;r->parameters=*options;++r->version;return;
   }
   if(at==kCopy){
    std::lock_guard lock(s.mutex);
-   const auto r=s.Unique([&](const auto& r){return r.producer_thread==thread &&
+   const auto r=s.Unique(exit.notices, [&](const auto& r){return r.producer_thread==thread &&
       r.start_entered && !r.start_returned && !r.copy_entered &&
       EnteredFrom(*frame,r.start,0x816A2D2C,0xD0);});
    if(!r)return;touched=r;
    if(Dword(c.r[3])!=std::optional(r->producer.argument) ||
       Dword(c.r[4])!=std::optional(r->producer.argument_bytes) ||
       frame->sp>UINT32_MAX-0x50 || Dword(c.r[5])!=std::optional(frame->sp+0x50)){
-    r->Invalidate();return;
+    s.Invalidate(*r, exit.notices);return;
    }
    r->copier=*frame;r->copy_output=frame->sp+0x50;r->copy_entered=true;++r->version;return;
   }
   if(at==kSchedule || at==kInline){
    std::lock_guard lock(s.mutex);
-   const auto r=s.Unique([&](const auto& r){return r.producer_thread==thread &&
+   const auto r=s.Unique(exit.notices, [&](const auto& r){return r.producer_thread==thread &&
       r.start_entered && !r.start_returned && r.copy_returned && r.envelope &&
       !r.schedule_entered && EnteredFrom(*frame,r.start,at==kSchedule?0x816A2EC4:0x816A2EB4,0xD0);});
    if(!r)return;touched=r;
-   if(Dword(c.r[3])!=std::optional(kCallback) || Dword(c.r[4])!=std::optional(r->envelope) ||
+   if(((r->media_title_start || r->media_video_start) && at != kSchedule) ||
+      Dword(c.r[3])!=std::optional(kCallback) || Dword(c.r[4])!=std::optional(r->envelope) ||
       Dword(c.r[5])!=std::optional(r->parameters) ||
-      (at==kSchedule && Dword(c.r[6])!=std::optional(r->envelope+0x18))){r->Invalidate();return;}
+      (at==kSchedule && Dword(c.r[6])!=std::optional(r->envelope+0x18))){s.Invalidate(*r, exit.notices);return;}
    r->schedule=*frame;r->schedule_entered=true;
    r->delivery=at==kSchedule?Delivery::kQueuedTask:Delivery::kInlineTask;++r->version;return;
   }
@@ -528,7 +2632,7 @@ void NativeXmsgProvenance::ObserveEntry(void* raw,uint64_t address) noexcept {
    const auto packet=Dword(c.r[3]);if(!packet)return;
    {
     std::lock_guard lock(s.mutex);
-    touched=s.Unique([&](const auto& r){return r.envelope==*packet && r.task && r.birth_generation &&
+    touched=s.Unique(exit.notices, [&](const auto& r){return r.envelope==*packet && r.task && r.birth_generation &&
       r.schedule_entered && !r.callback_entered;});
    }
    if(!touched)return;
@@ -537,18 +2641,25 @@ void NativeXmsgProvenance::ObserveEntry(void* raw,uint64_t address) noexcept {
    const bool valid=actual && s.Execution(*touched,*actual) &&
      actual->thread==frame->thread && actual->pcr==frame->pcr && actual->body_sp==frame->sp &&
      actual->callback_lr==frame->lr &&
+     (!(touched->media_title_start || touched->media_video_start) ||
+      (actual->original_queued_flags &&
+       NativeMediaTitleReadOrdinal::MatchesDedicatedWorker(*actual->original_queued_flags))) &&
      internal::ReadNativeWaitSnapshot(*s.kernel->memory(),*packet,header) &&
      Value(header,0)==touched->producer.app && Value(header,4)==touched->producer.message &&
      Value(header,12)==touched->copied_argument;
    std::lock_guard lock(s.mutex);
    if(!s.Live(*touched))return;
-   if(!valid || touched->callback_entered){touched->Invalidate();return;}
+   if(!valid || touched->callback_entered ||
+      (touched->media_video_start &&
+       (!touched->dash.pending || Value(header,8) != touched->dash.overlap))) {
+    s.Invalidate(*touched, exit.notices);return;
+   }
    touched->execution=*actual;touched->callback=*frame;touched->callback_entered=true;
    touched->native_overlap=Value(header,8);++touched->version;return;
   }
   if(at==kInProcess){
    std::lock_guard lock(s.mutex);
-   const auto r=s.Unique([&](const auto& r){
+   const auto r=s.Unique(exit.notices, [&](const auto& r){
     if(r.producer_thread!=thread || r.producer.form!=Form::kRequestWrapper ||
        !r.wrapper_entered || r.wrapper_returned || r.inprocess_entered)return false;
     const auto& parent=r.inner_entered?r.inner_wrapper:r.wrapper;
@@ -558,14 +2669,14 @@ void NativeXmsgProvenance::ObserveEntry(void* raw,uint64_t address) noexcept {
    if(thread->native_frame_thread_identity().process_type!=X_PROCTYPE_SYSTEM || r->producer.overlap ||
       Dword(c.r[3])!=std::optional(r->producer.app) || Dword(c.r[4])!=std::optional(r->producer.message) ||
       Dword(c.r[5])!=std::optional(r->producer.argument) || Dword(c.r[6])!=std::optional(0u)){
-    r->Invalidate();return;
+    s.Invalidate(*r, exit.notices);return;
    }
    r->inprocess=*frame;r->inprocess_entered=true;r->delivery=Delivery::kDirectInProcess;++r->version;return;
   }
   if(at==0x816A2B90 || at==0x816A2C08){
    std::lock_guard lock(s.mutex);
    const bool direct=at==0x816A2B90;
-   const auto r=s.Unique([&](const auto& r){return direct?
+   const auto r=s.Unique(exit.notices, [&](const auto& r){return direct?
      r.producer_thread==thread && r.inprocess_entered && !r.inprocess_returned && !r.shared_entered &&
        EnteredFrom(*frame,r.inprocess,0x816A2FD8,0x80):
      r.callback_entered && !r.callback_returned && !r.controls_entered &&
@@ -575,7 +2686,7 @@ void NativeXmsgProvenance::ObserveEntry(void* raw,uint64_t address) noexcept {
    if(!object || !*object || (*object&3) ||
       (direct && (Dword(c.r[4])!=std::optional(r->producer.message) ||
         Dword(c.r[5])!=std::optional(r->producer.argument) || Dword(c.r[6])!=std::optional(0u))) ||
-      (!direct && Dword(c.r[4])!=std::optional(r->envelope))){r->Invalidate();return;}
+      (!direct && Dword(c.r[4])!=std::optional(r->envelope))){s.Invalidate(*r, exit.notices);return;}
    r->provider_object=*object;
    if(direct){r->shared=*frame;r->shared_entered=true;}
    else {r->controls=*frame;r->controls_entered=true;}
@@ -590,7 +2701,7 @@ void NativeXmsgProvenance::ObserveEntry(void* raw,uint64_t address) noexcept {
    State::Provider boundary{*frame,thread};boundary.serial=s.next_provider++;
    if(object && message && argument && bytes){
     boundary.object=*object;boundary.message=*message;boundary.argument=*argument;boundary.bytes=*bytes;
-    touched=s.Unique([&](const auto& r){
+    touched=s.Unique(exit.notices, [&](const auto& r){
      if(r.provider_object!=*object || std::any_of(s.providers.begin(),s.providers.end(),
          [&](const auto& older){return !older.returned && older.record.lock().get()==&r;}))return false;
      if(r.delivery==Delivery::kDirectInProcess)return r.producer_thread==thread &&
@@ -611,7 +2722,7 @@ void NativeXmsgProvenance::ObserveEntry(void* raw,uint64_t address) noexcept {
   }
  }catch(...){
   {std::lock_guard lock(s.mutex);
-   if(touched){touched->Invalidate();++touched->version;}
+   if(touched){s.Invalidate(*touched, exit.notices);++touched->version;}
    if(at==kInvoke)s.provider_overflow=true; // Lost shadow cannot lend an older fact.
   }
   // Observation failure does not deny/replace original native execution.
@@ -622,7 +2733,7 @@ void NativeXmsgProvenance::ObserveInstruction(void* raw,uint32_t address) noexce
  if(!raw || address!=kSites[0].address)return;
  auto& c=*static_cast<cpu::ppc::PPCContext*>(raw);
  const auto owner=Lookup(c.kernel_state);if(!owner)return;auto& s=*owner->state_;
- struct Exit{State& state;bool entered=false;~Exit(){if(entered){std::lock_guard lock(state.mutex);--state.hooks;}}} exit{s};
+ State::TerminalHookExit exit{s};
  std::shared_ptr<Capture::Record> record;uint64_t serial=0,version=0;
  try {
   {
@@ -650,7 +2761,7 @@ void NativeXmsgProvenance::ObserveInstruction(void* raw,uint32_t address) noexce
     NativeProfileIdentityOwner::CurrentTaskExecution(&c,record->task);
   const bool execution=record->delivery==Delivery::kDirectInProcess ||
     (actual && record->execution && s.Execution(*record,*actual) && SameExecution(*actual,*record->execution));
-  if(!scalar || !execution){std::lock_guard lock(s.mutex);record->Invalidate();++record->version;return;}
+  if(!scalar || !execution){std::lock_guard lock(s.mutex);s.Invalidate(*record, exit.notices);++record->version;return;}
   auto fact=std::make_shared<DispatchFact>();fact->root=s.root;fact->public_invocation=record->producer.public_invocation;
   fact->capture=record->capture;fact->copy=record->copy_serial;fact->provider_invocation=serial;
   fact->delivery=record->delivery;fact->producer=record->producer.producer;fact->wrapper=record->wrapper;
@@ -669,7 +2780,7 @@ void NativeXmsgProvenance::ObserveInstruction(void* raw,uint32_t address) noexce
    boundary->fact=std::move(fact);
   }
  }catch(...){
-  if(record){std::lock_guard lock(s.mutex);record->Invalidate();++record->version;}
+  if(record){std::lock_guard lock(s.mutex);s.Invalidate(*record, exit.notices);++record->version;}
  }
 }
 
@@ -712,7 +2823,7 @@ void NativeXmsgProvenance::ObserveReturn(void* raw,uint64_t address) noexcept {
  if(uint32_t(address)==kFree && NativeProfileIdentityOwner::ObserveIdentityServiceFastBoundary(
       raw,uint32_t(address),true))return;
  const auto owner=Lookup(c.kernel_state);if(!owner)return;auto& s=*owner->state_;
- struct Exit{State& state;bool entered=false;~Exit(){if(entered){std::lock_guard lock(state.mutex);--state.hooks;}}} exit{s};
+ State::TerminalHookExit exit{s};
  std::shared_ptr<Capture::Record> touched;const auto at=uint32_t(address);
  try {
   {
@@ -735,13 +2846,32 @@ void NativeXmsgProvenance::ObserveReturn(void* raw,uint64_t address) noexcept {
    const Frame producer{actual->producer.thread,actual->producer.pcr,actual->producer.sp,
                         actual->producer.lr,actual->producer.function};
    std::lock_guard lock(s.mutex);
-   const auto r=s.Unique([&](const auto& r){return r.schedule_entered && !r.schedule_returned &&
+   const auto r=s.Unique(exit.notices, [&](const auto& r){return r.schedule_entered && !r.schedule_returned &&
       !r.task && r.schedule==producer;});
    if(!r)return;touched=r;
-   if(int32_t(actual->native_status)<0)return; // No failed allocation birth.
+   if(int32_t(actual->native_status)<0){
+    if(r->UsesPrivateWait() && r->delivery==Delivery::kQueuedTask &&
+       !actual->validated_birth && !actual->task && !actual->birth_generation)
+      r->dash.allocator_failure=actual->native_status;
+    if(r->producer.indexed_package && r->delivery==Delivery::kQueuedTask &&
+       !actual->validated_birth && !actual->task && !actual->birth_generation)
+      r->indexed_allocator_failure=actual->native_status;
+    if (r->media_title_start && r->delivery == Delivery::kQueuedTask &&
+        !actual->validated_birth && !actual->task && !actual->birth_generation)
+      r->media_title_start->allocation_failure = actual->native_status;
+    return; // No failed allocation birth.
+   }
    if(!actual->validated_birth || !actual->task || (actual->task&3) ||
-      !actual->birth_generation || !actual->birth_origin){r->Invalidate();return;}
+      !actual->birth_generation || !actual->birth_origin){s.Invalidate(*r, exit.notices);return;}
+   if (actual->terminal_receipt &&
+       (actual->terminal_capture != r->capture || actual->terminal_copy != r->copy_serial ||
+        (!r->producer.overlap && !r->producer.indexed_package &&
+         !(r->media_video_start && r->dash.pending)) ||
+        r->terminal_receipt)) {
+    s.Invalidate(*r, exit.notices);return;
+   }
    r->task=actual->task;r->birth_generation=actual->birth_generation;r->birth_origin=actual->birth_origin;
+   r->terminal_receipt=actual->terminal_receipt;
    ++r->version;return;
   }
   if(at!=kSchedule && at!=kInline && !s.CodeCurrent(at)){
@@ -749,6 +2879,8 @@ void NativeXmsgProvenance::ObserveReturn(void* raw,uint64_t address) noexcept {
   }
   if(at==kIdentityServiceProducer || at==kIdentityServiceAccept ||
      at==kIdentityServiceComplete || at==kIdentityServiceCancel || at==kFree){
+   if (kDashTitleReadOwnsRetirement && at == kIdentityServiceCancel)
+     ObserveDashTitleNativeCancelReturn(raw);
    NativeProfileIdentityOwner::ObserveIdentityServiceBoundary(raw,at,true);return;
   }
   const auto* thread=XThread::GetCurrentThread();
@@ -758,21 +2890,52 @@ void NativeXmsgProvenance::ObserveReturn(void* raw,uint64_t address) noexcept {
    if(current){
     current->unavailable=true;
     if(const auto r=current->record.lock()){
-     r->Invalidate();
+     s.Invalidate(*r, exit.notices);
     }
    }
    for(auto& earlier:s.providers)if(!earlier.returned && earlier.actual_thread==thread && earlier.frame==*frame){
     earlier.returned=true;earlier.unavailable=true;
     if(const auto r=earlier.record.lock()){
-     r->Invalidate();
+     s.Invalidate(*r, exit.notices);
     }
    }
    return; // Never settle a different provider's completion.
   }
+  if (kDashTitleReadOwnsRetirement && at == kStart) {
+   // The epilogue's restore cut captures the original outcome; only this
+   // actual own-return closes the caller. Native Free may already have
+   // revoked dispatch, so locate the exact historical frame without Live().
+   std::lock_guard lock(s.mutex);
+   std::shared_ptr<Capture::Record> media_record;
+   for (const auto& weak : s.records) {
+    auto candidate = weak.lock();
+    if (!candidate || candidate->released || candidate->unavailable ||
+        (!candidate->media_video_start &&
+         (!candidate->media_title_start || !candidate->media_terminal)) ||
+        !candidate->start_entered || candidate->start_returned || candidate->start != *frame) continue;
+    if (media_record) return;
+    media_record = std::move(candidate);
+   }
+   if (media_record) {
+    if (media_record->media_video_start) {
+     if (media_record->dash.start_restore &&
+         Dword(c.r[3]) == std::optional(media_record->dash.return_status))
+       media_record->start_returned = true;
+     return;
+    }
+    if (!media_record->media_terminal->start_returned &&
+        media_record->media_title_start->start_restore_result == Dword(c.r[3]) &&
+        media_record->media_title_start->start_restore_result) {
+     media_record->start_returned = true;
+     media_record->media_terminal->start_returned = true;
+    }
+    return;
+   }
+  }
   uint64_t version=0;
   {
    std::lock_guard lock(s.mutex);
-   touched=s.Unique([&](const auto& r){
+   touched=s.Unique(exit.notices, [&](const auto& r){
     if(at==kCopy)return r.copy_entered && !r.copy_returned && r.copier==*frame;
     if(at==kStart)return r.start_entered && !r.start_returned && r.start==*frame;
     if(at==kSchedule || at==kInline)return r.schedule_entered && !r.schedule_returned && r.schedule==*frame;
@@ -797,16 +2960,23 @@ void NativeXmsgProvenance::ObserveReturn(void* raw,uint64_t address) noexcept {
     copied_argument=touched->producer.argument?*envelope+kEnvelopeBytes:0;
     if(argument==std::optional(copied_argument)){
      if(touched->identity_service_metadata_only)valid=true;
-     else {payload=s.ReadCopiedPayload(*s.kernel->memory(),*envelope+kEnvelopeBytes,
-         touched->producer.argument_bytes);valid=bool(payload);}
+     else {
+      payload=s.ReadCopiedPayload(*s.kernel->memory(),*envelope+kEnvelopeBytes,
+                                  touched->producer.argument_bytes);
+      valid=payload && (!touched->media_title_start ||
+          touched->media_title_start->request.MatchesCopiedRequest(*envelope, copied_argument, *payload)) &&
+          (!touched->media_video_start || VideoStart::MatchesCopy(*envelope, copied_argument,
+              *payload, touched->media_video_start->origin.words()));
+     }
     }
    }
    std::lock_guard lock(s.mutex);
    s.BindCopiedPayload(*touched,version,success,valid,envelope.value_or(0),
-       copied_argument,std::move(payload));return;
+       copied_argument,std::move(payload),exit.notices,Dword(c.r[3]));
+   return;
   }
   std::lock_guard lock(s.mutex);if(!s.Live(*touched) || touched->version!=version)return;
-  if(at==kStart)touched->start_returned=true;
+  if(at==kStart)s.ObserveStartReturn(*touched,Dword(c.r[3]),exit.notices);
   else if(at==kSchedule || at==kInline)touched->schedule_returned=true;
   else if(at==kCallback)touched->callback_returned=true;
   else if(at==kInProcess)touched->inprocess_returned=true;
@@ -817,7 +2987,7 @@ void NativeXmsgProvenance::ObserveReturn(void* raw,uint64_t address) noexcept {
   ++touched->version;
  }catch(...){
   std::lock_guard lock(s.mutex);
-  if(touched){touched->Invalidate();++touched->version;}
+  if(touched){s.Invalidate(*touched, exit.notices);++touched->version;}
   if(at==kInvoke)s.provider_overflow=true;
  }
 }
@@ -884,7 +3054,7 @@ NativeXmsgProvenance::CaptureTitleTaskProducer(void* raw,uint32_t function) noex
  if(!raw || (function!=kSchedule && function!=kInline))return {};
  auto& c=*static_cast<cpu::ppc::PPCContext*>(raw);
  const auto owner=Lookup(c.kernel_state);if(!owner)return {};auto& s=*owner->state_;
- struct Exit{State& state;bool entered=false;~Exit(){if(entered){std::lock_guard lock(state.mutex);--state.hooks;}}} exit{s};
+ State::TerminalHookExit exit{s};
  {
   std::lock_guard lock(s.mutex);
   if(s.retired || !s.kernel || s.hooks==SIZE_MAX)return {};
@@ -895,7 +3065,7 @@ NativeXmsgProvenance::CaptureTitleTaskProducer(void* raw,uint32_t function) noex
  if(!thread || thread->native_frame_thread_identity().process_type!=X_PROCTYPE_TITLE ||
     !frame || !s.CodeCurrent(kStart) || !s.CodeCurrent(kCopy))return {};
  std::lock_guard lock(s.mutex);
- const auto record=s.Unique([&](const auto& r){return r.producer_thread==thread &&
+ const auto record=s.Unique(exit.notices, [&](const auto& r){return r.producer_thread==thread &&
      r.schedule_entered && !r.schedule_returned && r.schedule==*frame &&
      r.start_entered && !r.start_returned && r.copy_returned && r.copy_serial && r.envelope;});
  if(!record || Dword(c.r[3])!=std::optional(kCallback) ||
@@ -904,6 +3074,9 @@ NativeXmsgProvenance::CaptureTitleTaskProducer(void* raw,uint32_t function) noex
     (function==kSchedule && Dword(c.r[6])!=std::optional(record->envelope+0x18)))return {};
  return TitleTaskProducerFact{s.root,*frame,record->capture,record->copy_serial,
      uint32_t(thread->native_frame_thread_identity().process_type),kCallback,
-     record->envelope,record->parameters,function==kSchedule?record->envelope+0x18:0};
+     record->envelope,record->parameters,function==kSchedule?record->envelope+0x18:0,
+     function==kSchedule && (record->producer.overlap ||
+                               record->producer.indexed_package ||
+                               (record->media_video_start && record->dash.pending))};
 }catch(...){return {};}
 }  // namespace xe::kernel

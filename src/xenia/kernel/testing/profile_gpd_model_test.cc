@@ -1767,6 +1767,70 @@ struct GpdReloadNamespaceHolder {
   ~GpdReloadNamespaceHolder() { Release(); }
 };
 }  // namespace
+TEST_CASE("Ordinary settings completion waits for the namespace after durable Done",
+          "[profile_gpd_transaction][settings_namespace_handoff]") {
+  ModelFixture f;
+  auto model = f.Authority();
+  xam::ProfileGpdWriter writer{model, f.intent_owner, f.recovery};
+  std::error_code error;
+  const auto original = model->CaptureOrigin(error);
+  REQUIRE(original);
+  REQUIRE_FALSE(error);
+
+  xam::ProfileGpdMutation command;
+  command.kind = xam::ProfileGpdMutationKind::kSetSettings;
+  command.title_id = kDashboardID;
+  command.request_id = model->AllocateRequestId(error);
+  REQUIRE_FALSE(error);
+  command.settings.emplace_back(xam::UserSettingId::XPROFILE_GAMERCARD_CRED,
+                                11);
+
+  std::future<xam::ProfileGpdTransactionAttempt> completion;
+  GpdReloadNamespaceHolder holder;
+  REQUIRE(holder.ready.wait_for(std::chrono::seconds(2)) ==
+          std::future_status::ready);
+  completion = std::async(std::launch::async, [&] {
+    return writer.Submit(command, original->stamp);
+  });
+  bool done = false;
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(2);
+  while (!done && std::chrono::steady_clock::now() < deadline) {
+    // Observe the name only. The intent reader would join the same storage
+    // guard and can refuse while the writer publishes the Done record.
+    for (const auto& entry :
+         std::filesystem::directory_iterator(f.intent_owner->root()->path())) {
+      if (entry.path().filename().string().starts_with("done-")) {
+        done = true;
+        break;
+      }
+    }
+    if (!done) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  REQUIRE(done);
+  CHECK(completion.wait_for(std::chrono::milliseconds(200)) ==
+        std::future_status::timeout);
+  const auto before_release = model->CaptureRead(error);
+  REQUIRE(before_release);
+  CHECK(before_release->origin.stamp.model_version ==
+        original->stamp.model_version);
+  holder.Release();
+  CHECK_FALSE(holder.watchdog_released.load());
+  const auto committed = completion.get();
+  REQUIRE_FALSE(committed.error);
+  REQUIRE(committed.state == xam::ProfileGpdTransactionAttempt::State::kCommitted);
+  CHECK(committed.storage.done_durable);
+  const auto actual = model->CaptureRead(error);
+  REQUIRE(actual);
+  CHECK(actual->origin.stamp.model_version == original->stamp.model_version + 1);
+  const auto* setting = actual->models->dashboard.GetSetting(
+      uint32_t(xam::UserSettingId::XPROFILE_GAMERCARD_CRED));
+  REQUIRE(setting);
+  CHECK(int32_t(setting->base_data.s32) == 11);
+}
+
 TEST_CASE(
     "Fresh GPD reload preserves model and cache across real namespace "
     "contention and retry",

@@ -42,6 +42,7 @@
 #include "xenia/kernel/native_profile_identity_tasks.h"
 #include "xenia/kernel/native_profile_identity_wake_owner.h"
 #include "xenia/kernel/native_system_allocation_authority.h"
+#include "xenia/kernel/native_system_content.h"
 #include "xenia/kernel/native_system_task_continuation.h"
 #include "xenia/kernel/native_system_ui_service.h"
 #include "xenia/kernel/native_system_ui_startup.h"
@@ -71,8 +72,9 @@ struct TaskAllocationCut {
  const void* owner=nullptr;cpu::ppc::PPCContext* context=nullptr;
  cpu::ThreadState* cpu=nullptr;AllocationFact fact;bool available=false;
 };
-// Scalar cut scratch, not a Task/identity registry. Only the private common
-// return adapter can consume it, on this exact host thread before PPC resumes.
+// Scalar cut and optional passive terminal cell, not a Task/identity
+// registry. Only the private common return adapter can consume it, on this
+// exact host thread before PPC resumes.
 thread_local TaskAllocationCut task_allocation_cut;
 void ClearTaskAllocationCut() noexcept {task_allocation_cut={};}
 struct PublishTaskAllocationCut {
@@ -93,6 +95,11 @@ AllocationFact AllocationReturnFact(Frame allocator,Frame producer,uint32_t stat
 }
 static_assert(X_PROCTYPE_SYSTEM==2); // native Task/process ABI metadata policy
 constexpr uint32_t kAbort=0x80004004u;
+constexpr uint32_t kTaskAllocationOutOfMemory=0x8007000Eu;
+
+constexpr bool IsAvatarTaskRetirement(uint32_t at) noexcept {
+ return at==0x816B7490 || at==0x816B7D98 || at==0x816B7500 || at==0x816E6AB0;
+}
 constexpr uint64_t kBootUnjoinedSource=1;
 // Physical input keeps its boot origin for its entire real Task lifetime.
 // The initial common read envelope is separately unjoined, never Prepared.
@@ -3246,6 +3253,7 @@ void NativeProfileIdentityOwner::State::ReapTerminalHostMetadata(bool dispatched
  // Drop roots only outside State/dispatch/GCRC. Escaped parents/Jobs keep
  // their genuine resources; no inner revoke or native free is implied.
  captured.clear();
+ NativeSystemContent::ReapIndexedLookups(kernel);
 }catch(...){/* Every uncaptured owner remains, without guest-result changes. */}
 
 struct NativeProfileIdentityOwner::IdentityServiceOrigin::Data {
@@ -7071,7 +7079,8 @@ GuestRuntime::ExecutionResult NativeSystemTaskContinuation::InvokeOwnedProfileId
 // Observe source-neutral original Task operations. True means ONLY that the
 // optional profile guard must not claim this native invocation; it is never
 // a synthetic native success, reference, callback or data permission.
-bool NativeProfileIdentityOwner::ObserveExecutionEntry(void* raw,uint32_t at) noexcept {
+bool NativeProfileIdentityOwner::ObserveExecutionEntry(
+    void* raw,uint32_t at,uint64_t& guard_result) noexcept {
  State::HookUse hook_use;
  if(!raw || (!CommonTaskFunction(at) && !ProfileCallback(at)))return false;
  auto& c=*static_cast<cpu::ppc::PPCContext*>(raw);
@@ -7201,6 +7210,7 @@ bool NativeProfileIdentityOwner::ObserveExecutionEntry(void* raw,uint32_t at) no
   // The final native-memory/ledger admission is one cut. Match the return
   // path's GCRC -> State order: Word/QueryRangeAccess below also takes GCRC.
   // Earlier strong holders outlive both guards and unwind after their release.
+  bool allocation_exhausted=false;
   const auto admit=[&]() -> bool {
   auto memory_read=global_critical_region::AcquireDirect();
   std::lock_guard lock(s.mutex);
@@ -7244,11 +7254,12 @@ bool NativeProfileIdentityOwner::ObserveExecutionEntry(void* raw,uint32_t at) no
   }else if(exact && kind==Kind::kAllocation){
    work->output=work->second;
    if(parent->schedule){work->schedule=parent->schedule;
-    exact=s.tasks.EnterExecutionAllocation(work->schedule,*shape,work->first,work->output);
+    exact=s.tasks.EnterExecutionAllocation(work->schedule,*shape,work->first,work->output,&allocation_exhausted);
    }else{
     exact=parent->frame.function==0x816B9D68 &&
         Tasks::ClassifyAllocationProducer(parent->frame,*shape,parent->output,work->first,work->output)==Tasks::AllocationProducer::kInline;
-    if(exact)work->detached_allocation=s.tasks.BeginDetachedAllocation(*shape,1,work->output,false,true,parent->first,parent->second);
+    if(exact)work->detached_allocation=s.tasks.BeginDetachedAllocation(
+        *shape,1,work->output,false,true,parent->first,parent->second,&allocation_exhausted);
     exact=exact && work->detached_allocation;
    }
    work->execution_target=parent->execution_target;
@@ -7329,6 +7340,13 @@ bool NativeProfileIdentityOwner::ObserveExecutionEntry(void* raw,uint32_t at) no
    work->caller_code.module=caller.module;work->caller_code.load_generation=caller.load_generation;
    (void)admit();
   }
+  if(allocation_exhausted) {
+   // The original caller checks this allocator HRESULT before using output.
+   // Keep the matched own-return record so the surrounding Schedule can
+   // complete its real failure path without any published native Task.
+   c.r[3]=uint64_t(int64_t(int32_t(kTaskAllocationOutOfMemory)));
+   guard_result=0;
+  }
   return true;
  }catch(...){
   if(handled && owner && shape){auto& s=*owner->state_;std::lock_guard lock(s.mutex);
@@ -7357,6 +7375,13 @@ bool NativeProfileIdentityOwner::ObserveExecutionReturn(void* raw,uint32_t at) n
   const auto shape=s.TransportShape(c,at);if(!shape)return false;
   if(!hook_use.Acquire(s.hook_rundown,owner->state_,false))return false;
   PublishTaskAllocationCut allocation_cut{owner.get(),c,{}};
+  struct NotifyFinalDashTask {
+   KernelState* kernel;
+   std::shared_ptr<const identity_detail::NativeTaskTerminalReceipt> receipt;
+   ~NotifyFinalDashTask() {
+    if (receipt) NativeXmsgProvenance::ObserveDashTitleTaskRetired(kernel, receipt);
+   }
+  } dash_task{c.kernel_state, {}};
   {
    std::lock_guard lock(s.mutex);
    const bool unavailable_return=s.unavailable_execution_frames.Return(*shape);
@@ -7378,8 +7403,18 @@ bool NativeProfileIdentityOwner::ObserveExecutionReturn(void* raw,uint32_t at) n
   const auto actual_task=(at==0x816BA058 || at==0x816B7DE8) && code?
       NativeProfileIdentityTaskContext::Read(*s.config.catalog->calls(),*s.config.domain,at,c,work->execution_title):std::optional<uint32_t>{};
   std::shared_ptr<State::ExecutionLifetime> prepared;
+  std::shared_ptr<identity_detail::NativeTaskTerminalReceipt> terminal_receipt;
   const uint32_t value=uint32_t(c.r[3]);
   if(at==0x816B9A18 && code && int32_t(value)>=0){
+   const auto producer = work->execution_producer;
+   if (work->schedule && producer && producer->execution_title_producer &&
+       producer->execution_title_producer->requires_terminal_receipt) {
+    // Allocate only for the already authenticated TITLE/public XMsg
+    // producer, or the separately proved indexed-package Start that uses a
+    // private overlap. Final publication remains the neutral birth's duty.
+    terminal_receipt = std::shared_ptr<identity_detail::NativeTaskTerminalReceipt>(
+        new identity_detail::NativeTaskTerminalReceipt());
+   }
    prepared=std::make_shared<State::ExecutionLifetime>();prepared->targets.reserve(1);
    if(work->execution_target)prepared->targets.push_back(work->execution_target);
   }
@@ -7389,7 +7424,8 @@ bool NativeProfileIdentityOwner::ObserveExecutionReturn(void* raw,uint32_t at) n
   bool exact=code && work->execution_code_proven && !work->execution_uncertain;
   if(exact && at==0x816B9A18){
    const auto output=int32_t(value)>=0?Word(*s.kernel->memory(),work->output):std::optional<uint32_t>{};
-   const auto born=work->schedule?s.tasks.ReturnExecutionAllocation(work->schedule,*shape,value,output):
+   const auto born=work->schedule?s.tasks.ReturnExecutionAllocation(
+       work->schedule,*shape,value,output,terminal_receipt):
        work->detached_allocation?s.tasks.ReturnDetachedAllocation(work->detached_allocation,*shape,value,output):std::optional<Tasks::Birth>{};
    exact=int32_t(value)<0 || bool(born);
    if(born){
@@ -7430,6 +7466,10 @@ bool NativeProfileIdentityOwner::ObserveExecutionReturn(void* raw,uint32_t at) n
   }else if(exact && at==0x816B7490){
    exact=s.tasks.ReturnClose(*shape,value);
    if(exact && !value && work->execution_lifetime)work->execution_lifetime->native_freed=true;
+   if (NativeXmsgProvenance::kDashTitleReadOwnsRetirement && exact && !value) {
+    const auto* node = s.tasks.FindBirthConst(work->birth.generation);
+    if (node && Tasks::SameBirth(node->birth, work->birth)) dash_task.receipt = node->terminal_receipt;
+   }
   }else if(exact && (at==0x816B7D98 || at==0x816B7500)){exact=s.tasks.ReturnDeletingDestructor(*shape);
   }else if(exact && at==0x816E6AB0){exact=s.tasks.ReturnTaskFree(*shape);}
   // Any read still current at a neutral dispatcher return belongs to an
@@ -7474,9 +7514,16 @@ bool NativeProfileIdentityOwner::ObserveExecutionReturn(void* raw,uint32_t at) n
   if(!exact){work->execution_uncertain=true;s.execution_unavailable.store(true,std::memory_order_release);
    if(work->execution_lifetime)work->execution_lifetime->uncertain=true;
   }
-  if(exact && at==0x816B9A18 && work->execution_producer)
+  if(exact && at==0x816B9A18 && work->execution_producer) {
    allocation_cut.value=AllocationReturnFact(*shape,work->execution_producer->frame,value,
        work->birth.generation?std::optional<Tasks::Birth>{work->birth}:std::nullopt);
+   if (terminal_receipt && allocation_cut.value->validated_birth) {
+    const auto& producer = *work->execution_producer->execution_title_producer;
+    allocation_cut.value->terminal_capture = producer.capture;
+    allocation_cut.value->terminal_copy = producer.copy;
+    allocation_cut.value->terminal_receipt = terminal_receipt;
+   }
+  }
   // Entry intent whose native field store may have occurred retains its code
   // holder until real final free or actual CPU-stop when its join is unknown.
   const auto* node=work->birth.generation?s.tasks.FindBirthConst(work->birth.generation):nullptr;
@@ -7702,10 +7749,14 @@ NativeProfileIdentityOwner::CurrentTaskExecution(void* raw,uint32_t actual_task)
   if(!fact || !Tasks::SameBirth(fact->birth,work->birth) || fact->dispatcher!=work->frame ||
      fact->callback!=target->callback || !target->code.module || !target->code.lease ||
      target->code.module->load_generation()!=target->code.load_generation)return {};
+  const auto* node=s.tasks.FindBirthConst(fact->birth.generation);
+  const auto flags=fact->dispatcher.function==0x816B8B08 && node &&
+      Tasks::SameBirth(node->birth,fact->birth) && node->execution_publication?
+      std::optional(node->execution_flags):std::nullopt;
   return TaskExecutionObservation{fact->root.kernel,fact->root.domain,fact->root.generation,
       fact->birth.generation,fact->invocation,target->code.load_generation,
       fact->birth.task,fact->dispatcher.thread,fact->dispatcher.pcr,fact->dispatcher.sp,fact->body_sp,
-      fact->callback,fact->argument,target->code.module->hmodule_ptr(),fact->callback_lr};
+      fact->callback,fact->argument,target->code.module->hmodule_ptr(),fact->callback_lr,flags};
  }
  return {};
 }catch(...){return {};}
@@ -7726,6 +7777,11 @@ NativeProfileIdentityOwner::TakeTaskAllocationReturnAtNativeCut(void* raw) noexc
  if(!owner || owner.get()!=cut.owner || owner->state_->root!=Tasks::Root{
      cut.fact.root.kernel,cut.fact.root.domain,cut.fact.root.generation})return {};
  return cut.fact;
+}
+
+bool NativeProfileIdentityOwner::ObservedTerminalTaskClose(
+    const std::shared_ptr<const identity_detail::NativeTaskTerminalReceipt>& receipt) noexcept {
+ return receipt && receipt->retired();
 }
 
 void NativeProfileIdentityOwner::ObserveTaskDiagnosticInstruction(void* raw,uint32_t site) noexcept {
@@ -8530,11 +8586,8 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
   };
   std::error_code error;const auto expected=pm->CaptureRosterExpected(error);
   if(error || !expected.roster)return failed(__LINE__,1,error,State::RetryableBootstrapError(error),{});
-  xam::ProfileRosterDesired desired;
-  desired.notify_host_compatibility=false;desired.remember_slots=false;
-  for(size_t i=0;i<4;++i)desired.xuids[i]=expected.roster->slots()[i].xuid;
   std::shared_ptr<xam::ProfileRosterIntent> attempt;
-  const auto intent=pm->PrepareRosterAttempt(desired,expected,error,&attempt);
+  const auto intent=pm->PrepareBootstrapRosterAlignment(expected,error,&attempt);
   if(!intent || error)return failed(__LINE__,2,error,State::RetryableBootstrapError(error),attempt);
   bool retryable=false;
   if(!EnqueuePrepared(intent,nullptr,nullptr,0,0,0,true,error,&retryable))
@@ -8808,6 +8861,7 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
  struct FinalReadiness {
   bool enabled=false;uint32_t evaluated=0,truth=0,phase=0;
   uint64_t job=0,source=0;bool want=false;
+  std::optional<NativeSystemGraphicsTransport::IdentityClearCut> clear;
   uint32_t provider=0,provider_type=0,provider_status=0,provider_flags=0;
   uint64_t provider_generation=0,provider_source=0,provider_version=0,provider_uri_generation=0;
   Tasks::SourceBlocker blocker;
@@ -8864,11 +8918,24 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
   if(final_readiness.enabled){
    final_readiness.job=job->serial;final_readiness.source=job->source;
    final_readiness.phase=uint32_t(s.render_phase);final_readiness.want=job->want_final_barrier;
+   if (s.render_phase==State::RenderPhase::kHiddenRefresh && job->copied_original &&
+       (job->flags==0x120420 || job->flags==0x120424)) {
+    final_readiness.clear.emplace(NativeSystemGraphicsTransport::IdentityClearCut{
+        job->intent->DiagnosticOperation(),job->serial,job->source,
+        host_duties.before_epoch,host_duties.after_epoch,uint32_t(host_duties.phase),
+        final_readiness.phase,final_readiness.evaluated,final_readiness.truth,providers,
+        bool(final_readiness.evaluated & (1u<<7)),bool(final_readiness.truth & (1u<<7)),
+        job->old_paint_drained.load(),job->render_refresh_observed.load()});
+   }
   }
  }
  // Bounded reporting occurs after State unlock. Unevaluated predicates and
  // unavailable descendant/pending fields remain explicitly unavailable.
  if(final_readiness.enabled){
+  if(final_readiness.clear){
+   if(const auto transport=NativeSystemGraphicsTransport::Lookup(s.kernel))
+    transport->ObserveIdentityClearOnBootstrap(bootstrap,*final_readiness.clear);
+  }
   static NativeSystemUiTraceLimiter trace;
   const auto& d=final_readiness;const auto& b=d.blocker;
   trace.EmitTransition(d.job^(uint64_t(d.evaluated)<<32)^d.truth^d.provider_generation^b.generation^
@@ -9898,7 +9965,8 @@ uint64_t NativeProfileIdentityOwner::GuardEntryCore(void* raw,uint64_t address) 
    }
   }catch(...){if(const auto owner=Lookup(c.kernel_state))owner->state_->Lose(__LINE__);return Abort(c,at);}
  }
- if(ObserveExecutionEntry(raw,at))return 1;
+ uint64_t execution_guard=1;
+ if(ObserveExecutionEntry(raw,at,execution_guard))return execution_guard;
  try{
   auto owner=Lookup(c.kernel_state);
   if(!owner && CommonTaskFunction(at))owner=NativeSystemUiService::CaptureTaskExecutionOwner(c.kernel_state);
@@ -9965,6 +10033,7 @@ uint64_t NativeProfileIdentityOwner::GuardEntryCore(void* raw,uint64_t address) 
   if((at==0x8190A358 || at==0x819068D0) && s.periodic_object && DwordIs(c.r[3],s.periodic_object)){
    auto read=global_critical_region::AcquireDirect();periodic_handle=Word(*s.kernel->memory(),s.periodic_object+0xC);
   }
+  bool allocation_exhausted=false;
   State::TaskClaim task_claim;
   {std::lock_guard lock(s.mutex);task_claim=s.ClaimTaskTransport(at,c,actual_thread_id,periodic_handle);
    if(at==0x816B9AA8 && task_claim.protected_scope && Tasks::DecodeModifyFields(uint32_t(c.r[4])).options_only())
@@ -10036,7 +10105,8 @@ uint64_t NativeProfileIdentityOwner::GuardEntryCore(void* raw,uint64_t address) 
   const auto frame=s.ReadFrame(c,at,ListenerOuter(at) || at==0x8199C630 || at==0x8199E3E0 ||
                               task_claim.title_task_lifetime || avatar_allocation,
                               (task_claim.transport || ListenerOuter(at))?&caller_code:nullptr,
-                              task_claim.retained_cleanup,periodic_context?&*periodic_context:nullptr,
+                              task_claim.retained_cleanup || task_claim.title_task_lifetime,
+                              periodic_context?&*periodic_context:nullptr,
                               task_claim.periodic_factory);
   if(!frame){
    auto* actual=ActualThread();
@@ -10078,8 +10148,12 @@ uint64_t NativeProfileIdentityOwner::GuardEntryCore(void* raw,uint64_t address) 
   if(task_claim.transport && s.ClaimTaskTransport(at,c,frame->thread,periodic_handle)!=task_claim){
    s.Lose(__LINE__);return cleanup?1:s.Deny(c,at,__LINE__);
   }
+  // An unrelated admission failure must not deny an exact earlier Avatar
+  // Task's decrement, deleting destructor or physical free. These claims are
+  // derived from a live birth/parent in the current ledger, never bare r3.
+  const bool avatar_task_cleanup=task_claim.title_task_lifetime && !s.tasks.lost();
   if(s.retired.load(std::memory_order_acquire) ||
-     (s.uncertain.load(std::memory_order_acquire) && !work->task_release &&
+     (s.uncertain.load(std::memory_order_acquire) && !work->task_release && !avatar_task_cleanup &&
       (work->periodic_role==State::PeriodicRole::kNone || work->periodic_role==State::PeriodicRole::kFactory)) ||
      s.active.size()>=256 || std::any_of(s.active.begin(),s.active.end(),
        [&](const auto& old){return old->frame==*frame;})){
@@ -10619,15 +10693,17 @@ uint64_t NativeProfileIdentityOwner::GuardEntryCore(void* raw,uint64_t address) 
         !start->creation->EnterAllocation(*frame,work->first,work->output)){
      s.Lose(__LINE__);return s.Deny(c,at,__LINE__);
     }
-    work->detached_allocation=s.tasks.BeginDetachedAllocation(*frame,kBootUnjoinedSource,work->output);
+    work->detached_allocation=s.tasks.BeginDetachedAllocation(
+        *frame,kBootUnjoinedSource,work->output,false,false,0,0,&allocation_exhausted);
     if(!work->detached_allocation){s.Lose(__LINE__);return s.Deny(c,at,__LINE__);}
    }else if(parent && parent->schedule){
     work->schedule=parent->schedule;
-    if(!s.tasks.EnterAllocation(work->schedule,*frame,work->first,work->output)){s.Lose(__LINE__);return s.Deny(c,at,__LINE__);}
+    if(!s.tasks.EnterAllocation(work->schedule,*frame,work->first,work->output,&allocation_exhausted)){s.Lose(__LINE__);return s.Deny(c,at,__LINE__);}
    }else{
     // An observed allocation supplies execution identity only. Its source is
     // unjoined unless an already owned invocation produced it.
-    work->detached_allocation=s.tasks.BeginDetachedAllocation(*frame,work->source,work->output,work->foreign_avatar_task);
+    work->detached_allocation=s.tasks.BeginDetachedAllocation(
+        *frame,work->source,work->output,work->foreign_avatar_task,false,0,0,&allocation_exhausted);
     if(!work->detached_allocation){s.Lose(__LINE__);return s.Deny(c,at,__LINE__);}
    }
   }else if(at==0x816B9BB8){
@@ -10918,6 +10994,12 @@ uint64_t NativeProfileIdentityOwner::GuardEntryCore(void* raw,uint64_t address) 
    work->periodic_body_admitted=true;
   }
   if(work->profile_control)work->profile_control->body_admitted=true;
+  if(allocation_exhausted) {
+   // Return the genuine allocator failure code before Schedule can publish.
+   // The matched own-return releases the empty reservation, if any.
+   c.r[3]=uint64_t(int64_t(int32_t(kTaskAllocationOutOfMemory)));
+   return 0;
+  }
   return 1;
  }catch(...){if(const auto owner=Lookup(c.kernel_state)){owner->state_->Lose(__LINE__);return owner->state_->Deny(c,at,__LINE__);}return Abort(c,at);}
 }
@@ -11007,7 +11089,8 @@ void NativeProfileIdentityOwner::ObserveReturn(void* raw,uint64_t address) noexc
     if(retiring==s.active.end()){s.Lose(__LINE__);return;}
     s.host_retired.push_back(std::move(work));terminal_reap.Arm(s);s.active.erase(retiring);s.changed.notify_all();return;
    }
-   if(s.uncertain.load(std::memory_order_acquire) && !work->task_release && !work->periodic_factory)return;
+   if(s.uncertain.load(std::memory_order_acquire) && !work->task_release && !work->periodic_factory &&
+      !(work->foreign_avatar_task && IsAvatarTaskRetirement(at) && !s.tasks.lost()))return;
    if(work->periodic_factory && !work->periodic_body_admitted)return;
    if(work->profile_control && !work->profile_control->body_admitted)return;
   }
@@ -11025,7 +11108,9 @@ void NativeProfileIdentityOwner::ObserveReturn(void* raw,uint64_t address) noexc
       work->frame.function==0x816B7600;
   const auto frame=s.ReadFrame(c,at,ListenerOuter(at) || at==0x8199C630 || at==0x8199E3E0 ||
                               work->foreign_avatar_task,
-                              (transport || ListenerOuter(at))?&caller_code:nullptr,work->task_release || work->system_thread_frame || work->system_discarded_identity_hint,
+                              (transport || ListenerOuter(at))?&caller_code:nullptr,
+                              work->task_release || work->system_thread_frame || work->system_discarded_identity_hint ||
+                                  (work->foreign_avatar_task && IsAvatarTaskRetirement(at)),
                               work->periodic_body_admitted && work->periodic_context?&*work->periodic_context:nullptr,
                               work->periodic_factory);
   if(!frame){
@@ -11272,7 +11357,7 @@ void NativeProfileIdentityOwner::ObserveReturn(void* raw,uint64_t address) noexc
     }
    }
   }else if(at==0x816B9A18){
-   const auto output=Word(*s.kernel->memory(),work->output);
+   const auto output=int32_t(value)>=0?Word(*s.kernel->memory(),work->output):std::nullopt;
    std::optional<Tasks::Birth> allocated;
    if(work->schedule)allocated=s.tasks.ReturnAllocation(work->schedule,*frame,value,output);
    else if(work->detached_allocation)allocated=s.tasks.ReturnDetachedAllocation(work->detached_allocation,*frame,value,output);
@@ -11363,7 +11448,7 @@ void NativeProfileIdentityOwner::ObserveReturn(void* raw,uint64_t address) noexc
    exact=s.wake && work->tail_reschedule && work->tail_wake &&
        s.wake->ReturnNativeReschedule(*work->wake,work->tail_reschedule->frame);
   }
-  if(exact && at==0x816B9A18 && work->periodic_factory){
+  if(exact && at==0x816B9A18 && work->periodic_factory && int32_t(value)>=0){
    auto* factory=s.Periodic(work->periodic_factory);
    const auto* call=s.tasks.FindSchedule(work->schedule);
    const auto* node=call?s.tasks.FindBirth(call->birth):nullptr;
@@ -11390,7 +11475,8 @@ void NativeProfileIdentityOwner::ObserveReturn(void* raw,uint64_t address) noexc
        c.thread_state->native_identity_publication_cell_.compare_exchange_strong(expected,nullptr,std::memory_order_acq_rel);
    if(before_commit && !exact)return_phase=5;
   }
-  if(!exact || s.tasks.lost() || (s.wake && s.wake->lost() && !work->task_release)){
+  if(!exact || s.tasks.lost() || (s.wake && s.wake->lost() && !work->task_release &&
+      !(work->foreign_avatar_task && IsAvatarTaskRetirement(at)))){
    s.RecordReturnFailure(c,at,*frame,*work,diagnostic_birth,birth_kind,exact,
        !exact?return_phase:s.tasks.lost()?6u:7u,__LINE__);
    s.Lose(__LINE__);work->uncertain=true;return;

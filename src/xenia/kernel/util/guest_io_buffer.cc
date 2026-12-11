@@ -3,6 +3,8 @@
  * Released under the BSD license - see LICENSE in the root for details.
  */
 #include "xenia/kernel/util/guest_io_buffer.h"
+
+#include "xenia/vfs/folder_content_package.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -220,6 +222,14 @@ X_STATUS WriteGuestIoBuffer(Memory& memory, uint32_t address,
                             std::span<const uint8_t> input) {
   const GuestIoWrite write{address, input};
   return WriteGuestIoBuffers(memory, {&write, 1});
+}
+X_STATUS WriteGuestIoBuffer(Memory& memory, uint32_t address,
+                            std::span<const uint8_t> input,
+                            vfs::FolderMountAdmission& admission) {
+  const GuestIoWrite write{address, input};
+  return WriteBatch(memory, {&write, 1}, [&](size_t, uint8_t* output) {
+    std::memcpy(output, input.data(), input.size());
+  }, &admission);
 }
 X_STATUS WriteGuestIoStatus(Memory& memory, uint32_t address, X_STATUS status,
                             uint32_t information) {

@@ -1,6 +1,7 @@
 /** Xenia : Xbox 360 Emulator Research Project; BSD license, see LICENSE. */
 #ifndef XENIA_KERNEL_NATIVE_AVATAR_SERVICE_H_
 #define XENIA_KERNEL_NATIVE_AVATAR_SERVICE_H_
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -46,11 +47,22 @@ class NativeAvatarService final
   // store. Retires caller backing only; no status-derived readiness or APC
   // delivery claim and no release of native job/Task/module drain ownership.
   static void BeforeCompletionPublication(void*) noexcept;
+  struct CacheInstruction {
+    uint32_t function, address, word;
+  };
+  static constexpr std::array<CacheInstruction, 4> kCacheInstructions{{
+      {0x816EE270, 0x816EE3A0, 0x4BFB4E29}, // FE profile open producer
+      {0x816EEB78, 0x816EEBE4, 0x4BFB45E5}, // FE profile close producer
+      {0x816857F0, 0x816857F0, 0x7D8802A6}, // FE open worker entry
+      {0x81682F20, 0x81682F20, 0x7D8802A6}, // FE close worker entry
+  }};
+  static void ObserveCacheInstruction(void*, uint32_t address) noexcept;
   static constexpr bool HooksFunction(uint32_t at) {
     switch (at) {
       case 0x816755E8: case 0x81674940: case 0x81674A70:
       case 0x81674AD8: case 0x81675258: case 0x81674950:
       case 0x81674DE0: case 0x816752F0: case 0x81675358:
+      case 0x81674B70: case 0x81674C18: case 0x81964D80: case 0x81964DD0:
       case 0x81674D48: case 0x81964E70: case 0x81968390: case 0x81977310:
       case 0x816A2CF0: case 0x816A2A48: case 0x816A2C80:
       case 0x816A2588: case 0x819657E0: case 0x819659D0:

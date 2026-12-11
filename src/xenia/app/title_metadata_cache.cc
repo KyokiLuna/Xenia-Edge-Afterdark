@@ -21,10 +21,11 @@
 #include "third_party/fmt/include/fmt/format.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/xxhash.h"
+#include "xenia/vfs/devices/stfs_xbox.h"
 
 namespace xe::app {
 namespace {
-constexpr uint32_t kPhysicalMetadataRevision = 1;
+constexpr uint32_t kPhysicalMetadataRevision = 2;
 constexpr uint64_t kMaxCacheMetadataBytes = 2 * 1024 * 1024;
 constexpr uint64_t kMaxCacheIconBytes = 4 * 1024 * 1024;
 
@@ -75,6 +76,8 @@ toml::table EncodeInfo(const GameFileInfo &info) {
   result.insert("disc_count", uint32_t(info.disc_count));
   result.insert("content_type", uint32_t(info.content_type));
   result.insert("package_license_mask", info.package_license_mask);
+  result.insert("unrestricted_package_license_mask",
+                info.unrestricted_package_license_mask);
   result.insert("title_name", info.title_name);
   result.insert("display_name", info.display_name);
   result.insert("resource_status", uint32_t(info.title_resources_status));
@@ -96,12 +99,15 @@ std::optional<GameFileInfo> DecodeInfo(const toml::table &value) {
   const auto media_id = value["media_id"].value<uint32_t>();
   const auto type = value["content_type"].value<uint32_t>();
   const auto mask = value["package_license_mask"].value<uint32_t>();
+  const auto unrestricted =
+      value["unrestricted_package_license_mask"].value<uint32_t>();
   const auto status = value["resource_status"].value<uint32_t>();
   const auto disc_number = value["disc_number"].value<uint8_t>();
   const auto disc_count = value["disc_count"].value<uint8_t>();
   const auto title_name = value["title_name"].value<std::string>();
   const auto display_name = value["display_name"].value<std::string>();
-  if (!title_id || !version || !media_id || !type || !mask || !status ||
+  if (!title_id || !version || !media_id || !type || !mask || !unrestricted ||
+      (*unrestricted & ~*mask) || !status ||
       !disc_number || !disc_count || !title_name || !display_name ||
       *status > uint32_t(vfs::TitleResourcesStatus::kInvalid)) {
     return std::nullopt;
@@ -112,6 +118,7 @@ std::optional<GameFileInfo> DecodeInfo(const toml::table &value) {
   info.media_id = *media_id;
   info.content_type = XContentType(*type);
   info.package_license_mask = *mask;
+  info.unrestricted_package_license_mask = *unrestricted;
   info.disc_number = *disc_number;
   info.disc_count = *disc_count;
   info.title_name = *title_name;
@@ -197,6 +204,23 @@ FingerprintPhysicalTitle(const std::filesystem::path &path) {
   return result;
 }
 
+static std::shared_ptr<const std::vector<uint8_t>> BindEmbeddedArtwork(
+    const GameFileInfo& info) {
+  std::span<const uint8_t> icon = info.icon;
+  const auto fits_native_slot = [](std::span<const uint8_t> bytes) {
+    return bytes.size() <= vfs::XContentMetadata::kThumbLengthV1 &&
+           vfs::IsTitleIconPng(bytes);
+  };
+  if (!fits_native_slot(icon)) {
+    if (!info.title_resources ||
+        !fits_native_slot(info.title_resources->icon_png)) {
+      return {};
+    }
+    icon = info.title_resources->icon_png;
+  }
+  return std::make_shared<const std::vector<uint8_t>>(icon.begin(), icon.end());
+}
+
 std::optional<PhysicalTitleMetadata>
 ReadCachedPhysicalTitle(const std::filesystem::path &cache_root,
                         const std::filesystem::path &path,
@@ -267,6 +291,8 @@ ReadCachedPhysicalTitle(const std::filesystem::path &cache_root,
                 identity->disc_count != info->disc_count ||
                 identity->content_type != info->content_type ||
                 identity->package_license_mask != info->package_license_mask ||
+                identity->unrestricted_package_license_mask !=
+                    info->unrestricted_package_license_mask ||
                 identity->native_category != info->native_category) {
               info.reset();
             }
@@ -274,9 +300,11 @@ ReadCachedPhysicalTitle(const std::filesystem::path &cache_root,
           if (info) {
             const auto after = FingerprintPhysicalTitle(path);
             if (after && *after == *before) {
+              auto artwork = BindEmbeddedArtwork(*info);
               return PhysicalTitleMetadata{
                   *before, std::move(*info),
-                  has_icon ? icon_path : std::filesystem::path{}, true, writer};
+                  has_icon ? icon_path : std::filesystem::path{}, true, writer,
+                  std::move(artwork)};
             }
           }
         }
@@ -290,7 +318,9 @@ ReadCachedPhysicalTitle(const std::filesystem::path &cache_root,
   if (!info || !after || *after != *before) {
     return std::nullopt;
   }
-  PhysicalTitleMetadata result{*after, std::move(*info), {}, false, writer};
+  auto artwork = BindEmbeddedArtwork(*info);
+  PhysicalTitleMetadata result{*after, std::move(*info), {}, false, writer,
+                               std::move(artwork)};
   const auto payload = EncodeInfo(result.info);
   toml::table manifest;
   manifest.insert("revision", kPhysicalMetadataRevision);
@@ -360,12 +390,16 @@ TitleCatalogVariant ResolveCatalogVariant(const LibraryEntry &entry,
   const auto &info = metadata->info;
   const auto &physical = metadata->fingerprint.files.front();
   result.metadata_valid = result.available = true;
+  if (path.is_default) {
+    result.default_last_played = static_cast<int64_t>(entry.last_played);
+  }
   result.physical_path = physical.physical_path;
   result.physical_size = physical.size;
   result.physical_mtime = physical.mtime;
   result.physical_files = metadata->fingerprint.files;
   result.variant_id = metadata->fingerprint.value;
   result.icon_path = metadata->icon_path;
+  result.embedded_artwork = metadata->embedded_artwork;
   result.content_type = info.content_type;
   result.media_id = info.media_id;
   result.package_license_mask = info.package_license_mask;
@@ -374,7 +408,7 @@ TitleCatalogVariant ResolveCatalogVariant(const LibraryEntry &entry,
   result.presentation = vfs::DescribeTitlePresentation(
       uint32_t(info.content_type),
       info.title_resources ? &*info.title_resources : nullptr,
-      info.package_license_mask | effective_config_mask);
+      info.unrestricted_package_license_mask | effective_config_mask);
   // 17559 Marketplace.GameLibrary.ConvertToLibraryItem uses the physical
   // 0x7000 type with nonzero Category for its app presentation. This is the
   // actual STFS field; it is not a cast of SPA TitleType or a name heuristic.

@@ -25,7 +25,10 @@
 #include "xenia/base/platform.h"
 #include "xenia/base/system.h"
 #include "xenia/config.h"
+#include "xenia/emulator.h"
 #include "xenia/ui/config_helpers.h"
+
+DECLARE_int32(license_mask);
 
 namespace xe {
 namespace app {
@@ -579,6 +582,13 @@ void QuickSettingsDialog::Save() {
     } else if (name == "license_mask") {
       try {
         apply(var, toml::value(std::stoi(opt.pending_value)));
+        auto* emulator = emulator_window_ ? emulator_window_->emulator() : nullptr;
+        if (emulator) {
+          const auto generation = emulator->title_execution_state().snapshot().generation;
+          emulator->UpdateTitleContentLicenseConfiguration(
+              emulator->kernel_state(), generation,
+              static_cast<uint32_t>(cvars::license_mask));
+        }
       } catch (...) {
       }
     } else if (name == "fullscreen" || name == "present_letterbox" ||

@@ -37,6 +37,7 @@
 #include "xenia/kernel/xam/xam_content_device.h"
 #include "xenia/kernel/xam/content_manager.h"
 #include "xenia/kernel/xenumerator.h"
+#include "xenia/kernel/util/crypto_utils.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/user_tracker.h"
@@ -94,6 +95,74 @@ struct ProfileAbiRuntime {
   ~ProfileAbiRuntime() { emulator.reset(); }
 };
 }  // namespace
+
+TEST_CASE("Kernel Account obfuscation uses the stock profile wire format",
+          "[kernel][profile][account_obfuscation][abi]") {
+  ProfileAbiRuntime runtime;
+  auto& memory = *runtime.emulator->memory();
+  const uint32_t page = memory.SystemHeapAlloc(0x1000, 0x1000);
+  REQUIRE(page);
+  const uint32_t input = page;
+  const uint32_t envelope = page + 0x200;
+  const uint32_t decoded = page + 0x400;
+  const uint32_t length_slot = page + 0x600;
+  auto* length = memory.TranslateVirtual<xe::be<uint32_t>*>(length_slot);
+  auto* wire = memory.TranslateVirtual(envelope);
+  auto* result = memory.TranslateVirtual(decoded);
+  auto* resolver = runtime.emulator->export_resolver();
+  const auto call = [&](uint16_t ordinal, uint32_t source, uint32_t size,
+                        uint32_t destination, uint32_t length_address) {
+    const auto* entry = resolver->GetExportByOrdinal("xboxkrnl.exe", ordinal);
+    REQUIRE(entry);
+    REQUIRE(entry->function_data.trampoline);
+    PPCContext context{};
+    context.kernel_state = runtime.emulator->kernel_state();
+    context.virtual_membase = memory.virtual_membase();
+    context.r[1] = page + 0xF00;
+    context.r[3] = 1;
+    context.r[4] = source;
+    context.r[5] = size;
+    context.r[6] = destination;
+    context.r[7] = length_address;
+    entry->function_data.trampoline(&context);
+    return uint32_t(context.r[3]);
+  };
+
+  X_XAMACCOUNTINFO account{};
+  account.network_id = 0x87654321;
+  std::memcpy(memory.TranslateVirtual(input), &account, sizeof(account));
+  // The stock Account caller leaves length uninitialized on the first call.
+  *length = 0;
+  REQUIRE(call(0x254, input, sizeof(account), envelope, length_slot) ==
+          X_STATUS_SUCCESS);
+  REQUIRE(*length == util::kAccountEnvelopeSize);
+  X_XAMACCOUNTINFO host_read{};
+  REQUIRE(ProfileManager::DecryptAccountFile(
+      {wire, util::kAccountEnvelopeSize}, &host_read));
+  CHECK(std::memcmp(&host_read, &account, sizeof(account)) == 0);
+
+  // Read the actual host writer's bytes through the original guest ABI.
+  ProfileManager::EncryptAccountFile(&account, wire);
+  *length = 0;
+  CHECK(call(0x255, envelope, util::kAccountEnvelopeSize, decoded,
+             length_slot) == 1);
+  CHECK(*length == sizeof(account));
+  CHECK(std::memcmp(result, &account, sizeof(account)) == 0);
+
+  std::memset(result, 0xA7, sizeof(account));
+  *length = 0x12345678;
+  CHECK(call(0x255, envelope, util::kAccountEnvelopeSize - 1, decoded,
+             length_slot) == 0);
+  CHECK(call(0x255, envelope, util::kAccountEnvelopeSize, decoded, decoded) ==
+        0);
+  wire[util::kAccountEnvelopeSize - 1] ^= 1;
+  CHECK(call(0x255, envelope, util::kAccountEnvelopeSize, decoded,
+             length_slot) == 0);
+  CHECK(*length == 0x12345678);
+  CHECK(std::all_of(result, result + sizeof(account),
+                    [](uint8_t byte) { return byte == 0xA7; }));
+  memory.SystemHeapFree(page);
+}
 
 TEST_CASE("Profile ReadEx treats seventh argument as data and eighth as size",
           "[kernel][profile][abi]") {
@@ -1328,6 +1397,10 @@ TEST_CASE("An equal PUBLIC namespace remains an exclusion rather than an ancesto
 #if XE_PLATFORM_LINUX
 class ProfileSettingsReadTestAccess final {
  public:
+  static auto RepairLooseHeader(ContentManager& content,
+                                const ProfileAccountSnapshot& before) {
+    return content.RepairLooseProfileHeader(before);
+  }
   static auto AcquireExactRosterMount(ProfileManager& pm,uint64_t xuid,
       std::error_code& error,const ContentSourceState* source=nullptr,
       uint32_t* device_id=nullptr) {
@@ -1360,6 +1433,10 @@ class ProfileSettingsReadTestAccess final {
       std::error_code& error,std::shared_ptr<ProfileRosterIntent>& retained,
       const ProfilePreparationProgress* progress) {
     return pm.PrepareRosterAttempt(desired,expected,error,&retained,nullptr,progress);
+  }
+  static auto PrepareBootstrapAlignment(ProfileManager& pm,
+      const ProfileRosterExpected& expected, std::error_code& error) {
+    return pm.PrepareBootstrapRosterAlignment(expected, error, nullptr);
   }
   static auto PrepareWithProgress(ProfileManager& pm,
       const ProfileRosterDesired& desired,const ProfileRosterExpected& expected,
@@ -1998,6 +2075,51 @@ TEST_CASE("Profile inventory exports own authentic Account rows and selected dev
   REQUIRE(kernel->object_table()->RemoveHandle(handle) == X_STATUS_SUCCESS);
   a.Unchanged(); b.Unchanged();
 }
+TEST_CASE("Settings reads wait for namespace access without holding profile metadata",
+          "[kernel][profile][read_provider][namespace_contention]") {
+  const bool signed_in = GENERATE(false, true);
+  ProfileAbiRuntime runtime;
+  ReadFixtureProfile profile(runtime, 0xe0000000000000baull, 100);
+  auto* pm = runtime.emulator->kernel_state()->xam_state()->profile_manager();
+  auto* fs = runtime.emulator->file_system();
+  const std::array<uint64_t, 1> ids{profile.xuid};
+  const auto alias = fmt::format("User_{:016X}:", profile.xuid);
+  if (signed_in) {
+    pm->Login(profile.xuid, 0, false);
+    REQUIRE(pm->CaptureProfile(uint8_t(0)));
+  }
+  const auto previous_device = fs->AcquireDevice(alias);
+  REQUIRE(bool(previous_device) == signed_in);
+
+  std::error_code error;
+  std::promise<void> started;
+  auto entered = started.get_future();
+  std::future<std::shared_ptr<const ProfileSettingsReadBatch>> capture;
+  {
+    auto namespace_owner = global_critical_region::AcquireDirect();
+    capture = std::async(std::launch::async, [&] {
+      started.set_value();
+      return pm->CaptureProfileSettingsRead(ids, kReadTitle, error);
+    });
+    REQUIRE(entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    CHECK(capture.wait_for(std::chrono::milliseconds(500)) ==
+          std::future_status::timeout);
+    CHECK(pm->GetAccountCount() == 1);
+  }
+  auto batch = capture.get();
+  REQUIRE_FALSE(error);
+  REQUIRE(batch);
+  REQUIRE(batch->IdentityCurrent());
+  const auto setting = batch->users().front().Setting(kReadTitle, kReadAppearance, error);
+  REQUIRE_FALSE(error);
+  REQUIRE(setting);
+  CHECK(std::ranges::equal(setting->get_extended_data(), profile.appearance));
+  batch.reset();
+  pm->ReapReleasedProfileReads();
+  CHECK(fs->AcquireDevice(alias) == previous_device);
+  profile.Unchanged();
+}
+
 TEST_CASE("Profile publication rejects actual metadata contention and stores both spans atomically",
           "[kernel][profile][read_provider][publication][lifetime]") {
   ProfileAbiRuntime runtime;
@@ -2957,6 +3079,146 @@ void RestartDiscoveryRuntime(ProfileAbiRuntime& runtime) {
       "", runtime.root.path, runtime.root.path / "content", runtime.root.path / "cache");
   REQUIRE(runtime.emulator->Setup(nullptr, nullptr, false, {}, {}, {}) == X_STATUS_SUCCESS);
 }
+}  // namespace
+
+TEST_CASE("Loose profile Header repair owns only absent or exact blank metadata",
+          "[kernel][profile][loose_header_repair][persistence]") {
+  ProfileAbiRuntime runtime;
+  constexpr uint64_t xuid = 0xE000000000000339ull;
+  const auto content = runtime.root.path / "content";
+  const auto relative = ProfileStorageLease::ProfileRelative(xuid);
+  const auto package = content / relative;
+  const auto header = package.parent_path().parent_path() / "Headers" / "00010000" /
+      (package.filename().string() + ".header");
+  auto account = SeedDiscoveryAccount(content, xuid, u"Local Repair");
+  const std::vector<uint8_t> unknown{0x11, 0x00, 0xBE, 0x28, 0xD1};
+  const auto save = content / relative.begin()->string() / "1234ABCD" /
+      "00000001" / "slot" / "save.bin";
+  REQUIRE(std::filesystem::create_directories(save.parent_path()));
+  ReadFixtureWrite(save, unknown);
+  ReadFixtureWrite(package / "FFFE07D1.gpd", unknown);
+  ReadFixtureWrite(package / "tile_64.png", unknown);
+  ReadFixtureWrite(package / "unknown.member", unknown);
+  std::vector<uint8_t> initial;
+  bool eligible = true, block_reader = false, invalid_account = false;
+  SECTION("absent parent and sidecar") {}
+  SECTION("exact blank sidecar with live conflicting reader") {
+    initial.resize(sizeof(XCONTENT_AGGREGATE_DATA));
+    block_reader = true;
+  }
+  SECTION("nonzero unknown sidecar") {
+    initial.resize(sizeof(XCONTENT_AGGREGATE_DATA));
+    initial.back() = 0xD1;
+    eligible = false;
+  }
+  SECTION("unclassified larger blank sidecar") {
+    initial.resize(0xA000);
+    eligible = false;
+  }
+  SECTION("container marker is outside the loose repair lane") {
+    initial.resize(sizeof(XCONTENT_AGGREGATE_DATA));
+    std::memcpy(initial.data(), "CON ", 4);
+    eligible = false;
+  }
+  SECTION("incorrect Account authentication") {
+    account[0] ^= 1;
+    ReadFixtureWrite(package / "Account", account);
+    initial.resize(sizeof(XCONTENT_AGGREGATE_DATA));
+    invalid_account = true;
+    eligible = false;
+  }
+  if (!initial.empty()) {
+    REQUIRE(std::filesystem::create_directories(header.parent_path()));
+    ReadFixtureWrite(header, initial);
+  }
+  std::vector<uint8_t> final;
+  std::filesystem::file_time_type last_write;
+  {
+    auto& pm = *runtime.emulator->kernel_state()->xam_state()->profile_manager();
+    auto& manager = *runtime.emulator->kernel_state()->content_manager();
+    std::error_code error;
+    if (block_reader) {
+      const auto source = manager.sources().Source("hdd");
+      REQUIRE(source); REQUIRE(source->storage);
+      auto reader = source->storage->OpenFile(header.lexically_relative(content),
+          filesystem::FileAccess::kFileReadData, error);
+      REQUIRE(reader); REQUIRE_FALSE(error);
+      REQUIRE(pm.LoadAccount(xuid));
+      CHECK(ReadFixtureDisk(header) == initial);
+    }
+    CHECK(pm.LoadAccount(xuid) == !invalid_account);
+    final = ReadFixtureDisk(header);
+    last_write = std::filesystem::last_write_time(header);
+    if (eligible) {
+      XCONTENT_AGGREGATE_DATA data{};
+      REQUIRE(manager.ReadContentHeaderFile(package, xuid, kDashboardID,
+          XContentType::kProfile, data) == X_STATUS_SUCCESS);
+      CHECK(data.xuid == xuid);
+      CHECK(data.device_id == 1u);
+      CHECK(data.display_name() == u"Local Repair");
+      CHECK(data.file_name() == package.filename().string());
+      if (block_reader) {
+        const auto root = manager.Volume("hdd")->recovery()->root()->path();
+        bool has_exact_backup = false;
+        for (const auto& entry : std::filesystem::directory_iterator(root)) {
+          if (entry.path().filename().string().starts_with("snapshot-")) {
+            has_exact_backup |= ReadFixtureDisk(entry.path()) == initial;
+          }
+        }
+        CHECK(has_exact_backup);
+      }
+    } else {
+      CHECK(final == initial);
+    }
+    CHECK(pm.LoadAccount(xuid) == !invalid_account);
+    CHECK(ReadFixtureDisk(header) == final);
+    CHECK(std::filesystem::last_write_time(header) == last_write);
+  }
+  RestartDiscoveryRuntime(runtime);
+  const auto& kernel = *runtime.emulator->kernel_state();
+  auto& restarted = *kernel.xam_state()->profile_manager();
+  CHECK(restarted.LoadAccount(xuid) == !invalid_account);
+  CHECK(ReadFixtureDisk(header) == final);
+  CHECK(std::filesystem::last_write_time(header) == last_write);
+  CHECK(ReadFixtureDisk(package / "Account") == account);
+  for (const auto* leaf : {"FFFE07D1.gpd", "tile_64.png", "unknown.member"}) {
+    CHECK(ReadFixtureDisk(package / leaf) == unknown);
+  }
+  CHECK(ReadFixtureDisk(save) == unknown);
+}
+
+TEST_CASE("Loose profile Header repair rechecks the exact Account before publication",
+          "[kernel][profile][loose_header_repair][source]") {
+  ProfileAbiRuntime runtime;
+  constexpr uint64_t xuid = 0xE00000000000033Aull;
+  const auto content = runtime.root.path / "content";
+  const auto package = content / ProfileStorageLease::ProfileRelative(xuid);
+  const auto header = package.parent_path().parent_path() / "Headers" / "00010000" /
+      (package.filename().string() + ".header");
+  auto account = SeedDiscoveryAccount(content, xuid, u"Local Repair");
+  REQUIRE(std::filesystem::create_directories(header.parent_path()));
+  const std::vector<uint8_t> blank(sizeof(XCONTENT_AGGREGATE_DATA));
+  ReadFixtureWrite(header, blank);
+  auto& kernel = *runtime.emulator->kernel_state();
+  auto& pm = *kernel.xam_state()->profile_manager();
+  std::error_code error;
+  REQUIRE(pm.MountProfile(xuid));
+  auto before = pm.CaptureDurableAccount(xuid, error);
+  REQUIRE(before); REQUIRE_FALSE(error);
+  // This external fixture write deliberately bypasses the emulator's Account
+  // fence. The encrypted prefix still authenticates, but the exact observed
+  // payload has changed, so its previous snapshot cannot authorize repair.
+  account.back() ^= 1;
+  ReadFixtureWrite(package / "Account", account);
+  CHECK(ProfileSettingsReadTestAccess::RepairLooseHeader(*kernel.content_manager(), *before) ==
+        std::errc::state_not_recoverable);
+  CHECK(ReadFixtureDisk(header) == blank);
+  CHECK(ReadFixtureDisk(package / "Account") == account);
+  before.reset();
+  REQUIRE(pm.DismountProfile(xuid));
+  REQUIRE(pm.LoadAccount(xuid));
+  CHECK(ReadFixtureDisk(header) != blank);
+  CHECK(ReadFixtureDisk(package / "Account") == account);
 }
 
 TEST_CASE("Profile startup discovers authenticated Accounts on the configured MU across restart",
@@ -2996,6 +3258,203 @@ TEST_CASE("Profile startup discovers authenticated Accounts on the configured MU
     CHECK(ReadFixtureDisk(runtime.root.path / "mu" / "Content" /
         ProfileStorageLease::ProfileRelative(mu_xuid) / "Account") == mu);
   }
+}
+
+TEST_CASE("Title reset carries selected local slots through new storage owners",
+          "[kernel][profile][roster][title_handoff]") {
+  ProfileAbiRuntime runtime;
+  ReadFixtureProfile primary(runtime, 0xE000000000000341ull, 52);
+  constexpr uint64_t mu_xuid = 0xE000000000000342ull;
+  const auto content = runtime.root.path / "content";
+  const auto mu_content = runtime.root.path / "mu" / "Content";
+  const auto mu_relative = ProfileStorageLease::ProfileRelative(mu_xuid);
+  const auto mu_account =
+      SeedDiscoveryAccount(mu_content, mu_xuid, u"Mu Session");
+  ReadFixtureWrite(mu_content / mu_relative / "FFFE07D1.gpd",
+                   primary.dashboard);
+  cvars::mount_memory_unit = true;
+  RestartDiscoveryRuntime(runtime);
+
+  auto& old_manager =
+      *runtime.emulator->kernel_state()->xam_state()->profile_manager();
+  std::error_code error;
+  auto desired = RosterDesired({primary.xuid, 0, 0, mu_xuid});
+  {
+    auto& registry =
+        runtime.emulator->kernel_state()->content_manager()->sources();
+    for (const auto slot : {0u, 3u}) {
+      const auto source = registry.Source(slot == 0 ? "hdd" : "memory-unit");
+      REQUIRE(source);
+      REQUIRE(source->available);
+      REQUIRE(source->profile_writable);
+      const auto account =
+          old_manager.CaptureCachedAccount(desired.xuids[slot], error);
+      REQUIRE(account);
+      REQUIRE_FALSE(error);
+      REQUIRE(account->source_id() == source->source.id);
+      desired.origins[slot] = ProfileRosterSelectionOrigin{
+          source->source.device_id, source->source.id, source->generation, {}};
+    }
+  }
+  const auto before = old_manager.CaptureRosterExpected(error);
+  REQUIRE_FALSE(error);
+  REQUIRE(before.roster);
+  REQUIRE_FALSE(old_manager.AdoptRoster(desired, before).error);
+  CheckRoster(old_manager, desired.xuids);
+  const auto old_roster = old_manager.CaptureCurrentUserMetadata();
+  REQUIRE(old_roster);
+  const std::weak_ptr<UserProfile> old_profile =
+      old_manager.CaptureProfile(uint8_t(0));
+  REQUIRE_FALSE(old_profile.expired());
+
+  // A normal XAM logon can intentionally leave the host preference alone.
+  // A stale preference must never occupy this slot during an in-process boot.
+  const auto remembered_xuid = fmt::format("{:016X}", primary.xuid);
+  cvars::logged_profile_slot_2_xuid = remembered_xuid;
+  cvars::logged_profile_slot_2_source_id = "hdd";
+  bool remove_mu = false;
+  SECTION("both configured volumes return") {}
+  SECTION("the selected MU is unavailable beside a same-XUID HDD Account") {
+    SECTION("withdrawal already retired the outgoing source") {
+      const auto source =
+          runtime.emulator->kernel_state()->content_manager()->sources().Source(
+              "memory-unit");
+      REQUIRE(source);
+      REQUIRE(source->storage);
+      source->storage->Retire();
+    }
+    SECTION("the source disappears only at the new setup") {}
+    SeedDiscoveryAccount(content, mu_xuid, u"Unselected Duplicate");
+    ReadFixtureWrite(content / mu_relative / "FFFE07D1.gpd", primary.dashboard);
+    cvars::mount_memory_unit = false;
+    desired.xuids[3] = 0;
+    remove_mu = true;
+  }
+
+  runtime.emulator->ResetTitle();
+  REQUIRE(KernelState::shared() == runtime.emulator->kernel_state());
+  CHECK(old_profile.expired());
+  auto& kernel = *runtime.emulator->kernel_state();
+  auto& manager = *kernel.xam_state()->profile_manager();
+  CheckRoster(manager, desired.xuids);
+  const auto roster = manager.CaptureCurrentUserMetadata();
+  REQUIRE(roster);
+  CHECK(roster != old_roster);
+  REQUIRE(!!kernel.content_manager()->sources().Source("memory-unit") ==
+          !remove_mu);
+  if (remove_mu) {
+    const auto alternate = manager.CaptureCachedAccount(mu_xuid, error);
+    REQUIRE(alternate);
+    REQUIRE_FALSE(error);
+    CHECK(alternate->source_id() == "hdd");
+  }
+  ReadExAbiFixture abi(*runtime.emulator);
+  const auto* get_xuid =
+      runtime.emulator->export_resolver()->GetExportByOrdinal("xam.xex", 0x20A);
+  REQUIRE(get_xuid);
+  REQUIRE(get_xuid->function_data.trampoline);
+  for (size_t slot = 0; slot != desired.xuids.size(); ++slot) {
+    abi.context.r[3] = slot;
+    abi.context.r[4] = 1;  // Local XUID.
+    abi.context.r[5] = abi.Output();
+    get_xuid->function_data.trampoline(&abi.context);
+    CHECK(uint32_t(abi.context.r[3]) ==
+          (desired.xuids[slot] ? X_E_SUCCESS : X_E_NO_SUCH_USER));
+    CHECK(xe::load_and_swap<uint64_t>(abi.memory.TranslateVirtual(
+              abi.Output())) == desired.xuids[slot]);
+  }
+  for (const uint8_t slot : {uint8_t(0), uint8_t(3)}) {
+    if (!desired.xuids[slot]) {
+      continue;
+    }
+    const bool on_mu = slot == 3;
+    const auto source = kernel.content_manager()->sources().Source(
+        on_mu ? "memory-unit" : "hdd");
+    REQUIRE(source);
+    const auto current = manager.CaptureCurrentUserIdentity(slot);
+    REQUIRE(current);
+    CHECK(current->xuid == desired.xuids[slot]);
+    const auto& row = roster->slots()[slot];
+    CHECK(row.source_id == source->source.id);
+    CHECK(row.source_generation == source->generation);
+    CHECK(row.device_id == (on_mu ? 3u : 1u));
+    const auto lease = manager.AcquireProfileStorageLease(row.xuid, error);
+    REQUIRE(lease);
+    REQUIRE_FALSE(error);
+    CHECK(lease->managed_identity() == source->managed_identity);
+  }
+  CHECK(cvars::logged_profile_slot_2_xuid == remembered_xuid);
+  CHECK(cvars::logged_profile_slot_2_source_id == "hdd");
+  primary.Unchanged();
+  CHECK(ReadFixtureDisk(mu_content / mu_relative / "Account") == mu_account);
+  CHECK(ReadFixtureDisk(mu_content / mu_relative / "FFFE07D1.gpd") ==
+        primary.dashboard);
+}
+
+TEST_CASE("A title reset keeps the empty roster until a cold startup",
+          "[kernel][profile][roster][title_handoff]") {
+  ProfileAbiRuntime runtime;
+  ReadFixtureProfile profile(runtime, 0xE000000000000343ull, 53);
+  auto& initial =
+      *runtime.emulator->kernel_state()->xam_state()->profile_manager();
+  CheckRoster(initial, {});
+  const auto remembered_xuid = fmt::format("{:016X}", profile.xuid);
+  cvars::logged_profile_slot_1_xuid = remembered_xuid;
+  cvars::logged_profile_slot_1_source_id = "hdd";
+
+  runtime.emulator->ResetTitle();
+  auto& reset =
+      *runtime.emulator->kernel_state()->xam_state()->profile_manager();
+  CheckRoster(reset, {});
+  CHECK(cvars::logged_profile_slot_1_xuid == remembered_xuid);
+  CHECK(cvars::logged_profile_slot_1_source_id == "hdd");
+
+  RestartDiscoveryRuntime(runtime);
+  auto& cold =
+      *runtime.emulator->kernel_state()->xam_state()->profile_manager();
+  CheckRoster(cold, {0, profile.xuid, 0, 0});
+  profile.Unchanged();
+}
+
+TEST_CASE("A title handoff refuses a replacement with the same HDD id and XUID",
+          "[kernel][profile][roster][title_handoff]") {
+  ProfileAbiRuntime outgoing;
+  constexpr uint64_t xuid = 0xE000000000000344ull;
+  ReadFixtureProfile original(outgoing, xuid, 54);
+  auto& old_kernel = *outgoing.emulator->kernel_state();
+  auto& old_manager = *old_kernel.xam_state()->profile_manager();
+  std::error_code error;
+  const auto expected = old_manager.CaptureRosterExpected(error);
+  REQUIRE_FALSE(error);
+  REQUIRE(expected.roster);
+  REQUIRE_FALSE(
+      old_manager.AdoptRoster(RosterDesired({xuid, 0, 0, 0}), expected).error);
+  CheckRoster(old_manager, {xuid, 0, 0, 0});
+  const auto old_uuid = [&] {
+    const auto source = old_kernel.content_manager()->sources().Source("hdd");
+    REQUIRE(source);
+    REQUIRE(source->managed_identity);
+    return source->managed_identity->uuid();
+  }();
+  const auto handoff = old_manager.CaptureRelaunchRoster();
+  outgoing.emulator.reset();
+
+  ProfileAbiRuntime incoming;
+  ReadFixtureProfile replacement(incoming, xuid, 58);
+  RestartDiscoveryRuntime(incoming);
+  auto& fresh = *incoming.emulator->kernel_state();
+  const auto source = fresh.content_manager()->sources().Source("hdd");
+  REQUIRE(source);
+  REQUIRE(source->managed_identity);
+  CHECK(source->source.device_id == 1);
+  CHECK(source->managed_identity->uuid() != old_uuid);
+  auto& manager = *fresh.xam_state()->profile_manager();
+  REQUIRE(manager.CaptureCachedAccount(xuid, error));
+  REQUIRE_FALSE(error);
+  manager.InitializeProfiles(&handoff);
+  CheckRoster(manager, {});
+  original.Unchanged();
+  replacement.Unchanged();
 }
 
 TEST_CASE("Registered profile refresh authenticates the exact late source and keeps last-known inventory IO-free",
@@ -3948,6 +4407,82 @@ TEST_CASE("An occupied initial alignment retains exact row owners only after rea
   CHECK_FALSE(ProfileSettingsReadTestAccess::PublishedUnchangedOwners(canceled));
   CheckRoster(pm,desired.xuids);a.Unchanged();b.Unchanged();
 }
+TEST_CASE("Bootstrap roster alignment keeps GPD writes open until native entry",
+          "[kernel][profile][roster][native][bootstrap_gpd_writes]") {
+  const bool cancel = GENERATE(false, true);
+  ProfileAbiRuntime runtime;
+  ReadFixtureProfile first(runtime, 0xe000000000000565ull, 85);
+  ReadFixtureProfile second(runtime, 0xe000000000000566ull, 86);
+  auto& pm = *runtime.emulator->kernel_state()->xam_state()->profile_manager();
+  std::error_code error;
+  auto expected = pm.CaptureRosterExpected(error);
+  REQUIRE(expected.roster);
+  const auto desired = RosterDesired({first.xuid, second.xuid, 0, 0});
+  REQUIRE_FALSE(pm.AdoptRoster(desired, expected).error);
+  expected = pm.CaptureRosterExpected(error);
+  REQUIRE(expected.roster);
+  const auto binding = ProfileSettingsReadTestAccess::ClaimRoster(pm);
+  REQUIRE(binding);
+  const auto intent = ProfileSettingsReadTestAccess::PrepareBootstrapAlignment(pm, expected, error);
+  REQUIRE_FALSE(error);
+  REQUIRE(intent);
+  CHECK(intent->result().phase == ProfileRosterPhase::kPrepared);
+
+  auto writer = pm.CaptureGpdWriter(uint8_t(0), error);
+  REQUIRE_FALSE(error);
+  REQUIRE(writer.model);
+  ProfileGpdMutation command;
+  command.kind = ProfileGpdMutationKind::kSetSettings;
+  command.title_id = kDashboardID;
+  command.request_id = writer.model->AllocateRequestId(error);
+  REQUIRE(command.request_id);
+  const std::vector<uint8_t> edited(1000, 0xaa);
+  command.settings.emplace_back(static_cast<UserSettingId>(kReadAppearance), edited);
+  const auto save = writer.Submit(command);
+  REQUIRE_FALSE(save.error);
+  REQUIRE(save.state == ProfileGpdTransactionAttempt::State::kCommitted);
+
+  auto second_model = pm.AcquireProfileGpdModel(uint8_t(1), error);
+  REQUIRE(second_model);
+  auto busy_model = second_model->PauseForRoster(error);
+  REQUIRE(busy_model);
+  CHECK_FALSE(ProfileSettingsReadTestAccess::EnterNative(pm, intent, binding, error));
+  CHECK(error == std::errc::device_or_resource_busy);
+  CHECK(intent->result().phase == ProfileRosterPhase::kPrepared);
+  CHECK(writer.model->AllocateRequestId(error));
+  REQUIRE_FALSE(error);
+  busy_model.reset();
+
+  if (cancel) {
+    REQUIRE(pm.CancelRoster(intent).phase == ProfileRosterPhase::kCanceled);
+  } else {
+    const auto cell = ProfileSettingsReadTestAccess::EnterNative(pm, intent, binding, error);
+    REQUIRE_FALSE(error);
+    REQUIRE(cell);
+    CHECK_FALSE(writer.model->AllocateRequestId(error));
+    CHECK(error == std::errc::device_or_resource_busy);
+    REQUIRE(ProfileSettingsReadTestAccess::Publish(cell));
+    const auto protocol = ProfileSettingsReadTestAccess::Protocol(intent, binding);
+    REQUIRE(protocol);
+    REQUIRE_FALSE(ProfileSettingsReadTestAccess::CommitProtocol(pm, intent, *protocol).error);
+    const auto handoff = ProfileSettingsReadTestAccess::DataHandoff(intent, binding);
+    REQUIRE(handoff);
+    REQUIRE_FALSE(ProfileSettingsReadTestAccess::Handoff(pm, intent, *handoff).error);
+    const auto joined = ProfileSettingsReadTestAccess::Joined(intent, binding);
+    REQUIRE(joined);
+    REQUIRE_FALSE(ProfileSettingsReadTestAccess::Finalize(pm, intent, *joined).error);
+  }
+  CHECK(pm.AcquireProfileGpdModel(uint8_t(0), error) == writer.model);
+  auto read = pm.CaptureProfileSettingsRead(uint8_t(0), kDashboardID, error);
+  REQUIRE(read);
+  const auto appearance = read->users().front().Setting(kDashboardID, kReadAppearance, error);
+  REQUIRE_FALSE(error);
+  REQUIRE(appearance);
+  CHECK(std::ranges::equal(appearance->get_extended_data(), edited));
+  CHECK(OwnedAccountDisk(runtime, first.xuid) == first.account);
+  second.Unchanged();
+}
+
 TEST_CASE("Initial unchanged-owner evidence refuses real replacement signout slot movement and canceled publication",
           "[kernel][profile][roster][native][unchanged_initial_frame][refusal]") {
   ProfileAbiRuntime runtime;

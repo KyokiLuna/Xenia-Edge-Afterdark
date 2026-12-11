@@ -45,6 +45,9 @@ class wxTimer;
 class wxMenu;
 
 namespace xe {
+namespace ui {
+enum class ContentUpdate;
+}
 namespace app {
 
 class GameListPanel;
@@ -146,7 +149,7 @@ class EmulatorWindow {
   // Asks for a title or disc image to run, or returns an empty path.
   std::filesystem::path PickTitleFile();
   void FileAddGames();
-  void AddMediaReference(bool folder);
+  void AddMediaReference(bool folder, bool managed_copy = false);
   void ManageMediaReferences();
   // Starts the installed dashboard after the boot animation.
   void StartDashboard();
@@ -239,7 +242,13 @@ class EmulatorWindow {
   void UpdateAddGamesMenuState();
   void UpdateStartDashboardMenuState();
   void InstallContent();
-  void InstallSystemFiles();
+  enum class ContentInstallOutcome { kInstalled, kCancelled, kFailed };
+  ContentInstallOutcome InstallContentPackagesImpl(
+      const std::vector<std::filesystem::path>& paths,
+      const std::optional<ContentInstallTarget>& target,
+      filesystem::RetainedFileInput retained);
+  void InstallDownloadedContentUpdate(ui::ContentUpdate update);
+  void InstallSystemFiles(bool download_official);
   void ShowContentDirectory();
   void CpuTimeScalarReset();
   void CpuTimeScalarSetHalf();

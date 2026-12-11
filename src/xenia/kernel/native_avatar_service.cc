@@ -1,5 +1,6 @@
 /** Xenia : Xbox 360 Emulator Research Project; BSD license, see LICENSE. */
 #include "xenia/kernel/native_avatar_service.h"
+#include "xenia/kernel/native_xmsg_provenance.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -119,6 +120,12 @@ constexpr uint32_t kStart = 0x816A2CF0, kCopy = 0x816A2A48,
                    kFrontend = 0x816BDE90, kBuiltin = 0x816BD270,
                    kF3Lock = 0x81982088, kAnimationJob = 0x81964E70,
                    kAnimationCore = 0x81968390, kAnimationWriter = 0x81977310;
+constexpr uint32_t kAssetBinaryWorker = 0x81964D80;
+constexpr uint32_t kAssetIconWorker = 0x81964DD0;
+
+bool IsAssetReadWorker(uint32_t address) {
+  return address == kAssetBinaryWorker || address == kAssetIconWorker;
+}
 struct Code { uint32_t at, bytes; const char* sha; };
 constexpr Code kCode[] = {
     {kFrontend,172,"7689eff393cd3d203d2de6f2b6564b7a2c2649715a6849b41ac25b0974c5a7b8"},
@@ -231,9 +238,38 @@ constexpr Code kAnimationData[] = {
     {0x81632D90, 8, "c1f1e37e835889ba1ec551a3cf70795e45484b32eb4680ecd61a20750bf45d6e"},
     {0x81632F64, 16, "f697925e7fc49e2eaf5b1aea39d68367999279beaefb6ee17ab298c838b59db7"},
 };
+// Original wrapper, descriptor workers and the native buffer producer.
+constexpr Code kAssetReadCode[] = {
+    {0x81674B70, 164, "504b4f01bdece1aae167ec004cd53b1ea1ca7c18cc40b460a4d26b2aa89f6052"},
+    {0x81674C18, 164, "86fd4e18c698c59fa88d757f0bbe669d287994d968991f33f96a577513c16f3a"},
+    {kAssetBinaryWorker, 76, "c53f5f4a7288d5ba5ac408e691efb1ced9c76fc5a7298aa96236b787051a9245"},
+    {kAssetIconWorker, 76, "6c255bb5729936e00c264f9e5340c78d4967783fb2bd115d4ccb34e5ba3d9641"},
+    {0x81964C10, 104, "2e9b9fb270d69c4cb8fb22fb113f6782bb97d4b608a406d9d1cdab59d6c79394"},
+    {0x81964F70, 208, "10007a2246e78606425534572cc811c22377942c424f461b31c78c1af195a52d"},
+    {0x81965580, 12, "60d9bb1d1e06a9e76f1d67f3be220f6fc8d5eb236afce0779f1a7d5cabd8cd18"},
+    {0x81965590, 516, "4578f6c63f11b57124fc27a8272d236adff33041a8dbee3ed58fa2acfe452b07"},
+    {0x81965798, 68, "013bbd6f9c01a093965d37c5b5c1374b9a8f5b24343b53f67353fd33c081f643"},
+    {0x819658E8, 232, "fa88262a556961b0561d4a5d0cec1503b3b879b3125e9340ee8967cd98194164"},
+    {0x81967BA8, 104, "fff52e82689106dba8d4eb123ba03c45df5af5ef4a1674d45420d4c8f099eff7"},
+    {0x8196AE70, 48, "bbd9ee64423204157e2653698474d1fddc4142e695ecf64799d108640574168d"},
+    {0x8196AB10, 464, "5ef492ed17c34bdd645b1a10cb656eeb3a92e25cafd98cd7c180d959ac34a929"},
+};
+constexpr Code kCacheCode[] = {
+    {0x81982768, 292, "acad27dee90db1cae1f6fec0fe8abfb159b95e4b9117391850d45aee2b439154"},
+    {0x81981FE0, 168, "bef8be29b6a2f8a0c3c8a17dfb9d6f3a96c975cb3fe1f20292bab5f95c2c3677"},
+    {0x819817E8, 416, "c4a44ad89bb6f2ad3f18dd1311aa9eaced52f3a4aafc306b50f01e69d8828f81"},
+    {0x816DBC60, 240, "1c02194161e5ec02378bd646f3809f1f9caf640d95e0910331b0e75d38a4896c"},
+    {0x816EE478, 132, "9f731e5f07e5694c2e79cc49a40efeecedeb85bf1f268569d124e960752d9c55"},
+    {0x816EE270, 380, "ee436806ab686473d98899143c2880b58ba62abe323c84b85164b7901f08e76b"},
+    {0x81981748, 160, "09eb1e3273adb1044a5d3ac9028b472e91e65a664574aa26841e7b804a1be1d6"},
+    {0x816EEB78, 188, "0b6af2294c7e6fb7747029aaa683bf97ec1878f62f1d408726c478ddd230465d"},
+    {0x81687C00, 880, "9862d7d286364194cceba3ee13536d127657d3e94eae2becafa431c9ad8b02f2"},
+};
 const Code* CodeAt(uint32_t at) {
   for (const auto& p : kCode) if (p.at == at) return &p;
   for (const auto& p : kAnimationCode) if (p.at == at) return &p;
+  for (const auto& p : kAssetReadCode) if (p.at == at) return &p;
+  for (const auto& p : kCacheCode) if (p.at == at) return &p;
   return nullptr;
 }
 std::optional<uint32_t> Pointer(uint64_t value) {
@@ -302,6 +338,8 @@ const NativeSystemUiPublicCallProfile* PublicAt(uint32_t at) {
       case NativeSystemUiPublicCall::kAvatarGetAssetsResultSize:
       case NativeSystemUiPublicCall::kAvatarGetAssets:
       case NativeSystemUiPublicCall::kAvatarLoadAnimation:
+      case NativeSystemUiPublicCall::kAvatarGetAssetIcon:
+      case NativeSystemUiPublicCall::kAvatarGetAssetBinary:
       case NativeSystemUiPublicCall::kAvatarGetMetadataRandom:
       case NativeSystemUiPublicCall::kAvatarGetManifestLocalUser:
       case NativeSystemUiPublicCall::kAvatarSetManifest:
@@ -328,6 +366,34 @@ struct Frame {
   uint32_t pcr = 0, sp = 0, lr = 0, process = 0;
   bool operator==(const Frame&) const = default;
 };
+struct CacheFrameEdge {
+  uint32_t function, stack_bytes, return_address;
+};
+// These are the saved LR and stack backchain of the COMBINED F3/600009
+// worker. Explicit cache opens need their own observed F3 parent, not this
+// ancestry. A profile path or reaching the common FE API cannot select it.
+constexpr CacheFrameEdge kCacheManifestFrames[]{
+    {0x81982768, 0x4B0, 0x81981600}, {0x81981FE0, 0xC0, 0x81982884},
+};
+constexpr CacheFrameEdge kCacheOpenFrames[]{
+    {0x819817E8, 0x4E0, 0x8198204C}, {0x816DBC60, 0x410, 0x81981880},
+    {0x816EE478, 0xB0, 0x816DBD1C}, {0x816EE270, 0x310, 0x816EE4F4},
+};
+constexpr CacheFrameEdge kCacheCloseFrames[]{
+    {0x81981748, 0x290, 0x8198207C}, {0x816EEB78, 0xB0, 0x819817CC},
+};
+constexpr CacheFrameEdge kCacheOpenCleanupFrames[]{
+    {0x819817E8, 0x4E0, 0x8198204C}, {0x816EEB78, 0xB0, 0x819818C0},
+};
+std::optional<uint32_t> CheckCacheFrames(Memory& memory, uint32_t sp,
+                                       std::span<const CacheFrameEdge> frames) {
+  for (const auto& edge : frames) {
+    if (sp < edge.stack_bytes || Word(memory, sp - 8) != edge.return_address ||
+        Word(memory, sp - edge.stack_bytes) != sp) return {};
+    sp -= edge.stack_bytes;
+  }
+  return sp;
+}
 std::optional<Frame> ActualFrame(cpu::ppc::PPCContext& c, KernelState* kernel) {
   auto* t = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
   const auto sp = Pointer(c.r[1]), pcr = Pointer(c.r[13]), lr = Pointer(c.lr);
@@ -410,13 +476,28 @@ struct NativeAvatarService::State {
     std::shared_ptr<Session> session;
     Pair start, copy, request_schedule, dispatch, completion, finalize, core_init, core_dispatch;
     Pair animation_job, animation_core, animation_writer;
+    Pair asset_read_job;
+    struct CacheTransport {
+      explicit CacheTransport(Frame frame) : manifest_body(frame) {}
+      Frame manifest_body;
+      std::array<uint8_t, 64> mount{};
+      NativeXmsgProvenance::Capture open, close;
+      std::vector<uint8_t> open_packet, close_packet;
+      bool open_delivered = false, close_delivered = false;
+    };
+    std::optional<CacheTransport> cache;
+    std::optional<NativeAvatarAssetReadBuffers> asset_read;
+    std::array<uint8_t, 16> asset_read_id{};
+    // Guest ID is copied by the public wrapper. It is never a worker buffer.
+    std::shared_ptr<const NativeAvatarBackingLease> asset_read_id_backing;
     std::optional<NativeAvatarAnimationBuffers> animation;
     std::array<uint8_t,16> animation_id{};
     uint32_t animation_job_address = 0;
+    bool animation_job_rejected_before_body = false;
     uint32_t packet = 0, payload = 0, overlap = 0, task_reference_handle = 0;
     uint32_t input = 0, start_parameters = 0, copy_output = 0, start_result = kFailed,
              core_init_result = kFailed;
-    uint32_t result = kFailed;
+    uint32_t completion_result = kFailed;
     bool public_returned = false, start_returned = false, client_published = false;
     bool core_dispatch_returned = false, cleanup_done = false;
     bool complete_returned = false, dispatch_returned = false;
@@ -428,7 +509,8 @@ struct NativeAvatarService::State {
   };
   enum class RequestPairKind : uint8_t {
     kNone, kStart, kCopy, kDispatch, kComplete, kFinalize, kCoreInit,
-    kCoreDispatch, kAnimationJob, kAnimationCore, kAnimationWriter
+    kCoreDispatch, kAnimationJob, kAnimationCore, kAnimationWriter,
+    kAssetReadJob
   };
   using RequestEntry = NativeAvatarRequestEntry<Request,RequestPairKind>;
   static Pair* RequestPair(Request& r, RequestPairKind kind) {
@@ -440,6 +522,7 @@ struct NativeAvatarService::State {
       case RequestPairKind::kFinalize: return &r.finalize;
       case RequestPairKind::kCoreInit: return &r.core_init;
       case RequestPairKind::kCoreDispatch: return &r.core_dispatch;
+      case RequestPairKind::kAssetReadJob: return &r.asset_read_job;
       case RequestPairKind::kAnimationJob: return &r.animation_job;
       case RequestPairKind::kAnimationCore: return &r.animation_core;
       case RequestPairKind::kAnimationWriter: return &r.animation_writer;
@@ -455,6 +538,8 @@ struct NativeAvatarService::State {
       case kFinalize: return RequestPairKind::kFinalize;
       case kCoreInit: return RequestPairKind::kCoreInit;
       case kCoreDispatch: return RequestPairKind::kCoreDispatch;
+      case kAssetBinaryWorker:
+      case kAssetIconWorker: return RequestPairKind::kAssetReadJob;
       case kAnimationJob: return RequestPairKind::kAnimationJob;
       case kAnimationCore: return RequestPairKind::kAnimationCore;
       case kAnimationWriter: return RequestPairKind::kAnimationWriter;
@@ -496,7 +581,8 @@ struct NativeAvatarService::State {
   bool f3_loaded = false;
   bool shutdown_done = false, shutdown_claimed = false, f3_shutdown_entered = false;
   std::atomic<bool> stopped_retired{false};
-  bool animation_enabled = false; // Immutable optional plan extension after Create.
+  bool animation_enabled = false;
+  bool asset_reads_enabled = false; // Immutable optional plan extension after Create.
   uint64_t next_serial = 1, next_request_entry = 1;
   std::shared_ptr<Session> session;
   std::shared_ptr<Control> f3_unload;
@@ -903,7 +989,9 @@ bool NativeAvatarService::State::EnterPublic(
   auto request = std::make_shared<Request>();
   request->call = profile.call;
   request->message = MessageFor(profile.call);
-  if(profile.call==NativeSystemUiPublicCall::kAvatarLoadAnimation && !animation_enabled)return false;
+  if (profile.call == NativeSystemUiPublicCall::kAvatarLoadAnimation &&
+      !animation_enabled) return false;
+  if (NativeAvatarAssetRead(profile.call) && !asset_reads_enabled) return false;
   request->args = args;
   request->public_frame = frame;
   request->caller = retain_object(frame.thread);
@@ -956,6 +1044,30 @@ bool NativeAvatarService::State::EnterPublic(
         add(uint32_t(args[3]),sizes->first,true);
         add(uint32_t(args[4]),sizes->second,true);
         overlap(uint32_t(args[5])); break;
+      }
+      case NativeSystemUiPublicCall::kAvatarGetAssetIcon:
+      case NativeSystemUiPublicCall::kAvatarGetAssetBinary: {
+        auto& memory = *config.kernel->memory();
+        const auto size_address = uint32_t(args[2]);
+        if (!size_address || size_address > UINT32_MAX - 3) return false;
+        const auto capacity = Word(memory, size_address);
+        if (!capacity) return false;
+        request->asset_read = CaptureNativeAvatarAssetReadBuffers(
+            size_address, *capacity, uint32_t(args[3]));
+        if (!request->asset_read) return false;
+        const std::array id_range{NativeAvatarBackingRange{
+            uint32_t(args[0]), uint32_t(request->asset_read_id.size()), false}};
+        request->asset_read_id_backing =
+            memory.BorrowNativeAvatarBacking(id_range);
+        if (!request->asset_read_id_backing ||
+            !internal::ReadNativeWaitSnapshot(memory, uint32_t(args[0]),
+                                              request->asset_read_id)) {
+          return false;
+        }
+        add(size_address, 4, true);
+        add(request->asset_read->data_address, *capacity, true);
+        overlap(uint32_t(args[4]));
+        break;
       }
       case NativeSystemUiPublicCall::kAvatarLoadAnimation: {
         auto& memory=*config.kernel->memory();
@@ -1089,6 +1201,8 @@ void NativeAvatarService::State::LeavePublic(
     cpu::ppc::PPCContext& c, const Frame& frame,
     const NativeSystemUiPublicCallProfile& profile) {
   std::shared_ptr<Request> request;
+  std::shared_ptr<const NativeAvatarBackingLease> copied_id;
+  const uint32_t public_result = uint32_t(c.r[3]);
   {
     std::lock_guard lock(mutex);
     const auto f = public_calls.find(frame.thread);
@@ -1100,20 +1214,23 @@ void NativeAvatarService::State::LeavePublic(
     f->second.pop_back();
     if (f->second.empty()) public_calls.erase(f);
     request->public_returned = true;
-    request->result = uint32_t(c.r[3]);
+    // Pending from the public caller cannot overwrite the worker's result
+    // between Complete ingress and the original overlap status store.
+    copied_id = std::move(request->asset_read_id_backing);
     if(profile.call==NativeSystemUiPublicCall::kAvatarInitialize)
-      RecordDiagnostic(DiagnosticLocked(DiagnosticPhase::kPublicReturn,__LINE__,request->result,1,frame,request.get()));
+      RecordDiagnostic(DiagnosticLocked(DiagnosticPhase::kPublicReturn,__LINE__,public_result,1,frame,request.get()));
     if (!request->message.app) request->done = true;
     if (request->message.app && !request->start.entered) {
       // Initialization may fail in the original named-load path before any IO
       // request was allocated. Other successful wrappers must show transport.
-      if (int32_t(request->result) < 0) request->done = true;
+      if (int32_t(public_result) < 0) request->done = true;
       else { request->uncertain = true; (RecordFirstUncertainty(__LINE__,28,&frame,profile.address), uncertain = true); }
     }
     changed.notify_all();
   }
+  copied_id.reset();
   if (profile.call == NativeSystemUiPublicCall::kAvatarGetAssetsResultSize &&
-      int32_t(request->result) >= 0) {
+      int32_t(public_result) >= 0) {
     const auto cpu = Word(*config.kernel->memory(),uint32_t(request->args[1]));
     const auto gpu = Word(*config.kernel->memory(),uint32_t(request->args[2]));
     if (!cpu || !*cpu || !gpu) {
@@ -1133,7 +1250,7 @@ void NativeAvatarService::State::LeavePublic(
           session && session->callbacks_copied && session->asset_mount &&
           !session->asset_mount->namespace_retiring() && !session->worker_exited &&
           (!session->worker_reference || session->worker_reference_handle==*worker);
-      if (int32_t(request->result) >= 0) {
+      if (int32_t(public_result) >= 0) {
         if (ready) { session->native_worker_handle = *worker; session->ready = true; }
         else { (RecordFirstUncertainty(__LINE__,29,&frame,profile.address), uncertain = true); request->uncertain = true;
                c.r[3] = uint64_t(int64_t(int32_t(kFailed))); }
@@ -1313,7 +1430,8 @@ bool NativeAvatarService::State::EnterInternal(
   // Public Init/Start/copy/setup and synchronous sizes keep their real caller.
   if ((at == kDispatch || at == kComplete || at == kFinalize ||
        at == kCoreInit || at == kCoreDispatch || at == 0x819650F8 ||
-       at == kAnimationJob || at == kAnimationCore || at == kAnimationWriter) &&
+       at == kAnimationJob || at == kAnimationCore || at == kAnimationWriter ||
+       IsAssetReadWorker(at)) &&
       frame.process != X_PROCTYPE_SYSTEM) return false;
   const auto top = [&]() -> std::shared_ptr<Request> {
     std::lock_guard lock(mutex);
@@ -1347,6 +1465,15 @@ bool NativeAvatarService::State::EnterInternal(
          !std::equal(r->animation_id.begin(),r->animation_id.end(),outer.begin()) ||
          xe::load_and_swap<uint32_t>(outer.data()+16)!=r->args[1] ||
          xe::load_and_swap<uint32_t>(outer.data()+20)!=r->animation->control)return false;
+    }
+    if (r->asset_read) {
+      std::array<uint8_t, 28> packet{};
+      if (!internal::ReadNativeWaitSnapshot(memory, *input, packet) ||
+          !MatchesNativeAvatarAssetReadPacket(
+              packet, r->asset_read_id, uint32_t(r->args[1]), *r->asset_read) ||
+          Word(memory, r->asset_read->size_address) != r->asset_read->capacity) {
+        return false;
+      }
     }
     const auto* producer=NativeAvatarRequestStart(r->call);
     const auto parameters=Pointer(c.r[8]);
@@ -1464,22 +1591,52 @@ bool NativeAvatarService::State::EnterInternal(
       Poison(__LINE__,8,r,&frame,at); return false;
     }
     std::lock_guard lock(mutex);
-    if (!EnterRequestPair(r,RequestPairKind::kComplete,frame,*overlap,entry)) { r->uncertain=true;(RecordFirstUncertainty(__LINE__,41,&frame,at), uncertain=true);return false; }
     if(r->call==NativeSystemUiPublicCall::kAvatarLoadAnimation){
-      const bool ran=r->animation_job.entered;
-      const uint32_t expected=r->animation_job.value==0x8000000Au?0x80004005u:r->animation_job.value;
-      // No worker receipt is legitimate only at CoreDispatch's ORIGINAL
-      // setup-failure Complete. A later finalizer cannot turn a missed/denied
-      // descriptor callback into that pre-worker failure lane.
-      if((!ran && (frame.lr!=0x81965A64 || int32_t(hr)>=0 ||
-                   !r->core_dispatch.entered || r->core_dispatch.returned)) ||
-         (ran && (frame.lr!=0x81965814 || !r->animation_job.returned ||
-                  !r->animation_core.returned || hr!=expected)) ||
-         (int32_t(hr)>=0 && (!ran || !r->animation_writer.returned || r->animation_writer.value!=1))){
+      const auto& job=r->animation_job;
+      const auto& finalize=r->finalize;
+      const uint32_t expected=job.value==0x8000000Au?kFailed:job.value;
+      const bool setup_failed=!job.entered && frame.lr==0x81965A64 && int32_t(hr)<0 &&
+          r->core_dispatch.entered && !r->core_dispatch.returned;
+      // The original Finalize calls Complete at +0x30 from its own 0x60
+      // frame. Only this matched native job may publish this failure and give
+      // up the envelope reference before native Finalize destroys the job.
+      const bool finalized=frame.lr==0x81965814 && finalize.entered && !finalize.returned &&
+          finalize.frame.thread==frame.thread && finalize.frame.pcr==frame.pcr &&
+          finalize.frame.process==frame.process && finalize.frame.sp>=0x60 &&
+          frame.sp==finalize.frame.sp-0x60 && r->completion_result==hr;
+      const bool rejected_before_body=r->animation_job_rejected_before_body && job.returned &&
+          !r->animation_core.entered && !r->animation_writer.entered && hr==kNotReady && hr==expected;
+      const bool native_canceled=hr==0x80004004u && (!job.entered || job.returned);
+      const bool worker_completed=job.returned && r->animation_core.returned && hr==expected &&
+          (int32_t(hr)<0 || (r->animation_writer.returned && r->animation_writer.value==1));
+      if(!setup_failed && !(finalized && (rejected_before_body || native_canceled || worker_completed))){
         r->uncertain=true;(RecordFirstUncertainty(__LINE__,67,&frame,at), uncertain=true);return false;
       }
     }
-    r->result = hr;
+    if (r->asset_read) {
+      const auto& job = r->asset_read_job;
+      const bool setup_failure = !job.entered && frame.lr == 0x81965A64 &&
+          int32_t(hr) < 0 && r->core_dispatch.entered && !r->core_dispatch.returned;
+      const bool finalized = frame.lr == 0x81965814 &&
+          r->finalize.entered && !r->finalize.returned &&
+          r->completion_result == hr;
+      const uint32_t job_result = job.value == 0x8000000Au ? kFailed : job.value;
+      // The native cancellation path can finalize without entering the job.
+      // Any successful result requires the actual worker's normal return.
+      const bool native_aborted = hr == 0x80004004u &&
+          (!job.entered || job.returned);
+      if (!setup_failure &&
+          !(finalized && (native_aborted || (job.returned && hr == job_result)))) {
+        r->uncertain = true;
+        RecordFirstUncertainty(__LINE__, 71, &frame, at);
+        uncertain = true;
+        return false;
+      }
+    }
+    if (!EnterRequestPair(r,RequestPairKind::kComplete,frame,*overlap,entry)) {
+      r->uncertain=true;(RecordFirstUncertainty(__LINE__,41,&frame,at), uncertain = true);return false;
+    }
+    r->completion_result = hr;
     if(r->call==NativeSystemUiPublicCall::kAvatarInitialize)
       RecordDiagnostic(DiagnosticLocked(DiagnosticPhase::kCompleteEntry,__LINE__,hr,1,frame,r.get(),nullptr,*task));
     return true;
@@ -1497,7 +1654,7 @@ bool NativeAvatarService::State::EnterInternal(
       return false;
     std::lock_guard lock(mutex);
     if (!EnterRequestPair(r,RequestPairKind::kFinalize,frame,*object,entry)) { r->uncertain=true;(RecordFirstUncertainty(__LINE__,42,&frame,at), uncertain=true);return false; }
-    r->result = *result;
+    r->completion_result = *result;
     return true;
   }
   if (at == kCoreInit) {
@@ -1720,10 +1877,76 @@ bool NativeAvatarService::State::EnterInternal(
       Poison(__LINE__,9,{},&frame,at);return false;}
     return true;
   }
+  if (IsAssetReadWorker(at)) {
+    const auto task = CurrentTaskCached(*frame.thread);
+    const auto job = Pointer(c.r[3]);
+    if (!asset_reads_enabled || !task || !*task || !job || !*job ||
+        *job > UINT32_MAX - 0x44) return false;
+
+    const auto packet = Word(memory, *job + 0x3C);
+    const auto request_task = Word(memory, *job + 0x18);
+    const auto descriptor = Word(memory, *job + 0x1C);
+    const auto request = packet ? by_packet(*packet) : nullptr;
+    const auto* profile = request ? NativeAvatarAssetRead(request->call) : nullptr;
+    if (!profile || !request->asset_read || !request_task ||
+        descriptor != profile->descriptor || at != profile->worker ||
+        Word(memory, *job) != 0x81632DCCu ||
+        Word(memory, 0x81632DD0) != 0x81965580u ||
+        Word(memory, profile->descriptor) != profile->worker ||
+        Word(memory, profile->descriptor + 4) != 0x81A97444u) {
+      return false;
+    }
+
+    std::shared_ptr<const NativeAvatarBackingLease> backing;
+    {
+      std::lock_guard lock(mutex);
+      const auto held = request->session;
+      const auto& dispatch = request->core_dispatch;
+      if (uncertain || request->uncertain || request->done ||
+          request->client_published || !request->task_reference || !held ||
+          held != session || !held->ready || !dispatch.entered ||
+          !NativeAvatarTaskReferenceMatchesBody(request->task_reference_handle,
+                                                *request_task & ~3u)) {
+        return false;
+      }
+      // Flags bit 0 selects the original inline branch or the engine queue.
+      const bool queued = (request->args[1] & 1u) == 0;
+      if (queued) {
+        if (held->worker_exited || !held->worker_reference ||
+            !held->worker_frame || held->worker_frame->thread != frame.thread ||
+            held->worker_frame->pcr != frame.pcr ||
+            !NativeAvatarTaskReferenceMatchesBody(held->worker_reference_handle, *task) ||
+            !MatchesNativeAvatarAssetReadWorkerEdge(NativeAvatarAssetReadEdge::kQueued,
+                held->worker_frame->sp, frame.sp, frame.lr)) {
+          return false;
+        }
+      } else if (dispatch.returned || dispatch.frame.thread != frame.thread ||
+                 dispatch.frame.pcr != frame.pcr ||
+                 !NativeAvatarTaskReferenceMatchesBody(request->task_reference_handle, *task) ||
+                 !MatchesNativeAvatarAssetReadWorkerEdge(NativeAvatarAssetReadEdge::kInline,
+                     dispatch.frame.sp, frame.sp, frame.lr)) {
+        return false;
+      }
+      if (!EnterRequestPair(request, RequestPairKind::kAssetReadJob, frame,
+                            *job, entry)) return false;
+      backing = request->backing;
+    }
+
+    // Page leases prevent backing replacement. The guest still owns the
+    // overlapping operation's input values until native completion.
+    std::array<uint8_t, 28> payload{};
+    return backing && backing->current() &&
+           internal::ReadNativeWaitSnapshot(memory, request->payload, payload) &&
+           MatchesNativeAvatarAssetReadPacket(
+               payload, request->asset_read_id, uint32_t(request->args[1]),
+               *request->asset_read) &&
+           Word(memory, request->asset_read->size_address) ==
+               request->asset_read->capacity;
+  }
   if(at==kAnimationJob || at==kAnimationCore || at==kAnimationWriter){
     const auto task=CurrentTaskCached(*frame.thread);
     const auto first=Pointer(c.r[3]),second=Pointer(c.r[4]);
-    if(!task || !*task || !first || (at!=kAnimationJob && !second) || !animation_enabled)return false;
+    if(!task || !*task || !first || (at!=kAnimationJob && !second))return false;
     std::shared_ptr<Request> r;
     uint32_t job=0,packet=0,descriptor=0,job_task=0;
     if(at==kAnimationJob){
@@ -1748,42 +1971,49 @@ bool NativeAvatarService::State::EnterInternal(
     std::shared_ptr<const NativeAvatarBackingLease> client_backing;
     if(!r || !r->animation)return false;
     {std::lock_guard lock(mutex);client_backing=r->backing;}
-    if(!client_backing || !client_backing->current())return false;
+    bool writable=client_backing && client_backing->current();
     // Caller values are an API lifetime obligation, not frozen by page pins.
     // Recheck only at actual ingress; never substitute or reset output bytes.
-    if(at==kAnimationWriter){
+    if(writable && at==kAnimationWriter){
       const auto capacity=Word(memory,r->animation->control+NativeAvatarAnimationBuffers::kCapacityOffset);
       const auto data=Word(memory,r->animation->control+NativeAvatarAnimationBuffers::kDataOffset);
-      if(!capacity || !data || !r->animation->Matches(*first,*capacity,*data)){
-        Poison(__LINE__,69,r,&frame,at);return false;
-      }
+      writable=capacity && data && r->animation->Matches(*first,*capacity,*data);
     }
     std::lock_guard lock(mutex);
     const auto held=r->session;
-    if(uncertain || r->uncertain || r->done || r->client_published || !r->task_reference ||
+    if(r->uncertain || r->done || r->client_published || !r->task_reference ||
        r->call!=NativeSystemUiPublicCall::kAvatarLoadAnimation || !held || held!=session ||
        !held->ready || held->worker_exited || !held->worker_reference || !held->worker_frame ||
        !NativeAvatarTaskReferenceMatchesBody(held->worker_reference_handle,*task) ||
        held->worker_frame->thread!=frame.thread || held->worker_frame->pcr!=frame.pcr ||
        !r->core_dispatch.entered)return false;
+    // Request ownership is independent of permission to write output. A
+    // positively joined refused attempt keeps its exact return and finalizer
+    // path but never enters the original animation body.
+    const bool body_admitted=animation_enabled && !uncertain && writable;
     if(at==kAnimationJob){
       if(!NativeAvatarTaskReferenceMatchesBody(job_task,r->task_reference_handle&~uint32_t(3)) ||
          !MatchesNativeAvatarAnimationEdge(NativeAvatarAnimationEdge::kWorkerJob,
              held->worker_frame->sp,frame.sp,frame.lr) ||
          descriptor!=0x81632D90 || packet!=r->packet ||
          !EnterRequestPair(r,RequestPairKind::kAnimationJob,frame,job,entry))return false;
-      r->animation_job_address=job;return true;
+      r->animation_job_address=job;
+      entry.rejected_before_body=!body_admitted;
+      return body_admitted;
     }
     if(at==kAnimationCore){
       if(*first!=r->payload || *second!=r->animation->control ||
          !MatchesNativeAvatarAnimationEdge(NativeAvatarAnimationEdge::kJobCore,
              r->animation_job.frame.sp,frame.sp,frame.lr))return false;
-      return EnterRequestPair(r,RequestPairKind::kAnimationCore,frame,*first,entry);
+      if(!EnterRequestPair(r,RequestPairKind::kAnimationCore,frame,*first,entry))return false;
+      entry.rejected_before_body=!body_admitted;
+      return body_admitted;
     }
     if(*first!=r->animation->control || frame.sp>UINT32_MAX-0x190 || *second!=frame.sp+0x190 ||
        !MatchesNativeAvatarAnimationEdge(NativeAvatarAnimationEdge::kCoreWriter,
            r->animation_core.frame.sp,frame.sp,frame.lr))return false;
     if(!EnterRequestPair(r,RequestPairKind::kAnimationWriter,frame,*first,entry))return false;
+    if(!body_admitted){entry.rejected_before_body=true;return false;}
     RecordDiagnostic(DiagnosticLocked(DiagnosticPhase::kAnimationWriterEntry,__LINE__,0,0,frame,r.get(),nullptr,*task));
     return true;
   }
@@ -1871,7 +2101,11 @@ bool NativeAvatarService::State::EnterInternal(
         if (!r->done && !r->uncertain && r->message.app==app &&
             r->message.message==*message && r->payload==*payload &&
             NativeAvatarTaskReferenceMatchesBody(r->task_reference_handle,*task) && uint32_t(c.r[5])==r->overlap &&
-            r->dispatch.entered && !r->dispatch.returned) return true;
+            r->dispatch.entered && !r->dispatch.returned) {
+          if (cvars::native_system_ui_trace && r->call == NativeSystemUiPublicCall::kAvatarSetManifest &&
+              !r->cache) r->cache.emplace(frame);
+          return true;
+        }
       return false;
     }
     if(app==0xF3 && *message==0x80000004)
@@ -1916,6 +2150,27 @@ bool NativeAvatarService::State::EnterInternal(
 
 void NativeAvatarService::State::LeaveInternal(
     cpu::ppc::PPCContext& c, const Frame& frame, uint32_t at, const RequestEntry& entry) {
+  if (at == kF3Body && cvars::native_system_ui_trace) {
+    std::optional<Request::CacheTransport> cache;
+    {
+      std::lock_guard lock(mutex);
+      for (const auto& [serial, request] : requests) {
+        if (request->cache && request->cache->manifest_body == frame) {
+          cache = std::move(request->cache);
+          request->cache.reset();
+          break;
+        }
+      }
+    }
+    if (cache) {
+      NativeXmsgProvenance::Release(cache->open);
+      NativeXmsgProvenance::Release(cache->close);
+      static NativeSystemUiTraceLimiter trace;
+      trace.Emit("avatar", "cache_transport_return", {{"status", uint32_t(c.r[3])},
+          {"open_producer", bool(cache->open)}, {"open_delivered", cache->open_delivered},
+          {"close_producer", bool(cache->close)}, {"close_delivered", cache->close_delivered}});
+    }
+  }
   bool resident_return = at == kFrontend || at == kBuiltin;
   { std::lock_guard lock(mutex);
     const auto& r = frontend_resident;
@@ -2045,11 +2300,24 @@ void NativeAvatarService::State::LeaveInternal(
   if(request) {
     bool close=false;
     std::shared_ptr<const NativeAvatarBackingLease> released_parameters;
+    if (IsAssetReadWorker(at) && int32_t(uint32_t(c.r[3])) >= 0) {
+      const auto& buffers = *request->asset_read;
+      const auto count = Word(*config.kernel->memory(), buffers.size_address);
+      if (!count || *count > buffers.capacity) {
+        c.r[3] = uint64_t(int64_t(int32_t(kFailed)));
+      }
+    }
     {
       std::lock_guard lock(mutex);
       if(at==kAnimationJob || at==kAnimationCore || at==kAnimationWriter){
         auto* own=pair(*request);own->value=uint32_t(c.r[3]);
-        const bool mismatch=at==kAnimationWriter?own->value>1:
+        if(at==kAnimationJob)
+          request->animation_job_rejected_before_body=entry.rejected_before_body;
+        const bool mismatch=entry.rejected_before_body?
+            own->value!=(at==kAnimationWriter?0u:kNotReady) ||
+                (at==kAnimationJob && request->animation_core.entered) ||
+                (at!=kAnimationWriter && request->animation_writer.entered):
+            at==kAnimationWriter?own->value>1:
             at==kAnimationCore?
               ((request->animation_writer.entered && !request->animation_writer.returned) ||
                (int32_t(own->value)>=0 && (!request->animation_writer.returned || request->animation_writer.value!=1))):
@@ -2058,6 +2326,8 @@ void NativeAvatarService::State::LeaveInternal(
         const auto phase=at==kAnimationWriter?DiagnosticPhase::kAnimationWriterReturn:
             at==kAnimationCore?DiagnosticPhase::kAnimationCoreReturn:DiagnosticPhase::kAnimationJobReturn;
         RecordDiagnostic(DiagnosticLocked(phase,__LINE__,own->value,at==kAnimationWriter?0:1,frame,request.get()));
+      } else if (IsAssetReadWorker(at)) {
+        request->asset_read_job.value = uint32_t(c.r[3]);
       }else if(at==kStart){
         request->start_returned=true;request->start_result=uint32_t(c.r[3]);
         released_parameters=std::move(request->parameters_backing);
@@ -2455,6 +2725,8 @@ std::shared_ptr<NativeAvatarService> NativeAvatarService::Create(
   auto state=std::make_shared<State>(std::move(config));
   state->animation_enabled=state->config.calls->validated().catalog.contains(
       "native-public-avatar-load-animation");
+  state->asset_reads_enabled = state->config.calls->validated().catalog.contains(
+      "native-public-avatar-get-asset-icon");
   state->binding=state->config.calls->CaptureAvatarProviderBinding();
   state->root_code=state->config.kernel->AcquireUserModuleExecutionLease(
       state->config.calls->module());
@@ -2467,6 +2739,23 @@ std::shared_ptr<NativeAvatarService> NativeAvatarService::Create(
     if(!state->RootCurrent(code.at))return fail("Source-pinned avatar native closure changed");
   if(state->animation_enabled && !state->AnimationCurrent())
     return fail("Source-pinned animation producer/consumer closure changed");
+  if (state->asset_reads_enabled) {
+    for (const auto& code : kAssetReadCode) {
+      if (!state->RootCurrent(code.at))
+        return fail("Source-pinned avatar asset read closure changed");
+    }
+    auto& memory = *state->config.kernel->memory();
+    if (!state->RootData(0x81632D80, 16) ||
+        !state->RootData(0x81632DCC, 8) ||
+        Word(memory, 0x81632D80) != kAssetBinaryWorker ||
+        Word(memory, 0x81632D84) != 0x81A97444u ||
+        Word(memory, 0x81632D88) != kAssetIconWorker ||
+        Word(memory, 0x81632D8C) != 0x81A97444u ||
+        Word(memory, 0x81632DCC) != 0x81965530u ||
+        Word(memory, 0x81632DD0) != 0x81965580u) {
+      return fail("Source-pinned avatar asset read descriptors changed");
+    }
+  }
   for(const auto& range:std::array<std::pair<uint32_t,uint32_t>,10>{{
         {0x81AA13B4,0xBC},{0x81AA1470,0xBC},{0x81B4AF50,0x18},
         {0x81A975CC,20},{0x81B4B1FC,12},{0x81A97478,12},{0x81B4B2D0,0x38},
@@ -2532,7 +2821,9 @@ NativeSystemUiPublicCallResult NativeAvatarService::TryInvokeOnOriginalCaller(
       return observation.Finish(AvatarPublicReason::kNoOwner, denied);
     }
     auto& state=*service->state_;
-    if(call==NativeSystemUiPublicCall::kAvatarLoadAnimation && !state.animation_enabled)
+    if ((call == NativeSystemUiPublicCall::kAvatarLoadAnimation &&
+         !state.animation_enabled) ||
+        (NativeAvatarAssetRead(call) && !state.asset_reads_enabled))
       return observation.Finish(AvatarPublicReason::kOwnerState, denied);
     auto* thread=XThread::IsInThread()?XThread::GetCurrentThread():nullptr;
     if(!thread || !NativeSystemUiPublicArgumentsValid(call,arguments) ||
@@ -2599,7 +2890,8 @@ bool AvatarOnlyIngress(cpu::ppc::PPCContext& c,uint32_t at) {
   if(PublicAt(at) || at==kF2 || at==kF3 || at==kF3Body || at==kF3Lock ||
      at==kCoreInit || at==kCoreStop || at==kCoreDispatch ||
      at==kFinalize || at==0x819650F8 || at==0x8196B5F0 ||
-     at==kAnimationJob || at==kAnimationCore || at==kAnimationWriter)return true;
+     at==kAnimationJob || at==kAnimationCore || at==kAnimationWriter ||
+     IsAssetReadWorker(at))return true;
   if(at==kStart || at==0x816BD7A0 || at==kUnload || at==kLoad || at==kLoadTask || at==kUnloadTask)
     return uint32_t(c.r[3])==0xF2 || uint32_t(c.r[3])==0xF3;
   if(at==0x816BCC38 || at==0x816BCD08 || at==0x816BCF60)
@@ -2724,8 +3016,29 @@ uint64_t NativeAvatarService::GuardEntry(void* raw,uint64_t address) noexcept {
         shutdown_invocation?&shutdown_cut:nullptr):state.EnterInternal(*c,*frame,uint32_t(address),request_entry);
     shutdown_cut.admitted=admitted;
     if(!admitted){
+      if(request_entry.rejected_before_body) {
+        {
+          std::lock_guard lock(state.mutex);
+          state.entries[{frame->thread,uint32_t(address)}].EnterOwned(*frame,request_entry);
+        }
+        const uint32_t failure=address==kAnimationWriter?0u:kNotReady;
+        TraceAvatarIngressDenied(*c,uint32_t(address),failure,
+          state.CurrentTaskCached(*frame->thread).value_or(0));
+        c->r[3]=uint64_t(int64_t(int32_t(failure)));
+        return 0;
+      }
       if(address==kAnimationJob || address==kAnimationCore || address==kAnimationWriter)
         state.Poison(__LINE__,70,{},&*frame,uint32_t(address));
+      // A positively identified asset request can fail its buffer check.
+      // Pair its actual guarded return so the original worker/finalizer
+      // reports that failure and retires the same request normally.
+      if (request_entry.kind == State::RequestPairKind::kAssetReadJob) {
+        std::lock_guard lock(state.mutex);
+        state.entries[{frame->thread, uint32_t(address)}]
+            .EnterOwned(*frame, request_entry);
+        c->r[3] = uint64_t(int64_t(int32_t(0x80070057u)));
+        return 0;
+      }
       // Both emitters still run the own-return hook after a denied entry.
       // Its marker must not consume an older, genuinely owned call.
       passthrough();
@@ -2746,6 +3059,194 @@ uint64_t NativeAvatarService::GuardEntry(void* raw,uint64_t address) noexcept {
     c->r[3]=address==kAnimationWriter?0:uint64_t(int64_t(int32_t(kFailed)));
     TraceAvatarIngressDenied(*c,uint32_t(address),kFailed);return 0;}
 }
+void NativeAvatarService::ObserveCacheInstruction(void* raw, uint32_t at) noexcept try {
+  if (!raw || !cvars::native_system_ui_trace) return;
+  // Record the first declined contract at each pinned instruction. Keep
+  // identifiers, paths and guest operands out of this trace.
+  enum class Stage : uint32_t {
+    kCriticalRegion, kService, kSystemFrame, kProducerArguments,
+    kManifestRequest, kManifestFrame, kManifestAncestry, kProducerAncestry,
+    kProducerCode, kPacketMemory, kAlias, kFields, kRequestOwnership,
+    kXmsgProducer, kCaptureOwnership, kCaptured, kReceiverCapture,
+    kReceiverPacket, kDelivered,
+  };
+  struct Observation {
+    uint32_t address;
+    Stage stage = Stage::kCriticalRegion;
+    ~Observation() {
+      static NativeSystemUiTraceLimiter trace;
+      trace.Emit("avatar", "cache_transport_instruction",
+                 {{"address", address}, {"stage", uint32_t(stage)}});
+    }
+  } observation{at};
+  if (global_critical_region::is_held_by_current_thread()) return;
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  observation.stage = Stage::kService;
+  const auto service = Lookup(c.kernel_state);
+  if (!service) return;
+  auto& s = *service->state_;
+  observation.stage = Stage::kSystemFrame;
+  const auto frame = ActualFrame(c, c.kernel_state);
+  if (!frame || frame->process != X_PROCTYPE_SYSTEM) return;
+  constexpr uint32_t kOpenBytes = 0x268;
+  const bool opening = at == 0x816EE3A0 || at == 0x816857F0;
+  const uint32_t message = opening ? 0x20001 : 0x20003;
+  const uint32_t bytes = opening ? kOpenBytes : 0x44;
+  auto& memory = *c.kernel_state->memory();
+  if (at == 0x816857F0 || at == 0x81682F20) {
+    observation.stage = Stage::kReceiverCapture;
+    // The FE switch reaches its branches through bctr. The live callback's
+    // BL to this worker supplies the caller and its real r3 packet, regardless
+    // of how the JIT translated or entered that switch arm.
+    if (frame->lr != (opening ? 0x81687C70u : 0x81687C98u) ||
+        !s.RootCurrent(0x81687C00)) return;
+    struct Child {
+      std::shared_ptr<State::Request> request;
+      NativeXmsgProvenance::Capture capture;
+    };
+    std::vector<Child> candidates;
+    {
+      std::lock_guard lock(s.mutex);
+      for (const auto& [serial, request] : s.requests) {
+        if (!request->cache || request->done || request->uncertain) continue;
+        const auto& capture = opening ? request->cache->open : request->cache->close;
+        if (capture) candidates.push_back({request, capture});
+      }
+    }
+    for (const auto& child : candidates) {
+      const auto dispatch = NativeXmsgProvenance::CurrentDispatch(raw, child.capture);
+      if (!dispatch || dispatch->app != 0xFE || dispatch->message != message ||
+          dispatch->original_argument_bytes != bytes) continue;
+      observation.stage = Stage::kReceiverPacket;
+      const auto address = Pointer(c.r[3]);
+      const bool direct = dispatch->delivery == NativeXmsgProvenance::Delivery::kDirectInProcess;
+      const auto argument = direct ? dispatch->original_argument : dispatch->copied_argument;
+      std::array<uint8_t, kOpenBytes> packet;
+      const auto current = std::span(packet).first(bytes);
+      if (address != argument ||
+          !internal::ReadNativeWaitSnapshot<kOpenBytes>(memory, argument, current)) return;
+      std::lock_guard lock(s.mutex);
+      auto& cache = child.request->cache;
+      if (!cache || child.request->uncertain || child.request->done) return;
+      const auto& produced = opening ? cache->open_packet : cache->close_packet;
+      if (!std::ranges::equal(current, produced) ||
+          (!direct && (!dispatch->copied_bytes || *dispatch->copied_bytes != produced))) return;
+      (opening ? cache->open_delivered : cache->close_delivered) = true;
+      observation.stage = Stage::kDelivered;
+      return;
+    }
+    return;
+  }
+  observation.stage = Stage::kProducerArguments;
+  if ((at != 0x816EE3A0 && at != 0x816EEBE4) || frame->sp > UINT32_MAX - 0x2B8 ||
+      Pointer(c.r[3]) != 0xFE || Pointer(c.r[4]) != message ||
+      Pointer(c.r[5]) != frame->sp + 0x50 || Pointer(c.r[6]) != bytes || c.r[7]) return;
+  std::shared_ptr<State::Request> request;
+  Frame body;
+  observation.stage = Stage::kManifestRequest;
+  {
+    std::lock_guard lock(s.mutex);
+    for (const auto& [serial, candidate] : s.requests) {
+      const auto& cache = candidate->cache;
+      if (!cache || candidate->done || candidate->uncertain || !candidate->dispatch.entered ||
+          candidate->dispatch.returned || cache->manifest_body.thread != frame->thread ||
+          cache->manifest_body.pcr != frame->pcr) continue;
+      if (request) return;
+      request = candidate;
+      body = cache->manifest_body;
+    }
+  }
+  if (!request) return;
+  observation.stage = Stage::kManifestFrame;
+  if (body.sp < 0x70 || Word(memory, body.sp - 8) != body.lr ||
+      Word(memory, body.sp - 0x70) != body.sp) return;
+  observation.stage = Stage::kManifestAncestry;
+  const auto update_sp = CheckCacheFrames(memory, body.sp - 0x70, kCacheManifestFrames);
+  if (!update_sp) return;
+  // These internal cuts follow nested calls, so the live LR is the last local
+  // return. The frame's saved LR still identifies the F3 caller.
+  const auto caller_lr = opening ? std::optional<uint32_t>{}
+                                 : Word(memory, frame->sp + 0xB0 - 8);
+  const auto edges = opening ? std::span<const CacheFrameEdge>(kCacheOpenFrames)
+      : caller_lr == 0x819817CC ? std::span<const CacheFrameEdge>(kCacheCloseFrames)
+                               : std::span<const CacheFrameEdge>(kCacheOpenCleanupFrames);
+  observation.stage = Stage::kProducerAncestry;
+  if (CheckCacheFrames(memory, *update_sp, edges) != frame->sp) return;
+  observation.stage = Stage::kProducerCode;
+  if (!std::ranges::all_of(kCacheManifestFrames, [&](const auto& edge) { return s.RootCurrent(edge.function); }) ||
+      !std::ranges::all_of(edges, [&](const auto& edge) { return s.RootCurrent(edge.function); })) return;
+  observation.stage = Stage::kPacketMemory;
+  std::vector<uint8_t> packet(bytes);
+  std::array<uint8_t, 64> mount{}, alias{};
+  if (!internal::ReadNativeWaitSnapshot<kOpenBytes>(memory, frame->sp + 0x50, packet) ||
+      !internal::ReadNativeWaitSnapshot(memory, *update_sp + 0x60, alias)) return;
+  std::copy_n(packet.begin() + (opening ? 4 : 0), mount.size(), mount.begin());
+  const auto name = [](const auto& text) -> std::string_view {
+    const auto end = std::ranges::find(text, uint8_t(0));
+    if (end == text.end()) return {};
+    return {reinterpret_cast<const char*>(text.data()), size_t(end - text.begin())};
+  };
+  const auto alias_name = name(alias), mount_name = name(mount);
+  observation.stage = Stage::kAlias;
+  constexpr std::string_view kSystemNamespace = "\\System??\\";
+  if (!alias_name.starts_with("ProfileAssetCache") || !mount_name.starts_with(kSystemNamespace)) return;
+  const auto relative_mount = mount_name.substr(kSystemNamespace.size());
+  if (!relative_mount.starts_with(alias_name) || relative_mount.substr(alias_name.size()) != "_profile") return;
+  observation.stage = Stage::kFields;
+  if (opening) {
+    std::array<uint8_t, 8> xuid;
+    if (xe::load_and_swap<uint32_t>(packet.data() + 0x4C) != 0x10000 ||
+        xe::load_and_swap<uint32_t>(packet.data() + 0x188) != 0xFFFE07D1 ||
+        xe::load_and_swap<uint32_t>(packet.data() + 0x248) != 3 ||
+        !internal::ReadNativeWaitSnapshot(memory, *update_sp + 0x50, xuid) ||
+        !xe::load_and_swap<uint64_t>(xuid.data()) ||
+        !std::equal(xuid.begin(), xuid.end(), packet.begin() + 0x180)) return;
+  } else if (xe::load_and_swap<uint32_t>(packet.data() + 0x40)) {
+    return;
+  }
+  observation.stage = Stage::kRequestOwnership;
+  {
+    std::lock_guard lock(s.mutex);
+    if (!request->cache || request->cache->manifest_body != body || request->uncertain ||
+        (opening ? bool(request->cache->open) : !request->cache->open || request->cache->close ||
+             name(request->cache->mount) != mount_name)) return;
+  }
+  const auto& domain = *s.config.domain;
+  const auto root = domain.root();
+  const NativeXmsgProvenance::ModuleFact module{root.hmodule, root.generation};
+  NativeXmsgProvenance::ProducerFields fields;
+  fields.root = {s.config.allocation->owner().kernel_epoch, domain.id(), root.generation};
+  fields.public_invocation = {request->serial, module, module, kF3Body, 0x819815FC,
+      {body.thread->thread_id(), body.pcr, body.sp, body.lr, kF3Body}};
+  fields.producer = {frame->thread->thread_id(), frame->pcr, frame->sp, frame->lr,
+      opening ? 0x816EE270u : 0x816EEB78u};
+  fields.producer_instruction = at;
+  fields.wrapper = 0x816A31C8;
+  fields.app = 0xFE;
+  fields.message = message;
+  fields.argument = frame->sp + 0x50;
+  fields.argument_bytes = fields.copied_bytes_budget = bytes;
+  observation.stage = Stage::kXmsgProducer;
+  const auto capture = NativeXmsgProvenance::Begin(raw, NativeXmsgProvenance::AuthenticatedProducer(fields));
+  if (!capture) return;
+  observation.stage = Stage::kCaptureOwnership;
+  {
+    std::lock_guard lock(s.mutex);
+    if (request->cache && request->cache->manifest_body == body && !request->uncertain) {
+      auto& cache = *request->cache;
+      if (opening) cache.mount = mount;
+      (opening ? cache.open : cache.close) = *capture;
+      (opening ? cache.open_packet : cache.close_packet) = std::move(packet);
+      observation.stage = Stage::kCaptured;
+      return;
+    }
+  }
+  NativeXmsgProvenance::Release(*capture);
+} catch (...) {
+  // This diagnostic does not admit a File, edit guest registers, or settle
+  // the original request if observing it fails.
+}
+
 void NativeAvatarService::BeforeCompletionPublication(void* raw) noexcept{
   if(NativeProfileIdentityOwner::CoversIdentityServiceBoundary(raw,0x816A2630,false))return;
   auto* c=static_cast<cpu::ppc::PPCContext*>(raw);
@@ -2768,8 +3269,8 @@ void NativeAvatarService::BeforeCompletionPublication(void* raw) noexcept{
            entry.frame.process==frame->process && entry.frame.sp>=0xA0 &&
            entry.frame.sp-0xA0==frame->sp && r->task_reference && task && NativeAvatarTaskReferenceMatchesBody(r->task_reference_handle,*task) &&
            uint32_t(c->r[30])==r->overlap && uint32_t(c->r[31])==r->packet &&
-           uint32_t(c->r[27])==r->result && uint32_t(c->r[26])==0 &&
-           uint32_t(c->r[28])==(int32_t(r->result)<0?0x65Bu:0u)){
+           uint32_t(c->r[27])==r->completion_result && uint32_t(c->r[26])==0 &&
+           uint32_t(c->r[28])==(int32_t(r->completion_result)<0?0x65Bu:0u)){
           if(owned){(s.RecordFirstUncertainty(__LINE__,60,&*frame,kComplete), s.uncertain=true);r->uncertain=true;owned->uncertain=true;return;}
           owned=r;
         }
@@ -2777,7 +3278,7 @@ void NativeAvatarService::BeforeCompletionPublication(void* raw) noexcept{
       if(!owned)return; // Other app families/default paths are unchanged.
       owned->client_published=true;
       if(owned->call==NativeSystemUiPublicCall::kAvatarInitialize)
-        s.RecordDiagnostic(s.DiagnosticLocked(State::DiagnosticPhase::kCompletionPublication,__LINE__,owned->result,1,*frame,owned.get(),nullptr,task.value_or(0)));
+        s.RecordDiagnostic(s.DiagnosticLocked(State::DiagnosticPhase::kCompletionPublication,__LINE__,owned->completion_result,1,*frame,owned.get(),nullptr,task.value_or(0)));
       client=std::move(owned->backing);overlap=std::move(owned->overlap_backing);
       // Added native Task ref, packet record, caller code/domain, Session,
       // engine arena and five callback modules remain through actual cleanup.

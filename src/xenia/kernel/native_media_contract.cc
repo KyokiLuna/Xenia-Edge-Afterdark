@@ -1,9 +1,28 @@
 /** Xenia : Xbox 360 Emulator Research Project; BSD license, see LICENSE. */
 #include "xenia/kernel/native_media_contract.h"
+
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstring>
+#include <limits>
+#include <utility>
+#include "xenia/base/byte_order.h"
+#include "xenia/base/memory.h"
+#include "xenia/base/string.h"
 namespace xe::kernel {
 namespace {
+constexpr NativeMediaQueryFamily kQueryFamilies[] = {
+    {kNativeMediaQueryInit, kNativeMediaQueryRead, kNativeMediaQueryClose,
+     kNativeMediaQueryBytes, kNativeMediaRowBytes, 8},
+    {kNativeMediaPictureQueryInit, kNativeMediaPictureQueryRead,
+     kNativeMediaPictureQueryClose, kNativeMediaPictureQueryBytes,
+     kNativeMediaPictureRowBytes, 7},
+};
+constexpr NativeMediaQueryFamily kVideoFamily{
+    NativeMediaDashVideoQuery::kInit, NativeMediaDashVideoQuery::kRead,
+    NativeMediaDashVideoQuery::kClose, NativeMediaDashVideoQuery::kWorkspaceBytes,
+    NativeMediaDashVideoQuery::kRowBytes, 7};
 constexpr NativeMediaCodeProfile kCode[]={
     {0x819CF4A0,12,"b626c3d67264c6d5eeb83b7ce2777211415982a7c53e0b883e43eb1e9ae1ee67"},
     {0x819CF4D8,124,"87cf2614d7cfc68f9a85a38358b3fbb7d2b4771a24c5f146feff01ccbd1c303d"},
@@ -35,6 +54,10 @@ constexpr NativeMediaCodeProfile kCode[]={
     {0x816E6CE0,100,"4d84cea1d88a6f3fea39a8a38744a5148615e2a54ec20c53ec67ef66d8a8db88"},
     {0x816A2FF8,300,"ba25abae13eded052f59a02e329eba7add73e847ea975cc67b2eeac809fd9754"},
     {0x816A2F88,108,"54aa9344cb2e1d5b8b6999a513a4356308f1b87452aefe73d1ad574b4b2b3e74"},
+    {0x816A2B90,116,"3dfc6fc1d67c11edbebfa7dbcf4a547ac510bb742d6c567fc6ef5a00d70b0bf8"},
+    {0x816A29C0,136,"c2eba3f74a1f3c6c838caf8c35345c5dd68f63e3bb20335c06dad73dcaf8c1ce"},
+    {0x818C97F8,252,"3ede835b749be139396bbd94de575598ab964f3e6a7f29a03bc9e4f7f66e01e1"},
+    {0x81706700,56,"0a048c63701ca690fcdab9b6568f497ed24152eeb4b0ecf4959a5c665b26b485"},
     {0x816A2F80,8,"63324809f1fc1f0af90fe10acf82eb80b80f5852144749f4a1341a5a4890a292"},
     {0x816A2CF0,656,"e00dfeaa77f3f52c68a5f89f5bea3f6a259c38f2fb3e15ae02f922803f75339a"},
     {0x816A26F8,352,"b1af64f353766148e34db02ed938743371561d2ff3d694bb5a8209e5c205051a"},
@@ -53,7 +76,37 @@ constexpr NativeMediaCodeProfile kCode[]={
     {0x81706478,644,"ca6b952d86f37408cf0128888b5dcde25ff08dac43abf751b4042fc336866c66"},
     {0x81703738,1476,"534ae4c07ee31f4885e5c296c657aaaea8a0fe3b0fa8c85f2939c6370bc1c37f"},
     {0x81702370,216,"9c4f75c5a61a8b248bded46ee00c68dae00f733548f5fb0c639f8a8f73b45d9a"},
+    {0x81702448,216,"8283412295eae38123ece04385a2472cb0779cf4b3573d8fd638b836ea811624"},
+    {0x81865160,200,"76ecaf588eff5ac71a639ca213e65d7791d5181f1e634b637766f8e32850bb77"},
+    {0x81865B18,200,"dabc855a518451e0c7a2d5ab9de01bfdb22832b963de76342033dd03700755fc"},
+    {0x81865F40,96,"d0cc056c6e20c06cd574c268de42f7d0df8bb41548f16c118cfa6e7ca6b5efa6"},
+    {0x81866BD8,192,"a6bd067feed09c464bf321ecd754f23fa2337e7741ae7a91060a725843a929a8"},
+    {0x8186AA30,248,"c456ffc4e87679328295eb0c473aca947584f3c921a46470d7578d045c4f49af"},
     {0x81862BB0,108,"f6bd793223f295bf05160b2b6f7196350f50609d3836cd0cdd8a4106bed01a89"},
+};
+// Additional original bodies used only by the gated TITLE read path.
+constexpr NativeMediaCodeProfile kTitleReadCode[] = {
+    {0x818617B0, 0x20, "45c26241257d9ac3e89a0f6dfc260ad80674881dbc1c806c49858c65b82c4cc7"},
+    {0x81863628, 0x60, "e9bfbf326a66b27bba18ded14a267ebe4701d93fe16835c5f37dddf2eb8d4fc8"},
+    {0x8187A6A0, 0xC4, "00cab06b621e981d0883f41d4ba79136672da8dfc8019db75744bb372240b1d6"},
+    {0x8187EE90, 0x60, "de6f3c87380fbe6e972e1153f1a564b5545fc49a6c95f5c845865460583bb122"},
+    {0x8187FE90, 0x60, "2d1259bb21d827caae73ca1877bbf2b763a6f96c5cfbcc8bbb15dba2968dd15c"},
+    {0x81702520, 0xD8, "67c48d6a8f7da5ef5343adeeb96f28efde75d0f2528ff29468004ed66141d5e9"},
+    {0x81861658, 0x24, "1133a7ad07f13e7ab53113175da7debde86f5a77dbc49abc249d39d06521dc0d"},
+    {0x81867C20, 0x20, "062c5a9aa7192913a8affd1d8bee35409403c01dff355999060321875af66488"},
+    {0x81866C98, 0xC0, "21a6017c726727163bdb562622c2f973a63bd11001c56d2d85ee2f538b8d05a4"},
+    {0x817003B0, 0x60, "9c884d99e15fddd734bde291e13ce7ff8199dd45ea97608d734afbb6234552cf"},
+    {0x81861630, 0x28, "116ca613fff9cce2b0ce411b6c164b2be06b5ac8404a984353e8a76fef72a892"},
+    {0x818633E0, 0x48, "42704ce5b0e12620d656dc1ec8b91cbda1ba4f08c6d17bc507afc9bdfe5f2675"},
+    {0x81861680, 0x10, "0855d29bc03debae09e3b28325c40926d1577a2ed27ade3ae24c2675ecf804ef"},
+    {0x81863428, 0x10, "19ceecf9d1975cbe7d8b47c204b7cf2ea76dc95f1bf98b6b9aded11fc9801ad3"},
+    {0x81862B18, 0x98, "5867ae16090a22d9eea389c0d75ac2b639ef6a4e3d4bb602274905989ebb72a0"},
+    {0x81862CC0, 0x50, "e3f67232808b1bd3652ee70788e04addf81fbd5ae0f9d9b328de5938a7087861"},
+    {0x81861538, 36, "82cbd330b50683ea748915d845a1d67833d288f078c81ad7f39e6f4fd71efccf"},
+    {0x818615F8, 36, "562608aa7547ff98214d7287c8c318c0627f3f4f3b98b52049878e426fe548ac"},
+    {0x81867BC0, 32, "06f5496efc976022699c0513ad24e488b6b40300ae112315ebaa4bca121027b4"},
+    {0x81867C00, 32, "157f4c2bd7b83ac0a51834f8aa8bcfaf0bea771a036d4e19b36a968c72a26885"},
+    {0x81866A58, 192, "0f44c0335aa8d1215f5f54b1b6a7add231021f87c5e4797117ef9aa1524c74b8"},
 };
 constexpr std::array<NativeMediaOriginalProfile,8> kOriginal{{
     {NativeMediaOriginalCall::kCreate,0x816F0F78,8,false},
@@ -69,16 +122,320 @@ constexpr std::array<NativeMediaOriginalProfile,8> kOriginal{{
 std::span<const NativeMediaCodeProfile> NativeMediaCodeProfiles(){return kCode;}
 const NativeMediaCodeProfile* NativeMediaCode(uint32_t address){
   for(const auto& code:kCode)if(code.address==address)return &code;
+  for (const auto& code : kTitleReadCode)
+    if (code.address == address) return &code;
   return nullptr;
 }
 const NativeMediaOriginalProfile& NativeMediaOriginal(NativeMediaOriginalCall call){
   const auto index=static_cast<size_t>(call);assert(index<kOriginal.size());return kOriginal[index];
 }
-bool NativeMediaCreateArgumentsValid(std::span<const uint32_t> args) noexcept {
-  return args.size()==8 && args[1]==kNativeMediaApp &&
-      args[2]==kNativeMediaQueryRead && args[3]==kNativeMediaQueryClose &&
-      args[4]==kNativeMediaQueryBytes && args[7]!=0;
+const NativeMediaQueryFamily* NativeMediaQueryForCreate(
+    std::span<const uint32_t> args) noexcept {
+  if (args.size() != 8 || args[1] != kNativeMediaApp || !args[7]) return nullptr;
+  for (const auto& family : kQueryFamilies)
+    if (args[2] == family.read && args[3] == family.close &&
+        args[4] == family.workspace_bytes)
+      return &family;
+  return nullptr;
 }
+
+bool NativeMediaCreateArgumentsValid(std::span<const uint32_t> args) noexcept {
+  return NativeMediaQueryForCreate(args) != nullptr;
+}
+
+std::optional<NativeMediaQueryMessage> NativeMediaQueryForMessage(uint32_t message) noexcept {
+  for (const auto& family : kQueryFamilies) {
+    if (message == family.init) return NativeMediaQueryMessage{&family, NativeMediaQueryOperation::kInit};
+    if (message == family.read) return NativeMediaQueryMessage{&family, NativeMediaQueryOperation::kRead};
+    if (message == family.close) return NativeMediaQueryMessage{&family, NativeMediaQueryOperation::kClose};
+  }
+  return {};
+}
+
+uint32_t NativeMediaQueryMessage::input_words() const {
+  switch (operation) {
+    case NativeMediaQueryOperation::kInit: return family->init_words;
+    case NativeMediaQueryOperation::kRead: return 8;
+    case NativeMediaQueryOperation::kClose: return 0;
+  }
+  return 0;
+}
+
+uint32_t NativeMediaQueryMessage::Workspace(
+    uint32_t payload, std::span<const uint32_t> words) const {
+  if (words.size() != input_words()) return 0;
+  switch (operation) {
+    case NativeMediaQueryOperation::kInit: return words.back();
+    case NativeMediaQueryOperation::kRead: return words[2];
+    case NativeMediaQueryOperation::kClose: return payload;
+  }
+  return 0;
+}
+
+uint32_t NativeMediaQueryMessage::InitDescriptorBytes(std::span<const uint32_t> words) const {
+  if (operation != NativeMediaQueryOperation::kInit || words.size() != input_words() ||
+      bool(words[1]) == bool(words[2]))
+    return 0;
+  return words[1] ? kNativeMediaSourceBytes : kNativeMediaFileIdentityBytes;
+}
+
+std::optional<uint32_t> NativeMediaQueryMessage::ReadRowExtent(uint32_t rows) const {
+  if (operation != NativeMediaQueryOperation::kRead || !rows ||
+      rows > std::numeric_limits<uint32_t>::max() / family->row_bytes)
+    return {};
+  return rows * family->row_bytes;
+}
+
+const NativeMediaQueryFamily& NativeMediaDashVideoQuery::Family() noexcept {
+  return kVideoFamily;
+}
+
+std::optional<NativeMediaQueryMessage> NativeMediaDashVideoQuery::ForMessage(uint32_t message) noexcept {
+  switch (message) {
+    case kInit: return NativeMediaQueryMessage{&kVideoFamily, NativeMediaQueryOperation::kInit};
+    case kRead: return NativeMediaQueryMessage{&kVideoFamily, NativeMediaQueryOperation::kRead};
+    case kClose: return NativeMediaQueryMessage{&kVideoFamily, NativeMediaQueryOperation::kClose};
+    default: return {};
+  }
+}
+
+bool NativeMediaDashVideoQuery::MatchesCreate(std::span<const uint32_t, 8> args) noexcept {
+  return args[0] == UINT32_MAX && args[1] == kNativeMediaApp && args[2] == kRead &&
+         args[3] == kClose && args[4] == kWorkspaceBytes && args[5] &&
+         args[5] <= UINT32_MAX / kRowBytes && args[6] == 0x20000001 &&
+         args[7] && !(args[7] & 3);
+}
+
+bool NativeMediaDashVideoQuery::MatchesInit(uint32_t workspace,
+                                           std::span<const uint32_t, 7> words) noexcept {
+  constexpr uint64_t address_limit = uint64_t{1} << 32;
+  const NativeMediaQueryMessage query{&kVideoFamily, NativeMediaQueryOperation::kInit};
+  const auto source_bytes = query.InitDescriptorBytes(words);
+  const auto source = words[1] ? words[1] : words[2];
+  return !words[0] && source_bytes && !(source & 3) &&
+         uint64_t(source) + source_bytes <= address_limit && !words[3] && words[4] == 1 &&
+         (words[5] == 4 || words[5] == 5) && workspace && !(workspace & 3) &&
+         words[6] == workspace && uint64_t(workspace) + kWorkspaceBytes <= address_limit;
+}
+
+std::optional<NativeMediaDashVideoQuery::RowFields> NativeMediaDashVideoQuery::ReadLocalRow(
+    std::span<const uint8_t> row, std::span<const uint8_t, kNativeMediaSourceBytes> identity) noexcept {
+  constexpr uint32_t source_kind = 0x28;
+  constexpr uint32_t flags = 0x380;
+  constexpr uint32_t companion = 0x37C;
+  if (row.size() != kRowBytes || std::memcmp(row.data(), identity.data(), identity.size()) ||
+      !NativeMediaFileIdentityValid(row.first(kNativeMediaFileIdentityBytes))) {
+    return {};
+  }
+  const auto layout = NativeMediaDashVideoPath::LocalLayout(
+      row[NativeMediaDashVideoPath::kFileSubtypeOffset]);
+  if (!layout || (!row[layout->name_offset] && !row[layout->name_offset + 1])) {
+    return {};
+  }
+  const auto word_at = [&](uint32_t offset) {
+    uint32_t word;
+    std::memcpy(&word, row.data() + offset, sizeof(word));
+    return xe::byte_swap(word);
+  };
+  if (word_at(source_kind) != 1) return {};
+  return RowFields{word_at(flags), word_at(companion)};
+}
+
+NativeMediaDashVideoPath::NativeMediaDashVideoPath(std::string bare_path)
+    : bare_path_(std::move(bare_path)) {}
+
+std::optional<NativeMediaDashVideoPath>
+NativeMediaDashVideoPath::FromLocalDescriptor(
+    std::span<const uint32_t, 5> payload, std::span<const uint8_t> descriptor,
+    std::span<const uint8_t, kNativeMediaSourceBytes> attachment,
+    std::string_view guest_volume_root) noexcept try {
+  constexpr uint32_t kSourceType = 0x28;
+  constexpr uint32_t kSourceFlags = 0x28C;
+  constexpr uint64_t kGuestEnd = uint64_t{1} << 32;
+  const uint32_t descriptor_address = payload[1];
+  const uint32_t reply_address = payload[4];
+  if (payload[0] || payload[3] || !descriptor_address || !reply_address ||
+      ((descriptor_address | reply_address) & 3) ||
+      uint64_t(descriptor_address) + kDescriptorBytes > kGuestEnd ||
+      uint64_t(reply_address) + kReplyBytes > kGuestEnd ||
+      (uint64_t(descriptor_address) < uint64_t(reply_address) + kReplyBytes &&
+       uint64_t(reply_address) < uint64_t(descriptor_address) + kDescriptorBytes) ||
+      descriptor.size() != kDescriptorBytes ||
+      std::memcmp(descriptor.data(), attachment.data(), attachment.size()) ||
+      xe::load_and_swap<uint32_t>(descriptor.data() + kSourceType) != 1) {
+    return {};
+  }
+  const auto layout = LocalLayout(descriptor[kFileSubtypeOffset]);
+  if (!layout) return {};
+  if (!guest_volume_root.starts_with(R"(\Device\Mass)") || guest_volume_root.size() != 13 ||
+      guest_volume_root.back() < '0' || guest_volume_root.back() > '9') {
+    return {};
+  }
+  // The original selector consumes these bits in this order.
+  const uint32_t flags = xe::load_and_swap<uint32_t>(descriptor.data() + kSourceFlags);
+  uint32_t filter = flags & 0x2000;
+  if (flags & 0x10000) filter = 0x10000;
+  if (flags & 0x10) filter = 0x10;
+  if (!filter || filter != payload[2]) return {};
+
+  std::array<char16_t, kNativeMediaFileNameBytes / 2> units{};
+  const size_t name_capacity = (kFileSubtypeOffset - layout->name_offset) / 2;
+  size_t count = 0;
+  for (; count < name_capacity; ++count) {
+    const auto word = xe::load_and_swap<uint16_t>(
+        descriptor.data() + layout->name_offset + count * 2);
+    if (!word) break;
+    units[count] = char16_t(word);
+  }
+  if (!count || count == name_capacity ||
+      guest_volume_root.size() + 1 + count * 3 >= kPathBytes) {
+    return {};
+  }
+  // The original converts the name to UTF-8 after copying MassN's separator.
+  // Establish a relative path within the selected volume for the later open.
+  const auto name = xe::to_utf8(std::u16string_view(units.data(), count));
+  const std::string_view relative(name);
+  if (relative.empty() || relative.front() == '\\' || relative.front() == '/' ||
+      relative.find(':') != relative.npos) return {};
+  size_t position = 0;
+  do {
+    const auto end = relative.find_first_of("\\/", position);
+    const auto component = relative.substr(position, end - position);
+    if (component.empty() || component == "." || component == "..") return {};
+    if (end == relative.npos) break;
+    position = end + 1;
+  } while (position <= relative.size());
+
+  std::string path(guest_volume_root);
+  path += '\\';
+  path += relative;
+  return NativeMediaDashVideoPath(std::move(path));
+} catch (...) { return {}; }
+
+bool NativeMediaDashVideoPath::MatchesLocalReply(std::span<const uint8_t> bytes) const noexcept {
+  return bytes.size() == kLocalReplyBytes && xe::load_and_swap<uint32_t>(bytes.data()) == 1 &&
+         bare_path_.size() < kPathBytes && bytes[4 + bare_path_.size()] == 0 &&
+         std::memcmp(bytes.data() + 4, bare_path_.data(), bare_path_.size()) == 0;
+}
+
+
+bool NativeMediaDashVideoPath::MatchesLocalOpen(
+    uint32_t stack, uint32_t handle_output, uint32_t path_address,
+    std::span<const uint32_t, 8> arguments,
+    std::span<const uint8_t, kLocalOpenFrameBytes> frame,
+    std::span<const uint8_t> path_bytes) const noexcept {
+  if (!stack || (stack & 15) || stack > UINT32_MAX - kLocalOpenFrameBytes ||
+      !handle_output || (handle_output & 3) || !path_address ||
+      path_bytes.size() != bare_path_.size() + 1 ||
+      uint64_t(path_address) + path_bytes.size() > (uint64_t{1} << 32)) {
+    return false;
+  }
+
+  // The original NtCreateFile receives OPEN with read and synchronize. From
+  // its saved caller, distinguish this bare XMF backend from the other caller
+  // of the shared file helper that issues the same kernel argument values.
+  const uint32_t name = stack + 0x60;
+  const std::array<uint32_t, 8> expected_arguments{
+      handle_output, 0x80100000, stack + 0x70, stack + 0x68, 0, 0x80, 3, 1,
+  };
+  if (!std::equal(arguments.begin(), arguments.end(), expected_arguments.begin())) {
+    return false;
+  }
+  const auto word = [&](size_t offset) {
+    return xe::load_and_swap<uint32_t>(frame.data() + offset);
+  };
+  const auto halfword = [&](size_t offset) {
+    return xe::load_and_swap<uint16_t>(frame.data() + offset);
+  };
+  return word(0) == stack + kLocalOpenFrameBytes &&
+         word(0x54) == 0x60 &&
+         halfword(0x60) == bare_path_.size() &&
+         halfword(0x62) == path_bytes.size() && word(0x64) == path_address &&
+         word(0x70) == 0 && word(0x74) == name && word(0x78) == 0x40 &&
+         word(0xD8) == kLocalBackendOpenReturn && path_bytes.back() == 0 &&
+         std::memcmp(path_bytes.data(), bare_path_.data(), bare_path_.size()) == 0;
+}
+
+std::optional<NativeMediaTitleReadRequest>
+NativeMediaTitleReadRequest::FromCountedBody(
+    const NativeMediaQueryFamily& family, uint32_t body,
+    std::span<const uint32_t, 6> header,
+    std::span<const uint32_t, 8> factory_arguments,
+    std::span<const uint32_t, 6> enumerate_args) noexcept {
+  const auto read = &family == &kVideoFamily ? NativeMediaDashVideoQuery::ForMessage(family.read)
+                                            : NativeMediaQueryForMessage(family.read);
+  constexpr uint64_t address_limit = uint64_t{1} << 32;
+  // XAM stores these factory arguments in the CountedBody and copies
+  // its client and requested items into the queued read unchanged.
+  const std::array expected_header{
+      factory_arguments[1], factory_arguments[2], factory_arguments[3],
+      factory_arguments[0], factory_arguments[5], factory_arguments[6]};
+  if (!read || !read->Matches(family) || !body || (body & 3) ||
+      uint64_t(body) + family.body_bytes() > address_limit ||
+      header[0] != kNativeMediaApp || header[1] != family.read ||
+      header[2] != family.close || header[5] != 0x20000001 ||
+      !std::equal(header.begin(), header.end(), expected_header.begin()) ||
+      !read->ReadRowExtent(header[4])) {
+    return {};
+  }
+  // The two exact browser branches both use flags 0 and a null separate count.
+  // Preserve a representable short output for native ERROR_INSUFFICIENT_BUFFER.
+  if (!enumerate_args[0] || enumerate_args[1] || !enumerate_args[2] ||
+      !enumerate_args[3] || enumerate_args[4] || !enumerate_args[5] ||
+      (enumerate_args[5] & 3)) {
+    return {};
+  }
+  return NativeMediaTitleReadRequest(family,
+      {header[3], 0x80000000, body + kNativeMediaEnumHeaderBytes, enumerate_args[2],
+       enumerate_args[3], header[4], 0, enumerate_args[5]});
+}
+
+bool NativeMediaTitleReadRequest::MatchesWords(
+    std::span<const uint8_t> bytes) const noexcept {
+  if (bytes.size() != words_.size() * sizeof(uint32_t)) return false;
+  for (size_t i = 0; i < words_.size(); ++i) {
+    uint32_t word;
+    std::memcpy(&word, bytes.data() + i * sizeof(word), sizeof(word));
+    if (xe::byte_swap(word) != words_[i]) return false;
+  }
+  return true;
+}
+
+bool NativeMediaTitleReadRequest::MatchesStart(
+    uint32_t ordinal_sp, uint32_t start_lr,
+    std::span<const uint32_t, 6> start_args,
+    std::span<const uint32_t, 2> options,
+    std::span<const uint8_t> original) const noexcept {
+  if (ordinal_sp < 0xC0 || (ordinal_sp & 15) || start_lr != 0x816F1188) {
+    return false;
+  }
+  const uint32_t sender_sp = ordinal_sp - 0xC0;
+  return start_args[0] == kNativeMediaApp && start_args[1] == family_->read &&
+         start_args[2] == overlap() && start_args[3] == sender_sp + 0x60 &&
+         start_args[4] == 0x20 && start_args[5] == sender_sp + 0x58 &&
+         options[0] == 0x00080002 && !options[1] && MatchesWords(original);
+}
+
+bool NativeMediaTitleReadRequest::MatchesCopiedRequest(
+    uint32_t envelope, uint32_t copied_address,
+    std::span<const uint8_t> bytes) const noexcept {
+  // The original copy helper owns an envelope followed by the shallow request.
+  constexpr uint32_t header_bytes = 0x1C;
+  constexpr uint32_t allocation_bytes = header_bytes + 0x20;
+  return envelope && !(envelope & 3) &&
+         envelope <= UINT32_MAX - (allocation_bytes - 1) &&
+         copied_address == envelope + header_bytes && MatchesWords(bytes);
+}
+
+bool NativeMediaTitleReadRequest::MatchesPublishedResult(
+    uint32_t provider_result, uint32_t provider_items, uint32_t provider_extended,
+    std::span<const uint32_t, 7> published) const noexcept {
+  constexpr uint32_t kFunctionFailed = 0x65B;
+  const uint32_t status = (provider_result & 0x80000000) ? kFunctionFailed : 0;
+  return published[0] == status && published[1] == provider_items &&
+         published[6] == provider_extended && MatchesProviderItems(provider_items);
+}
+
 bool NativeMediaDirectOriginalArgumentsValid(uint16_t ordinal,
     std::span<const uint32_t> args) noexcept {
   return ordinal==0x1F4 && args.size()==4 && args[0]==kNativeMediaApp &&
@@ -92,13 +449,12 @@ bool NativeMediaDirectPayloadValid(uint32_t message,
 }
 bool NativeMediaFileIdentityValid(std::span<const uint8_t> bytes) noexcept {
   if(bytes.size()!=kNativeMediaFileIdentityBytes)return false;
-  const auto descriptor=bytes.subspan(kNativeMediaFileDescriptorOffset);
-  const uint8_t tag=descriptor[kNativeMediaFileNameBytes];
-  if(tag!=1 && tag!=2)return false;
-  // Real row writer8187ECB0 allows261 UTF16 units INCLUDING the terminator.
-  // Tag2's native factory skips the first six bytes before consuming the name.
-  for(size_t at=tag==2?6:0;at<kNativeMediaFileNameBytes;at+=2)
-    if(!descriptor[at] && !descriptor[at+1])return true;
+  constexpr auto subtype_offset = NativeMediaDashVideoPath::kFileSubtypeOffset;
+  const auto layout = NativeMediaDashVideoPath::LocalLayout(bytes[subtype_offset]);
+  if (!layout) return false;
+  for (size_t at = layout->name_offset; at < subtype_offset; at += 2) {
+    if (!bytes[at] && !bytes[at + 1]) return true;
+  }
   return false;
 }
 } // namespace xe::kernel

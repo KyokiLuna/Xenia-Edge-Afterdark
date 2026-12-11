@@ -2467,6 +2467,18 @@ bool KernelState::KeepNativeStfsDevice(
   return true;
 }
 
+void KernelState::DiscardUnpublishedNativeStfsDevice(const XStfsDevice& device) {
+  object_ref<XStfsDevice> discarded;
+  {
+    auto lock = global_critical_region_.Acquire();
+    const auto found = std::ranges::find_if(native_stfs_devices_,
+        [&](const auto& retained) { return retained.get() == &device; });
+    if (found == native_stfs_devices_.end()) return;
+    discarded = std::move(*found);
+    native_stfs_devices_.erase(found);
+  }
+}
+
 bool KernelState::Save(ByteStream* stream) {
   {
     auto lock = global_critical_region_.Acquire();

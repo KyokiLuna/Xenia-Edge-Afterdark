@@ -236,6 +236,42 @@ TEST_CASE("Native storage pending metadata refuses abandoned overlap and stop",
   CHECK_FALSE(FinishProcessing(stopped, call));
   CHECK_FALSE(stopped.Begin(call));
 }
+TEST_CASE("Portable attachment joins the exact pending native USB insertion",
+          "[native_storage_protocol][processing][portable_attachment]") {
+  const auto call = ProcessingCall();
+  NativeStorageProcessingProtocol protocol;
+  REQUIRE(protocol.Begin(call));
+  CHECK(protocol.PendingUsbInsertion(call.frame.thread, call.frame.pcr,
+                                     call.path) == call.delivery_cookie);
+  CHECK_FALSE(protocol.PendingUsbInsertion(call.frame.thread + 1,
+                                          call.frame.pcr, call.path));
+  CHECK_FALSE(protocol.PendingUsbInsertion(call.frame.thread,
+                                          call.frame.pcr + 1, call.path));
+  CHECK_FALSE(protocol.PendingUsbInsertion(call.frame.thread,
+                                          call.frame.pcr, R"(\Device\Mass1)"));
+  SECTION("completion consumes the provisional attachment authority") {
+    const auto processed = FinishProcessing(protocol, call);
+    REQUIRE(processed);
+    CHECK(processed->succeeded);
+    CHECK(processed->call.delivery_cookie == call.delivery_cookie);
+  }
+  SECTION("a negative native result consumes it without a bound native ID") {
+    const auto processed = FinishProcessing(protocol, call, 0);
+    REQUIRE(processed);
+    CHECK_FALSE(processed->succeeded);
+    CHECK(processed->native_id == 0);
+  }
+  SECTION("a competing delivery for the source invalidates the join") {
+    auto other = ProcessingCall(call.frame.thread + 1);
+    ++other.delivery_cookie;
+    REQUIRE(protocol.Begin(other));
+    CHECK_FALSE(protocol.PendingUsbInsertion(other.frame.thread,
+                                            other.frame.pcr, other.path));
+  }
+  SECTION("stop closes registration before attachment") { protocol.Stop(); }
+  CHECK_FALSE(protocol.PendingUsbInsertion(call.frame.thread, call.frame.pcr,
+                                          call.path));
+}
 TEST_CASE("Native storage processed profiles bound bootstrap IDs and expansion",
           "[native_storage_protocol][processing][model]") {
   auto call = ProcessingCall();

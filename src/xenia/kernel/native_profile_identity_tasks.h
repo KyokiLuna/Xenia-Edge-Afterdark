@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
+#include <deque>
 #include <chrono>
 #include <optional>
 #include <atomic>
@@ -18,6 +19,35 @@ class NativeProfileIdentityTaskTestAccess;
 class NativeIdentityOrdinaryTransportTestAccess;
 }
 namespace identity_detail {
+// An observer may retain this scalar after the native Task address and the
+// ledger's node slot have both been reused. It owns no native/host resources
+// and supplies no authority to execute, close or reacquire the Task.
+class NativeTaskTerminalReceipt final {
+ public:
+  bool retired() const noexcept {
+    return state_.load(std::memory_order_acquire) == State::kRetired;
+  }
+
+ private:
+  friend class NativeProfileIdentityTasks;
+  friend class ::xe::kernel::NativeProfileIdentityOwner;
+  friend class ::xe::kernel::test::NativeProfileIdentityTaskTestAccess;
+  enum class State : uint32_t { kUnbound, kBound, kRetired };
+  static_assert(std::atomic<State>::is_always_lock_free);
+
+  NativeTaskTerminalReceipt() = default;
+  bool Bind() noexcept {
+    auto expected = State::kUnbound;
+    return state_.compare_exchange_strong(expected, State::kBound,
+                                          std::memory_order_relaxed);
+  }
+  void RecordFinalClose() noexcept {
+    state_.store(State::kRetired, std::memory_order_release);
+  }
+
+  std::atomic<State> state_{State::kUnbound};
+};
+
 // Factual native Task provenance only. A Task address/return, completed work,
 // empty ledger or later equal XUID never grants profile/provider/pixel readiness.
 // The concrete owner authenticates actual Root/domain/code/XThread before these
@@ -341,6 +371,7 @@ class NativeProfileIdentityTasks final {
   std::optional<Birth> ObservedTransportSubject(uint32_t task,
       TransportLookup* observed=nullptr) const noexcept {
     if(observed)*observed={};
+    if (!task) return {};
     std::optional<Birth> found;
     for(const auto& node:nodes_)if(node && !node->freed && !node->free_entered && node->birth.task==task){
       if(observed){if(!observed->matching_rows)observed->first=node->birth;
@@ -862,6 +893,7 @@ class NativeProfileIdentityTasks final {
     uint32_t periodic_process=0;
     std::optional<ProfileProducer> producer;
     std::optional<Birth> execution_birth;
+    std::optional<size_t> allocation_slot;
   };
   struct PeriodicAllocation {
     uint64_t factory=0;Birth birth;Frame schedule,allocation;
@@ -895,8 +927,16 @@ class NativeProfileIdentityTasks final {
     uint64_t periodic_factory=0;bool periodic_stopped=false;
     std::optional<PeriodicAllocation> periodic_allocation;
     std::optional<ProfileProducer> producer;
+    std::shared_ptr<NativeTaskTerminalReceipt> terminal_receipt;
   };
-  struct DetachedAllocation { uint64_t serial=0,origin=0;Frame frame;uint32_t output=0;bool foreign_avatar=false,execution_only=false;uint32_t callback=0,argument=0; };
+  struct DetachedAllocation {
+    uint64_t serial=0,origin=0;
+    Frame frame;
+    uint32_t output=0;
+    bool foreign_avatar=false,execution_only=false;
+    uint32_t callback=0,argument=0;
+    std::optional<size_t> slot;
+  };
   struct ExternalWork { Frame frame;Birth birth; };
   struct PeriodicDispatch {Frame frame;Birth birth;bool callback_returned=false;uint64_t factory=0;PeriodicAllocation allocation;};
   struct Close { Frame frame; uint64_t birth=0;bool execution_only=false; };
@@ -1051,14 +1091,17 @@ class NativeProfileIdentityTasks final {
     return nullptr;
   }
   const Node* FindBirthConst(uint64_t serial) const noexcept {
+    if (!serial) return nullptr;
     for(const auto& value:nodes_)if(value && value->birth.generation==serial)return &*value;
     return nullptr;
   }
   Node* FindBirth(uint64_t serial) {
+    if (!serial) return nullptr;
     for (auto& value:nodes_) { if (value && value->birth.generation==serial) { return &*value; } }
     return nullptr;
   }
   Node* FindLiveTask(uint32_t task) {
+    if (!task) return nullptr;
     Node* found=nullptr;
     for (auto& value:nodes_) { if (value && !value->freed && !value->free_entered && value->birth.task==task) {
       if (found) { Lose(__LINE__,16); return nullptr; } found=&*value;
@@ -1074,13 +1117,48 @@ class NativeProfileIdentityTasks final {
   // Other actual SYSTEM-root consumers use the SAME native allocator. Record
   // their real output generation at B9A18 before any callback can execute;
   // this grants execution identity only, never a prepared profile/data origin.
-  uint64_t BeginDetachedAllocation(Frame frame,uint64_t earlier_origin,uint32_t output,bool foreign_avatar=false,bool execution_only=false,uint32_t callback=0,uint32_t argument=0) {
+  // Reserve stable metadata before XAM enters the allocator. The deque can
+  // retain every genuinely live Task across unrelated native producers. A
+  // reserved slot has no birth, and a live slot only becomes reusable after
+  // the original zero-reference Close, destructor and free have all returned.
+  std::optional<size_t> ReserveAllocationSlot() noexcept {
+    for (size_t i=0;i<nodes_.size();++i) {
+      auto& node=nodes_[i];
+      if (!node || node->freed) {
+        node.emplace();
+        return i;
+      }
+    }
+    try {
+      nodes_.emplace_back(std::in_place);
+      return nodes_.size()-1;
+    } catch (const std::bad_alloc&) {
+      return {};
+    } catch (const std::length_error&) {
+      return {};
+    }
+  }
+  Node* ReservedAllocationSlot(std::optional<size_t> slot) noexcept {
+    if (!slot || *slot>=nodes_.size()) return nullptr;
+    auto& node=nodes_[*slot];
+    return node && !node->birth.generation ? &*node : nullptr;
+  }
+  void ReleaseUnusedAllocationSlot(std::optional<size_t> slot) noexcept {
+    if (ReservedAllocationSlot(slot)) nodes_[*slot].reset();
+  }
+  uint64_t BeginDetachedAllocation(Frame frame,uint64_t earlier_origin,uint32_t output,
+      bool foreign_avatar=false,bool execution_only=false,uint32_t callback=0,uint32_t argument=0,
+      bool* allocation_exhausted=nullptr) {
     if (lost_ || !Match(frame) || frame.function!=0x816B9A18 || !earlier_origin ||
         ((foreign_avatar || execution_only) && earlier_origin!=1) || (foreign_avatar && execution_only) || !Address(output)) { Lose(__LINE__,4);return 0; }
     for (const auto& row:detached_) if (row && row->frame==frame) { Lose(__LINE__,4);return 0; }
     const auto serial=Next();if (!serial) { return 0; }
     for (auto& row:detached_) if (!row) {
-      row=DetachedAllocation{serial,earlier_origin,frame,output,foreign_avatar,execution_only,callback,argument};return serial;
+      const auto slot=ReserveAllocationSlot();
+      if (allocation_exhausted) *allocation_exhausted=!slot;
+      if (!slot && !allocation_exhausted) return 0;
+      row=DetachedAllocation{serial,earlier_origin,frame,output,foreign_avatar,execution_only,callback,argument,slot};
+      return serial;
     }
     Lose(__LINE__,4);return 0;
   }
@@ -1088,19 +1166,23 @@ class NativeProfileIdentityTasks final {
       uint32_t actual_hresult,std::optional<uint32_t> actual_output) {
     for (auto& row:detached_) if (row && row->serial==serial) {
       if (lost_ || row->frame!=frame) { Lose(__LINE__,21);return {}; }
-      if (int32_t(actual_hresult)<0) { row.reset();return {}; }
-      if (!actual_output || !Address(*actual_output) || FindLiveTask(*actual_output)) {
+      if (int32_t(actual_hresult)<0) {
+        ReleaseUnusedAllocationSlot(row->slot);
+        row.reset();return {};
+      }
+      auto* node=ReservedAllocationSlot(row->slot);
+      if (!node || !actual_output || !Address(*actual_output) || FindLiveTask(*actual_output)) {
         // A new allocation cannot silently complete/reuse an older unfinished
         // generation. The concurrent-close/free handoff needs an explicit
         // earlier free witness; retain uncertainty until its real resolution.
         Lose(__LINE__,21);return {};
       }
       const auto generation=Next();if (!generation) { return {}; }
-      for (auto& node:nodes_) if (!node || node->freed) {
-        const Birth result{generation,row->origin,*actual_output};
-        node=Node{result,row->callback,row->argument};node->foreign_avatar=row->foreign_avatar;node->execution_only=row->execution_only;row.reset();return result;
-      }
-      Lose(__LINE__,21);return {};
+      const Birth result{generation,row->origin,*actual_output};
+      *node=Node{result,row->callback,row->argument};
+      node->foreign_avatar=row->foreign_avatar;
+      node->execution_only=row->execution_only;
+      row.reset();return result;
     }
     Lose(__LINE__,21);return {};
   }
@@ -1170,26 +1252,33 @@ class NativeProfileIdentityTasks final {
   // Original successful allocator return is the sole generic birth issuer.
   // Local observer uncertainty never poisons an unrelated typed profile use.
   std::optional<Birth> ReturnExecutionAllocation(uint64_t serial,Frame frame,
-      uint32_t status,std::optional<uint32_t> output) {
+      uint32_t status,std::optional<uint32_t> output,
+      const std::shared_ptr<NativeTaskTerminalReceipt>& terminal_receipt = {}) {
     auto* call=FindSchedule(serial);
     if(lost_ || !call || !call->execution_only || !call->allocation_entered ||
        call->allocation_returned || call->allocation!=frame)return {};
     call->allocation_returned=true;
-    if(int32_t(status)<0)return {};
-    if(!output || !Address(*output) || ObservedTransportSubject(*output) || !next_ || next_==UINT64_MAX)return {};
-    for(auto& node:nodes_)if(!node || node->freed){
-      const Birth birth{next_++,1,*output};node=Node{birth,call->callback,call->argument};
-      node->execution_only=true;node->created_persistent=call->created_persistent;
-      call->birth=birth.generation;call->execution_birth=birth;return birth;
+    if(int32_t(status)<0) {
+      ReleaseUnusedAllocationSlot(call->allocation_slot);
+      call->allocation_slot.reset();return {};
     }
-    return {};
+    auto* node=ReservedAllocationSlot(call->allocation_slot);
+    if(!node || !output || !Address(*output) || ObservedTransportSubject(*output) || !next_ || next_==UINT64_MAX)return {};
+    if (terminal_receipt && !terminal_receipt->Bind()) return {};
+    const Birth birth{next_++,1,*output};
+    *node=Node{birth,call->callback,call->argument};
+    node->execution_only=true;node->created_persistent=call->created_persistent;
+    node->terminal_receipt=terminal_receipt; // No allocation or Task retention.
+    call->allocation_slot.reset();
+    call->birth=birth.generation;call->execution_birth=birth;return birth;
   }
-  bool EnterExecutionAllocation(uint64_t serial,Frame frame,uint32_t parameters,uint32_t output) {
+  bool EnterExecutionAllocation(uint64_t serial,Frame frame,uint32_t parameters,uint32_t output,
+                                bool* allocation_exhausted=nullptr) {
     auto* call=FindSchedule(serial);
     if(lost_ || !call || !call->execution_only || call->allocation_entered ||
        ClassifyAllocationProducer(call->frame,frame,call->parameters,parameters,output)!=
           (call->created_persistent?AllocationProducer::kPersistentCreate:AllocationProducer::kSchedule))return false;
-    call->allocation=frame;call->allocation_output=output;call->allocation_entered=true;return true;
+    return ReserveScheduleAllocation(*call,frame,output,allocation_exhausted);
   }
   bool BeforeExecutionPublication(uint64_t serial,Frame frame,uint32_t task,
       uint32_t callback,uint32_t argument,std::optional<uint32_t> tagged) {
@@ -1938,12 +2027,21 @@ class NativeProfileIdentityTasks final {
        actual.thread==p.owner.thread && actual.pcr==p.owner.pcr && actual.sp==p.schedule.sp)
       p.owner_close_entered=true; // Conservative withdrawal, never a release receipt.
   }
-  bool EnterAllocation(uint64_t schedule,Frame frame,uint32_t parameters,uint32_t output) {
+  bool ReserveScheduleAllocation(Schedule& call,Frame frame,uint32_t output,
+                                 bool* allocation_exhausted) {
+    call.allocation_slot=ReserveAllocationSlot();
+    if (allocation_exhausted) *allocation_exhausted=!call.allocation_slot;
+    if (!call.allocation_slot && !allocation_exhausted) return false;
+    call.allocation=frame;call.allocation_output=output;call.allocation_entered=true;
+    return true;
+  }
+  bool EnterAllocation(uint64_t schedule,Frame frame,uint32_t parameters,uint32_t output,
+                       bool* allocation_exhausted=nullptr) {
     auto* call=FindSchedule(schedule);
     if (lost_ || !call || call->allocation_entered || !Match(frame) ||
         ClassifyAllocationProducer(call->frame,frame,call->parameters,parameters,output)!=
             (call->created_persistent?AllocationProducer::kPersistentCreate:AllocationProducer::kSchedule)) { Lose(__LINE__,11); return false; }
-    call->allocation=frame;call->allocation_output=output;call->allocation_entered=true;return true;
+    return ReserveScheduleAllocation(*call,frame,output,allocation_exhausted);
   }
   // CRITICAL ABI: r3 is HRESULT. Only the actual r4 OUTPUT after this matched
   // successful normal return supplies a Task pointer. Never r3-as-address.
@@ -1953,20 +2051,22 @@ class NativeProfileIdentityTasks final {
     if (lost_ || !call || !call->allocation_entered || call->allocation_returned ||
         frame!=call->allocation) { Lose(__LINE__,18); return {}; }
     call->allocation_returned=true;
-    if (int32_t(actual_hresult)<0) { return {}; }
-    if (!actual_output || !Address(*actual_output) || FindLiveTask(*actual_output)) { Lose(__LINE__,18); return {}; }
+    if (int32_t(actual_hresult)<0) {
+      ReleaseUnusedAllocationSlot(call->allocation_slot);
+      call->allocation_slot.reset();return {};
+    }
+    auto* node=ReservedAllocationSlot(call->allocation_slot);
+    if (!node || !actual_output || !Address(*actual_output) || FindLiveTask(*actual_output)) { Lose(__LINE__,18); return {}; }
     const auto generation=Next(); if (!generation) { return {}; }
-    for (auto& value:nodes_) { if (!value || value->freed) {
-      const Birth birth{generation,call->origin,*actual_output};
-      value=Node{birth,call->callback,call->argument};
-      value->created_persistent=call->created_persistent;value->resident_physical=call->resident_physical;value->execution_only=call->execution_only;
-      value->transport_only=call->transport_only;value->continuation_ticket=call->continuation_ticket;
-      value->persistent_output=call->created_persistent?call->output:0;
-      value->periodic_factory=call->periodic_factory;
-      if(call->producer){call->producer->birth=birth;value->producer=call->producer;}
-      call->birth=generation;return birth;
-    } }
-    Lose(__LINE__,18);return {};
+    const Birth birth{generation,call->origin,*actual_output};
+    *node=Node{birth,call->callback,call->argument};
+    node->created_persistent=call->created_persistent;node->resident_physical=call->resident_physical;node->execution_only=call->execution_only;
+    node->transport_only=call->transport_only;node->continuation_ticket=call->continuation_ticket;
+    node->persistent_output=call->created_persistent?call->output:0;
+    node->periodic_factory=call->periodic_factory;
+    if(call->producer){call->producer->birth=birth;node->producer=call->producer;}
+    call->allocation_slot.reset();
+    call->birth=generation;return birth;
   }
   // B9BB8 ENTRY precedes stores callback+30/argument+34 AND native publication.
   // Schedule's caller output was already written tagged at BA4C8. This earlier
@@ -2223,6 +2323,7 @@ class NativeProfileIdentityTasks final {
           if (modify && modify->birth==node->birth.generation) { Lose(__LINE__,19);return false; }
         }
         node->freed=true;
+        if (node->terminal_receipt) node->terminal_receipt->RecordFinalClose();
       }
       value.reset();return true;
     } }
@@ -2246,7 +2347,7 @@ class NativeProfileIdentityTasks final {
   uint32_t first_failure_line_=0,first_failure_reason_=0;
   uint64_t next_=1;
   std::array<std::optional<Schedule>,kCapacity> schedules_{};
-  std::array<std::optional<Node>,kCapacity> nodes_{};
+  std::deque<std::optional<Node>> nodes_;
   std::array<std::optional<DetachedAllocation>,kCapacity> detached_{};
   std::array<std::optional<ExternalWork>,kCapacity> external_{};
   std::array<std::optional<PeriodicDispatch>,kCapacity> periodic_dispatches_{};

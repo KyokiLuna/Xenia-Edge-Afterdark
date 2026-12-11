@@ -50,6 +50,7 @@ struct GameFileInfo {
   XContentType content_type = XContentType::kXbox360Title;
   uint32_t title_id = 0;
   uint32_t package_license_mask = 0;
+  uint32_t unrestricted_package_license_mask = 0;
   vfs::TitleResourcesStatus title_resources_status =
       vfs::TitleResourcesStatus::kNotRequested;
   std::optional<vfs::TitleResourceMetadata> title_resources;

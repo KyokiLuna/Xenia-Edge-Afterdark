@@ -45,6 +45,9 @@ struct TitleResourceMetadata {
   toml::table ToToml() const;
 };
 
+// Checks the size and PNG header accepted for a title icon.
+bool IsTitleIconPng(std::span<const uint8_t> icon);
+
 // Uses the same validated XDBF table view as the runtime XdbfFile loader.
 std::optional<TitleResourceMetadata> ExtractTitleResourceMetadata(
     std::span<const uint8_t> xdbf);

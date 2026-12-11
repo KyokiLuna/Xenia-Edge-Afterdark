@@ -404,12 +404,14 @@ struct UnrecognizedNativeFileAuthority final : ManagedFileOpenAuthority {};
 class LegacyManagedOpenPolicy final : public ManagedFileService {
  public:
   LegacyManagedOpenPolicy(std::filesystem::path path,
-      std::shared_ptr<const filesystem::HostStorageDirectoryIdentity> parent)
-      :path_(std::move(path)),parent_(std::move(parent)) {}
+      std::shared_ptr<const filesystem::HostStorageDirectoryIdentity> parent,
+      NamespaceRole role = NamespaceRole::kProtectedLeaf)
+      : path_(std::move(path)), parent_(std::move(parent)), role_(role) {}
   const std::filesystem::path& backing_path() const override {return path_;}
   std::shared_ptr<const filesystem::HostStorageDirectoryIdentity>
   backing_directory() const override {return parent_;}
   bool retiring() const override {return false;}
+  NamespaceRole namespace_role() const noexcept override { return role_; }
   X_STATUS Open(std::shared_ptr<Device>,std::string,FileDisposition,uint32_t,
       bool,File** file,FileAction* action) override {
     ++calls;*file=nullptr;*action=FileAction::kDoesNotExist;
@@ -419,7 +421,62 @@ class LegacyManagedOpenPolicy final : public ManagedFileService {
  private:
   std::filesystem::path path_;
   std::shared_ptr<const filesystem::HostStorageDirectoryIdentity> parent_;
+  NamespaceRole role_;
 };
+}
+TEST_CASE("A managed package is found at the exact mounted root of its own source",
+          "[vfs][source_open][managed_package_root]") {
+  SourceOpenScratch scratch;
+  const auto source_path = scratch.path / "source";
+  const auto package_path = source_path / "profile";
+  const auto member_path = package_path / "member";
+  REQUIRE(std::filesystem::create_directories(member_path));
+  VirtualFileSystem fs;
+  const auto mount = [&](const char* guest_root, const std::filesystem::path& host_root) {
+    auto device = std::make_unique<HostPathDevice>(guest_root, host_root, false);
+    REQUIRE(device->Initialize());
+    REQUIRE(fs.RegisterDevice(std::move(device)));
+    const auto retained = fs.AcquireDevice(guest_root);
+    REQUIRE(retained);
+    return retained;
+  };
+  std::error_code error;
+  const auto directory = filesystem::HostStorageDirectoryIdentity::Capture(source_path, error);
+  REQUIRE(directory);
+  REQUIRE_FALSE(error);
+  auto policy = std::make_shared<LegacyManagedOpenPolicy>(package_path, directory,
+      ManagedFileService::NamespaceRole::kRawFolderProjection);
+  REQUIRE(fs.RegisterManagedFile(policy));
+  const auto original = mount("\\Device\\OwnedPackageRoot", package_path);
+  REQUIRE(original->ManagedDirectoryIdentity());
+  CHECK(original->ManagedFile(package_path) == policy);
+  CHECK(original->ProtectsManagedFile(package_path, true));
+
+  SECTION("a known physical member's separately mounted root is outside the raw policy") {
+    const auto member = mount("\\Device\\OwnedMemberRoot", member_path);
+    REQUIRE(member->ManagedDirectoryIdentity());
+    CHECK_FALSE(member->ManagedFile(member_path));
+    CHECK_FALSE(member->ProtectsManagedFile(member_path, true));
+  }
+
+  SECTION("a foreign source at the same physical spelling cannot borrow the policy") {
+    std::filesystem::rename(source_path, scratch.path / "old-source", error);
+    REQUIRE_FALSE(error);
+    REQUIRE(std::filesystem::create_directories(package_path));
+    const auto replacement = mount("\\Device\\ReplacementPackageRoot", package_path);
+    REQUIRE(replacement->ManagedDirectoryIdentity());
+    const auto closed = replacement->ManagedFile(package_path);
+    REQUIRE(closed);
+    CHECK(closed != policy);
+    CHECK(closed->retiring());
+    CHECK(policy->calls == 0);
+  }
+  SECTION("an expired weak owner remains a closed tombstone at the mounted root") {
+    policy.reset();
+    const auto closed = original->ManagedFile(package_path);
+    REQUIRE(closed);
+    CHECK(closed->retiring());
+  }
 }
 TEST_CASE("An issued managed open context cannot fall through to raw create or an unrelated leaf policy",
           "[vfs][source_open][managed_context][no_mutation]") {
@@ -451,6 +508,34 @@ TEST_CASE("An issued managed open context cannot fall through to raw create or a
     CHECK(fs.OpenFile(nullptr,"\\Device\\ManagedContext\\saved",FileDisposition::kOpen,
         FileAccess::kGenericRead,false,true,&file,&action,FileOpenContext{source})==X_STATUS_NOT_SUPPORTED);
     CHECK(file==nullptr);CHECK(service->calls==1);
+  }
+  SECTION("a missing relative leaf uses the retained directory policy before creation") {
+    auto* root = source->ResolvePath("");
+    REQUIRE(root);
+    const auto parent = source->ManagedDirectoryIdentity();
+    REQUIRE(parent);
+    auto service =
+        std::make_shared<LegacyManagedOpenPolicy>(scratch.path / "new", parent);
+    REQUIRE(fs.RegisterManagedFile(service));
+    CHECK(fs.OpenFile(root, "new", FileDisposition::kOpenIf,
+                      FileAccess::kGenericWrite, false, true, &file, &action,
+                      context) == X_STATUS_ACCESS_DENIED);
+    CHECK(service->calls == 0);
+    CHECK(fs.OpenFile(root, "new", FileDisposition::kOpenIf,
+                      FileAccess::kGenericWrite, false, true, &file, &action,
+                      FileOpenContext{source}) == X_STATUS_NOT_SUPPORTED);
+    CHECK(service->calls == 1);
+    CHECK(file == nullptr);
+    CHECK(action == FileAction::kDoesNotExist);
+    CHECK_FALSE(std::filesystem::exists(scratch.path / "new"));
+
+    REQUIRE(fs.OpenFile(root, "ordinary", FileDisposition::kOpenIf,
+                        FileAccess::kGenericWrite, false, true, &file, &action,
+                        FileOpenContext{source}) == X_STATUS_SUCCESS);
+    REQUIRE(file);
+    CHECK(action == FileAction::kCreated);
+    file->Destroy();
+    CHECK(std::filesystem::is_regular_file(scratch.path / "ordinary"));
   }
   std::ifstream input(scratch.path/"saved");std::string bytes;
   input>>bytes;CHECK(bytes=="preserved");

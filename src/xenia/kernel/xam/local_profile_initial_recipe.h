@@ -19,6 +19,10 @@ struct LocalProfileInitialRecipe {
   std::shared_ptr<const StockAvatarPresets> presets;
   uint32_t preset_index = 0;
 };
+// Pure descriptor projection for an authenticated folder-backed Account and
+// its exact offline XUID. This does not construct a signed STFS header.
+std::optional<XCONTENT_AGGREGATE_DATA> DescribeLooseLocalProfile(
+    const X_XAMACCOUNTINFO&, uint64_t offline_xuid);
 std::optional<LocalProfileInitialRecipe> BuildInitialLocalProfile(
     const X_XAMACCOUNTINFO& account, uint64_t offline_xuid,
     std::shared_ptr<const vfs::InstalledSystemSource::Snapshot> installed,

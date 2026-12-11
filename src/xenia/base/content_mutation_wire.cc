@@ -556,6 +556,12 @@ bool ValidNonce(std::string_view nonce) {
   return Hex(nonce, 32, true) &&
       std::any_of(nonce.begin(), nonce.end(), [](char c) { return c != '0'; });
 }
+bool IsAvatarCacheStageLeaf(std::string_view leaf) {
+  constexpr std::string_view suffix = ".tmp";
+  return leaf.size() == kAvatarCacheStagePrefix.size() + 32 + suffix.size() &&
+      leaf.starts_with(kAvatarCacheStagePrefix) && leaf.ends_with(suffix) &&
+      ValidNonce(leaf.substr(kAvatarCacheStagePrefix.size(), 32));
+}
 std::array<uint8_t, 32> Digest(std::span<const uint8_t> bytes,
                                 std::error_code& error) {
   error.clear();

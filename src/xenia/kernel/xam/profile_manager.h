@@ -173,6 +173,9 @@ class ProfileManager {
 
   ~ProfileManager();
   void InitializeProfiles();
+  void InitializeProfiles(const ProfileRelaunchRoster* relaunch);
+  // Called after guest/native title work stops and before the Kernel retires.
+  ProfileRelaunchRoster CaptureRelaunchRoster() const;
   // Advisory scalar observations only; no admission, lookup, or guest IO.
   void RecordNativeProfileQuery(uint32_t ordinal, uint32_t slot,
                                 uint32_t status, uint64_t value,
@@ -444,6 +447,8 @@ class ProfileManager {
   friend class ProfileRosterIntent;
   friend class ProfileRosterPublicationCell;
   friend class ProfileRosterNativeReadScope;
+  friend class ProfileRosterNativeWriter;
+  friend class test::NativeProfileSaveWriterTestAccess;
   void InitializeRosterAuthority();
   void BeginRosterStop();
   void CloseRosterAuthority();
@@ -488,6 +493,14 @@ class ProfileManager {
       std::error_code&, std::shared_ptr<ProfileRosterIntent>* retained_attempt,
       const ProfileDeletionReservation* deletion = nullptr,
       const ProfilePreparationProgress* progress=nullptr);
+  std::shared_ptr<ProfileRosterIntent> PrepareBootstrapRosterAlignment(
+      const ProfileRosterExpected&, std::error_code&,
+      std::shared_ptr<ProfileRosterIntent>* retained_attempt);
+  std::shared_ptr<ProfileRosterIntent> PrepareRosterAttemptInternal(
+      const ProfileRosterDesired&, const ProfileRosterExpected&,
+      std::error_code&, std::shared_ptr<ProfileRosterIntent>* retained_attempt,
+      const ProfileDeletionReservation*, const ProfilePreparationProgress*,
+      bool bootstrap_alignment);
   // Same immutable request/CAS across bounded contention retries. Each wait
   // occurs only after the complete one-shot attempt and cancellation unwind.
   std::shared_ptr<ProfileRosterIntent> PrepareRosterWithProgress(

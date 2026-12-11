@@ -485,13 +485,24 @@ XContentContainerDevice::ContentDataFromHeader(
   return data;
 }
 
+XContentContainerDevice::PackageLicenseMasks
+XContentContainerDevice::ReadPackageLicenseMasks(
+    const XContentContainerHeader& header) {
+  PackageLicenseMasks masks;
+  for (const auto& license : header.content_header.licenses) {
+    masks.all_records |= license.license_bits;
+    // Retail XAM 8167F72C scans matching license records. A wildcard
+    // licensee is the unconditional case available to an offline catalog.
+    if (license.licensee_id == UINT64_MAX) {
+      masks.unrestricted |= license.license_bits;
+    }
+  }
+  return masks;
+}
+
 uint32_t XContentContainerDevice::LicenseMaskFromHeader(
     const XContentContainerHeader& header) {
-  uint32_t final_license = 0;
-  for (uint8_t i = 0; i < license_count; i++) {
-    final_license |= header.content_header.licenses[i].license_bits;
-  }
-  return final_license;
+  return ReadPackageLicenseMasks(header).all_records;
 }
 
 kernel::xam::XCONTENT_AGGREGATE_DATA XContentContainerDevice::content_header()

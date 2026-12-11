@@ -52,11 +52,12 @@ The project is developed in tested milestones. The [implementation roadmap](docs
 | HDD, local profiles & saves | In progress. Managed storage, persistence and recovery have engineering test coverage; the combined HDD gate remains incomplete. V62 separately recorded local profile creation/reopening and BO1 settings persistence. |
 | Native account/profile UI | Integration and runtime validation remain in progress. Native sign-in and profile/avatar initialization are not established as working across the requested scenarios. |
 | Avatar system | Stock appearance/preview data is present in local profile work; full 3D rendering, editing, persistence and game consumption remain unfinished. |
-| Media & libraries | Part of the combined HDD gate. Reference/import and catalog work is under development; complete native playback and seeking remain unverified. The native AAC route still needs the Optional Media Update package. |
+| Media & libraries | Part of the combined HDD gate. The Optional Media Update passed managed installation and cold restart. The combined Linux Release displayed three matching WMV frames in the stock player. Sustained audio, seeking and other format checks remain open. |
 | XNA / Xbox Live Indie Games | The supplied launcher title update is the primary reference. XNA review follows the HDD test AppImage/source sync, before gate closure and Live work. |
 | Direct P2P social / Live replacement | Planned and under research; not a working public Xbox Live replacement. |
 | Remaining system apps & online-service compatibility | Later milestones, dependent on the system foundation. |
 | Performance and broader compatibility | XMA, GPU and CPU console-fidelity review follows XNA before HDD gate closure. No game-wide FPS or compatibility guarantee. |
+| [Post-release performance and resource pass](docs/research/17559-roadmap.md#next-phase-after-the-stable-hdd-release) | Use the finished HDD AppImage from Afterdark’s first stable GitHub release as the baseline. Measure and improve emulator performance and host resource use before Live feature work. |
 
 The [HDD checkpoint notes for 2026-11-23](docs/research/17559-hdd-milestone-20261123.md) describe the current integration, validation boundaries and remaining work. Its release bundle carries the actual engineering and AppImage acceptance records. The [2026-11-18 milestone notes](docs/research/17559-hdd-milestone-20261118.md) remain available as a historical record.
 
@@ -103,6 +104,21 @@ The finished combined HDD gate will receive a stable release only after its mand
 macOS is a target platform; native execution and packaging remain unverified. Windows releases are not planned for Afterdark. Windows-related files inherited from Xenia Edge may remain in the source tree.
 
 Find builds on the [Afterdark Releases page](https://github.com/KyokiLuna/Xenia-Edge-Afterdark/releases). Upstream Xenia Edge releases are separate distributions.
+
+In source builds with download support, **Tools → Download and Install System
+Files** fetches the official 2.0.17559.0 system update from Microsoft. If a
+matching base font is missing, the installer fetches and verifies it. Local
+ZIP installation can select `xenonjklatin.xtt` from the supplied Fonts.zip.
+For the Optional Media Update, XNA Launcher 4.0 Update, or XNA Creators Club
+TU2, close the running title and select the update under **Tools → Download Console
+Updates**. Afterdark verifies the Digiex archive before importing its package
+through managed storage. You can also extract a local ZIP and select its
+package in **Tools → Install Content**.
+[Verified update sources and installation evidence](docs/research/17559-xna-update-reference.md#download-sources)
+
+For a compatible Xbox Live Arcade package containing the full game, choose
+**Other → License → Full** in Emulator Settings. This sets `license_mask = 1`.
+You can also set `license_mask` under `[Content]` in a per-game configuration.
 
 ## Building from source
 

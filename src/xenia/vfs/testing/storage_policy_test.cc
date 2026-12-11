@@ -414,6 +414,81 @@ TEST_CASE(
   opened->Destroy();
   std::filesystem::remove_all(path, error);
 }
+TEST_CASE("VFS rename preserves an uncached host destination unless replacement is requested",
+          "[vfs_storage_lifetime][rename]") {
+  const auto path =
+      std::filesystem::temp_directory_path() /
+      ("xenia-vfs-noreplace-" + std::to_string(std::random_device{}()));
+  REQUIRE(std::filesystem::create_directory(path));
+  struct Cleanup {
+    const std::filesystem::path& path;
+    ~Cleanup() {
+      std::error_code error;
+      std::filesystem::remove_all(path, error);
+    }
+  } cleanup{path};
+
+  std::error_code error;
+  auto source = filesystem::HostStorageRoot::Open(path, false, error, 0);
+  REQUIRE(source);
+  const std::array<uint8_t, 2> initial{0x17, 0x50};
+  const std::array<uint8_t, 1> occupied{0xA1};
+  REQUIRE_FALSE(source->WriteNewFile("source.bin", initial).error);
+
+  constexpr auto mount = "\\Device\\NoReplace";
+  const std::string origin = std::string(mount) + "\\source.bin";
+  const std::string destination = std::string(mount) + "\\target.bin";
+  VirtualFileSystem fs;
+  auto device = std::make_unique<HostPathDevice>(mount, path, false, false,
+                                                 "FATX", source);
+  REQUIRE(device->Initialize());
+  REQUIRE(fs.RegisterDevice(std::move(device)));
+  auto* entry = fs.ResolvePath(origin);
+  REQUIRE(entry);
+
+  // The authoritative target appears after the virtual directory was built.
+  REQUIRE_FALSE(source->WriteNewFile("target.bin", occupied).error);
+  REQUIRE_FALSE(fs.ResolvePath(destination));
+  bool mutation_entered = false;
+  REQUIRE(fs.RenameEntry(entry, destination, false, {}, &mutation_entered) ==
+          X_STATUS_OBJECT_NAME_COLLISION);
+  CHECK_FALSE(mutation_entered);
+  CHECK(fs.ResolvePath(origin) == entry);
+  CHECK_FALSE(fs.ResolvePath(destination));
+  std::vector<uint8_t> bytes;
+  REQUIRE_FALSE(source->ReadFile("source.bin", 8, bytes));
+  CHECK(bytes == std::vector(initial.begin(), initial.end()));
+  REQUIRE_FALSE(source->ReadFile("target.bin", 8, bytes));
+  CHECK(bytes == std::vector(occupied.begin(), occupied.end()));
+
+  const std::string folded = std::string(mount) + "\\mixed.bin";
+  REQUIRE_FALSE(source->WriteNewFile("MiXeD.bin", occupied).error);
+  REQUIRE_FALSE(fs.ResolvePath(folded));
+  CHECK(fs.RenameEntry(entry, folded, false, {}, &mutation_entered) ==
+        X_STATUS_OBJECT_NAME_COLLISION);
+  CHECK_FALSE(mutation_entered);
+  CHECK(fs.RenameEntry(entry, folded, true, {}, &mutation_entered) ==
+        X_STATUS_OBJECT_NAME_COLLISION);
+  CHECK_FALSE(mutation_entered);
+  CHECK(fs.ResolvePath(origin) == entry);
+  CHECK_FALSE(fs.ResolvePath(folded));
+  REQUIRE_FALSE(source->ReadFile("source.bin", 8, bytes));
+  CHECK(bytes == std::vector(initial.begin(), initial.end()));
+  REQUIRE_FALSE(source->ReadFile("MiXeD.bin", 8, bytes));
+  CHECK(bytes == std::vector(occupied.begin(), occupied.end()));
+  for (const auto& physical : std::filesystem::directory_iterator(path)) {
+    CHECK(physical.path().filename() != "mixed.bin");
+  }
+
+  REQUIRE(fs.RenameEntry(entry, destination, true, {}, &mutation_entered) ==
+          X_STATUS_SUCCESS);
+  CHECK(mutation_entered);
+  CHECK_FALSE(fs.ResolvePath(origin));
+  CHECK(fs.ResolvePath(destination) == entry);
+  CHECK_FALSE(std::filesystem::exists(path / "source.bin"));
+  REQUIRE_FALSE(source->ReadFile("target.bin", 8, bytes));
+  CHECK(bytes == std::vector(initial.begin(), initial.end()));
+}
 TEST_CASE("Renamed directory preserves collapsed payload host suffixes",
           "[vfs_storage_lifetime]") {
   const auto path =

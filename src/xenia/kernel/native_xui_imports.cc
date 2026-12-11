@@ -64,6 +64,8 @@ bool IsNativeSystemUiFamily(const cpu::Export& entry) {
     case 0x1EB:  // XamAllocEx.
     case 0x1EC:  // XamFree.
     case 0x1ED:  // XamAllocSize.
+    // The sign-in notice queries the same published retail slot cache.
+    case 0x223:  // XamAreMixedAccountsSignedIn.
     case 0x24B:  // XamRegisterSysApp.
     case 0x24C:  // XamUnregisterSysApp.
     case 0x251:  // XamLoadSysApp.
@@ -86,6 +88,9 @@ bool IsNativeSystemUiFamily(const cpu::Export& entry) {
     case 0x48A:  // XMemFree aliases native XamFree.
     case 0x48B:  // XMemSize.
     case 0x4A7:  // XamLoaderGetState, paired native loader metadata query.
+    // GamerProfile consumes the original mode and the stock rejection text.
+    case 0x646:  // XamPackageManagerGetExperienceMode.
+    case 0x647:  // XamPackageManagerGetFeatureRequiresUpdateStrings.
       return true;
     default:
       return name == "XamGetOnlineSchema";

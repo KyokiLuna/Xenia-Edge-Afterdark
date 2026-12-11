@@ -13,7 +13,9 @@
 #include <type_traits>
 #include "xenia/kernel/native_avatar_service.h"
 #include "xenia/kernel/native_profile_identity_owner.h"
+#include "xenia/kernel/native_media_contract.h"
 #include "xenia/kernel/native_xmsg_provenance.h"
+#include "xenia/kernel/native_media_service.h"
 #include "xenia/kernel/native_content_resolve.h"
 
 #include "xenia/base/atomic.h"
@@ -160,8 +162,9 @@ static void NativeIdentityTaskDiagnostic(PPCContext* c,void* site,void*) {
       c,static_cast<uint32_t>(reinterpret_cast<uintptr_t>(site)));
 }
 static void NativeIdentityTaskExecution(PPCContext* c,void* site,void*) {
-  xe::kernel::NativeProfileIdentityOwner::ObserveTaskExecutionInstruction(
-      c,static_cast<uint32_t>(reinterpret_cast<uintptr_t>(site)));
+  const auto index = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(site));
+  if (index == 3) xe::kernel::NativeXmsgProvenance::ObserveDashCallbackReturn(c);
+  xe::kernel::NativeProfileIdentityOwner::ObserveTaskExecutionInstruction(c,index);
 }
 static void NativeIdentityImageObservation(PPCContext* c,void* site,void*) {
   xe::kernel::NativeProfileIdentityOwner::ObserveImageInstruction(
@@ -169,6 +172,26 @@ static void NativeIdentityImageObservation(PPCContext* c,void* site,void*) {
 }
 static void NativeXmsgInstruction(PPCContext* c,void*,void*) {
   xe::kernel::NativeXmsgProvenance::ObserveInstruction(c,0x816A2A1C);
+}
+static void NativeAvatarCacheInstruction(PPCContext* c, void* address, void*) {
+  xe::kernel::NativeAvatarService::ObserveCacheInstruction(
+      c, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(address)));
+}
+static void NativeDashXmsgTerminal(PPCContext* c,void* address,void*) {
+  xe::kernel::NativeXmsgProvenance::ObserveDashTerminalInstruction(
+      c,static_cast<uint32_t>(reinterpret_cast<uintptr_t>(address)));
+}
+static void NativeMediaDashRead(PPCContext* c, void* cut, void*) {
+  xe::kernel::NativeMediaService::ObserveDashTitleReadInstruction(
+      c, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cut)));
+}
+static void NativeMediaStockVideo(PPCContext* c, void* cut, void*) {
+  xe::kernel::NativeMediaService::ObserveStockVideoInstruction(
+      c, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cut)));
+}
+static void NativeMediaDashReturn(PPCContext* c,void* cut,void*) {
+  xe::kernel::NativeMediaService::ObserveImportedProviderReturn(
+      c,static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cut)));
 }
 static void NativeContentResolveProducer(PPCContext* c,void*,void*) {
   xe::kernel::NativeContentResolve::ObserveProducerInstruction(c,
@@ -231,6 +254,44 @@ bool PPCFrontend::Initialize() {
       image_names[i],NativeIdentityImageObservation,reinterpret_cast<void*>(i),nullptr);
   builtins_.native_xmsg_instruction=processor_->DefineBuiltin(
       "NativeXmsgProviderOperands",NativeXmsgInstruction,nullptr,nullptr);
+  constexpr const char* cache_names[]{"NativeAvatarCacheOpen", "NativeAvatarCacheClose",
+      "NativeAvatarCacheOpenDispatch", "NativeAvatarCacheCloseDispatch"};
+  constexpr auto cache_sites = xe::kernel::NativeAvatarService::kCacheInstructions;
+  static_assert(std::size(cache_names) == cache_sites.size());
+  for (size_t i = 0; i < cache_sites.size(); ++i) {
+    builtins_.native_avatar_cache[i] = processor_->DefineBuiltin(cache_names[i],
+        NativeAvatarCacheInstruction, reinterpret_cast<void*>(uintptr_t(cache_sites[i].address)), nullptr);
+  }
+  const auto dash_terminal=xe::kernel::NativeXmsgProvenance::DashTerminalSites();
+  static_assert(std::extent_v<decltype(builtins_.native_xmsg_dash_terminal)> ==
+      xe::kernel::NativeXmsgProvenance::kDashTerminalSiteCount);
+  for(size_t i=0;i<dash_terminal.size();++i)
+    builtins_.native_xmsg_dash_terminal[i]=processor_->DefineBuiltin(
+        "NativeDashXmsgTerminal",NativeDashXmsgTerminal,
+        reinterpret_cast<void*>(uintptr_t(dash_terminal[i].address)),nullptr);
+  builtins_.native_media_dash_return[0]=processor_->DefineBuiltin(
+      "NativeMediaDashRowReturn",NativeMediaDashReturn,reinterpret_cast<void*>(0x818631C4),nullptr);
+  builtins_.native_media_dash_return[1]=processor_->DefineBuiltin(
+      "NativeMediaDashBackendReturn",NativeMediaDashReturn,reinterpret_cast<void*>(0x8170676C),nullptr);
+  const auto& dash_read = xe::kernel::NativeMediaTitleReadOrdinal::kCuts;
+  static_assert(std::size(dash_read) == std::extent_v<decltype(builtins_.native_media_dash_read)>);
+  if (xe::kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement) {
+    for (size_t i = 0; i < std::size(dash_read); ++i) {
+      builtins_.native_media_dash_read[i] = processor_->DefineBuiltin(
+          "NativeMediaDashReadObservation", NativeMediaDashRead,
+          reinterpret_cast<void*>(uintptr_t(dash_read[i].address)), nullptr);
+    }
+  }
+  using Media = xe::kernel::NativeMediaService;
+  static_assert(std::size(Media::kStockVideoSites) ==
+                std::extent_v<decltype(builtins_.native_media_stock_video)>);
+  if constexpr (Media::kEnableStockDashVideoOpen) {
+    for (size_t i = 0; i < std::size(Media::kStockVideoSites); ++i) {
+      builtins_.native_media_stock_video[i] = processor_->DefineBuiltin(
+          "NativeMediaStockVideo", NativeMediaStockVideo,
+          reinterpret_cast<void*>(uintptr_t(Media::kStockVideoSites[i].address)), nullptr);
+    }
+  }
   builtins_.native_content_resolve_producer=processor_->DefineBuiltin(
       "NativeContentResolveProducer",NativeContentResolveProducer,nullptr,nullptr);
   return true;

@@ -25,6 +25,7 @@
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/native_avatar_service.h"
+#include "xenia/kernel/native_system_ui_service.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/cpu/thread_state.h"
 #include "xenia/kernel/util/guest_io_buffer.h"
@@ -65,20 +66,18 @@ dword_result_t XamContentGetLicenseMask_entry(lpdword_t mask_ptr,
     return X_ERROR_INVALID_PARAMETER;
   }
 
-  auto run = [mask_ptr](uint32_t& extended_error, uint32_t& length) {
+  auto* const state = kernel_state();
+  auto* const emulator = state->emulator();
+  const uint64_t generation = emulator->title_execution_state().snapshot().generation;
+  auto run = [state, emulator, generation, mask_ptr](uint32_t& extended_error,
+                                                   uint32_t& length) {
     X_RESULT result = X_ERROR_FUNCTION_FAILED;
-
-    // Remark: This cannot be reflected as on console. Xenia can boot games
-    // directly and XBLA games can be repacked to ZAR. For these titles we must
-    // provide some license. Normally it should fail for OpticalDisc type.
-    if (kernel_state()->deployment_type_ != XDeploymentType::kOther) {
-      // Each bit in the mask represents a granted license. Available licenses
-      // seems to vary from game to game, but most appear to use bit 0 to
-      // indicate if the game is purchased or not.
-      *mask_ptr = static_cast<uint32_t>(cvars::license_mask);
+    // The admitted title supplies only its own verified unrestricted package
+    // bits and destination config. A delayed request cannot use a replacement.
+    if (const auto mask = emulator->TitleContentLicenseMask(state, generation)) {
+      *mask_ptr = *mask;
       result = X_ERROR_SUCCESS;
     }
-
     extended_error = X_HRESULT_FROM_WIN32(result);
     length = 0;
     return result;
@@ -93,6 +92,19 @@ dword_result_t XamContentGetLicenseMask_entry(lpdword_t mask_ptr,
   }
 }
 DECLARE_XAM_EXPORT2(XamContentGetLicenseMask, kContent, kStub, kHighFrequency);
+
+static void BindShortCatalogTitle(KernelState& state,
+                                  XCONTENT_AGGREGATE_DATA& data) {
+  const std::string_view name(data.file_name_raw,
+      strnlen(data.file_name_raw, sizeof(data.file_name_raw)));
+  if (IsCatalogVariantFileName(name)) {
+    // The short ABI carries no Title ID. Resolve that implicit field from the
+    // caller's executable while it is current, never from the XLIB name.
+    if (const auto executable = state.GetExecutableModule()) {
+      data.title_id = executable->title_id();
+    }
+  }
+}
 
 dword_result_t xeXamContentResolve(
     dword_t user_index, lpvoid_t content_data_ptr, dword_t content_data_size,
@@ -119,15 +131,16 @@ dword_result_t xeXamContentResolve(
       return finish(X_ERROR_INVALID_PARAMETER);
     }
     XCONTENT_AGGREGATE_DATA content_data{};
-    static_cast<XCONTENT_DATA&>(content_data) =
-        *content_data_ptr.as<XCONTENT_DATA*>();
-    content_data.title_id = kCurrentlyRunningTitleId;
     if (content_data_size == sizeof(XCONTENT_DATA_INTERNAL)) {
       // Internal records put category before XUID. They are not an aggregate
       // record despite sharing the first XCONTENT_DATA fields.
-      const auto* internal = content_data_ptr.as<XCONTENT_DATA_INTERNAL*>();
-      content_data.xuid = internal->xuid;
-      content_data.title_id = internal->title_id;
+      content_data = ProjectInternalContentIdentity(
+          *content_data_ptr.as<XCONTENT_DATA_INTERNAL*>());
+    } else {
+      static_cast<XCONTENT_DATA&>(content_data) =
+          *content_data_ptr.as<XCONTENT_DATA*>();
+      content_data.title_id = kCurrentlyRunningTitleId;
+      BindShortCatalogTitle(*state, content_data);
     }
     uint64_t xuid = 0;
     if (user_index < XUserMaxUserCount) {
@@ -344,11 +357,12 @@ static bool ValidRootName(std::string_view name) {
 
 // Retain original-call bytes rather than a translated guest C string across
 // deferred work. The bound is the same as the common guest VFS path limit.
-static std::optional<std::string> ReadOwnedContentString(uint32_t address) {
+static std::optional<std::string> ReadOwnedContentString(
+    uint32_t address,
+    uint32_t max_bytes = vfs::VirtualFileSystem::kMaximumTranslatedPath) {
   if (!address) { return {}; }
   std::string value;
-  for (uint32_t offset = 0;
-       offset != vfs::VirtualFileSystem::kMaximumTranslatedPath; ++offset) {
+  for (uint32_t offset = 0; offset != max_bytes; ++offset) {
     if (uint64_t(address) + offset > UINT32_MAX) { return {}; }
     std::array<uint8_t, 1> byte{};
     if (XFAILED(util::ReadGuestIoBuffer(*kernel_state()->memory(),
@@ -482,6 +496,7 @@ dword_result_t xeXamContentCreate(dword_t user_index, lpstring_t root_name,
   XCONTENT_AGGREGATE_DATA content_data;
   if (content_data_size == sizeof(XCONTENT_DATA)) {
     content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+    BindShortCatalogTitle(*kernel_state(), content_data);
   } else if (content_data_size == sizeof(XCONTENT_AGGREGATE_DATA)) {
     content_data = *content_data_ptr.as<XCONTENT_AGGREGATE_DATA*>();
   } else {
@@ -728,6 +743,39 @@ dword_result_t XamContentOpenFile_entry(
 }
 DECLARE_XAM_EXPORT2(XamContentOpenFile, kContent, kImplemented, kSketchy);
 
+dword_result_t XamPackageManagerFindPackageContainingIndexedXEX_entry(
+    lpstring_t member, dword_t output, dword_t capacity, dword_t auxiliary) {
+  const auto owned_member = ReadOwnedContentString(member.guest_address(), 0x104);
+  if (!owned_member || !output || !capacity || !auxiliary)
+    return X_E_INVALIDARG;
+  return NativeSystemUiService::InvokeIndexedPackageLookup(
+      kernel_state(), *owned_member, output, capacity, auxiliary);
+}
+DECLARE_XAM_EXPORT1(XamPackageManagerFindPackageContainingIndexedXEX, kContent, kImplemented);
+
+dword_result_t XamPackageManagerGetExperienceMode_entry(lpdword_t mode_ptr) {
+  auto* state = kernel_state();
+  const uint32_t output = mode_ptr.guest_address();
+  if (global_critical_region::is_held_by_current_thread()) {
+    return X_HRESULT_FROM_WIN32(X_ERROR_NOT_READY);
+  }
+  if ((output & 3) ||
+      !util::GuestIoRangeValid(*state->memory(), output, 4, true)) {
+    return X_E_INVALIDARG;
+  }
+  const std::array<uint32_t, 1> arguments{output};
+  const auto native = NativeSystemUiService::TryInvokePublicOnOriginalCaller(
+      state, NativeSystemUiPublicCall::kGetPackageExperienceMode, arguments);
+  if (native.disposition ==
+      NativeSystemUiPublicCallResult::Disposition::kReturned) {
+    return native.value;
+  }
+  return X_HRESULT_FROM_WIN32(native.handled() ? native.value
+                                              : X_ERROR_NOT_READY);
+}
+DECLARE_XAM_EXPORT1(XamPackageManagerGetExperienceMode, kContent, kImplemented);
+
+
 dword_result_t XamContentFlush_entry(lpstring_t root_name,
                                      pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
   const auto owned_root = ReadOwnedContentString(root_name.guest_address());
@@ -767,6 +815,7 @@ dword_result_t XamContentGetCreator_entry(
   *is_creator_ptr = 0;
 
   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+  BindShortCatalogTitle(*kernel_state(), content_data);
 
   auto run = [content_data, user_index, is_creator_ptr, creator_xuid_ptr,
               overlapped_ptr](uint32_t& extended_error,
@@ -820,6 +869,7 @@ dword_result_t XamContentGetThumbnail_entry(
     lpdword_t buffer_size_ptr, pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
   assert_not_null(buffer_size_ptr);
   XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
+  BindShortCatalogTitle(*kernel_state(), content_data);
 
   uint64_t xuid = 0;
   X_RESULT result = ContentXuid(user_index, xuid);
@@ -1162,14 +1212,67 @@ static X_RESULT LaunchContentImage(uint32_t user_index,
                                    const XCONTENT_AGGREGATE_DATA& content_data,
                                    const std::string& xex_name,
                                    uint32_t flags) {
-  auto content_manager = kernel_state()->content_manager();
-  // A game library title starts from where the library keeps it.
-  if (const auto path = content_manager->LibraryContentPath(content_data)) {
-    std::error_code ec;
-    if (!std::filesystem::exists(*path, ec)) {
-      return X_ERROR_PATH_NOT_FOUND;
+  auto* const state = kernel_state();
+  auto* const content_manager = state->content_manager();
+  std::filesystem::path library_path;
+  std::string library_module;
+  {
+    std::optional<TitleCatalogVariant> variant;
+    if (const auto result = content_manager->ResolveLibraryContent(content_data, variant)) {
+      return result;
     }
-    LaunchHostTitle(*path, flags);
+    if (variant) {
+      if (state->title_id() != kDashboardID || user_index != XUserIndexNone) {
+        return X_ERROR_ACCESS_DENIED;
+      }
+      const auto hdd = GetStorageDeviceInfo(state, uint32_t(DummyDeviceId::HDD));
+      if (!hdd || !hdd->available) {
+        return X_ERROR_DEVICE_NOT_CONNECTED;
+      }
+      const auto named = CatalogLaunchModule(xex_name);
+      if (!named) {
+        return X_ERROR_INVALID_PARAMETER;
+      }
+      library_module = *named;
+      if (!library_module.empty()) {
+        const auto signature = state->emulator()->GetFileSignature(variant->path);
+        const auto relative =
+            std::string_view(library_module).substr(kCatalogLaunchModuleRoot.size());
+        using Signature = Emulator::FileSignatureType;
+        if (signature == Signature::LIVE || signature == Signature::CON ||
+            signature == Signature::PIRS || signature == Signature::XISO ||
+            signature == Signature::ZAR) {
+          // The Xbox Original loader enters through default.xbe for packaged
+          // titles. A different named file would silently launch that default.
+          if (variant->content_type == XContentType::kXboxTitle &&
+              !xe::utf8::equal_case(relative, "default.xbe")) {
+            return X_ERROR_NOT_SUPPORTED;
+          }
+          auto media = state->emulator()->CreateVfsDevice(
+              variant->path, kDefaultGameSymbolicLink);
+          if (!media || !media->Initialize()) {
+            return X_ERROR_FILE_NOT_FOUND;
+          }
+          const auto* module = media->ResolvePath(relative);
+          if (!module || (module->attributes() & vfs::kFileAttributeDirectory)) {
+            return X_ERROR_FILE_NOT_FOUND;
+          }
+        } else {
+          // A loose executable is the selected variant, not its host directory.
+          if (!xe::utf8::equal_case(relative, xe::path_to_utf8(variant->path.filename()))) {
+            return X_ERROR_FILE_NOT_FOUND;
+          }
+          library_module.clear();
+        }
+        if (!CatalogVariantMatchesPhysicalFile(*variant, variant->path)) {
+          return X_ERROR_FILE_NOT_FOUND;
+        }
+      }
+      library_path = std::move(variant->path);
+    }
+  }
+  if (!library_path.empty()) {
+    LaunchHostTitle(library_path, std::move(library_module), flags);
   }
   uint64_t xuid = 0;
   X_RESULT result = ContentXuid(user_index, xuid);
@@ -1195,26 +1298,103 @@ static X_RESULT LaunchContentImage(uint32_t user_index,
   return X_ERROR_SUCCESS;
 }
 
+template <typename Source>
+static std::optional<Source> ReadLaunchContentRecord(uint32_t address) {
+  if (!address) {
+    return std::nullopt;
+  }
+  Source source{};
+  std::span<uint8_t> bytes(reinterpret_cast<uint8_t*>(&source), sizeof(source));
+  if (XFAILED(util::ReadGuestIoBuffer(*kernel_state()->memory(), address, bytes))) {
+    return std::nullopt;
+  }
+  return source;
+}
+
+static bool Is17559DashboardContentCall(uint32_t call, uint32_t instruction) {
+  auto* thread = XThread::GetCurrentFiberThread();
+  if (!thread && XThread::IsInThread()) {
+    thread = XThread::GetCurrentThread();
+  }
+  auto* const state = kernel_state();
+  if (!thread || thread->kernel_state() != state || !thread->thread_state()) {
+    return false;
+  }
+  const auto* context = thread->thread_state()->context();
+  const uint32_t return_address = call + 4;
+  if (!context || context->kernel_state != state ||
+      (context->lr != return_address &&
+       context->lr != uint64_t(int64_t(int32_t(return_address)))) ||
+      thread->native_frame_thread_identity().process_type != X_PROCTYPE_TITLE) {
+    return false;
+  }
+  const auto executable = state->GetExecutableModule();
+  if (!executable || executable->module_format() != UserModule::kModuleFormatXex ||
+      state->GetUserModuleForAddress(call).get() != executable.get()) {
+    return false;
+  }
+  const auto* info = executable->xex_module()->opt_execution_info();
+  if (!info || info->title_id != kDashboardID || info->version().major != 2 ||
+      info->version().minor != 0 || info->version().build != 17559) {
+    return false;
+  }
+  be<uint32_t> branch{};
+  return XSUCCEEDED(util::ReadGuestIoBuffer(*state->memory(), call,
+      {reinterpret_cast<uint8_t*>(&branch), sizeof(branch)})) && branch == instruction;
+}
+
+static std::optional<XCONTENT_AGGREGATE_DATA> ReadDashboardInternalContentRecord(
+    uint32_t address) {
+  XCONTENT_DATA_INTERNAL row{};
+  // The original 17559 wrapper carries 0x200 bytes. Identity ends after the
+  // Title ID at 0x140. The host never grants authority from the trailing fields.
+  constexpr size_t kIdentitySize = 0x144;
+  if (!address || XFAILED(util::ReadGuestIoBuffer(*kernel_state()->memory(),
+      address, {reinterpret_cast<uint8_t*>(&row), kIdentitySize}))) {
+    return std::nullopt;
+  }
+  return ProjectInternalContentIdentity(row);
+}
+
+static X_RESULT LaunchContentImageInternal(uint32_t record, uint32_t module,
+                                           uint32_t flags,
+                                           bool dashboard_internal_record = false) {
+  const auto data = dashboard_internal_record
+      ? ReadDashboardInternalContentRecord(record)
+      : ReadLaunchContentRecord<XCONTENT_AGGREGATE_DATA>(record);
+  if (!data) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  const auto name = module ? ReadOwnedContentString(module, kTitleLaunchPathBytes)
+                           : std::make_optional(std::string{});
+  if (!name) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  return LaunchContentImage(XUserIndexNone, *data, *name, flags);
+}
+
 dword_result_t XamContentLaunchImage_entry(dword_t user_index,
                                            lpvoid_t content_data_ptr,
                                            lpstring_t xex_name) {
-  if (!content_data_ptr) {
+  const auto data = ReadLaunchContentRecord<XCONTENT_DATA>(
+      content_data_ptr.guest_address());
+  if (!data || IsCatalogVariantFileName(data->file_name())) {
     return X_ERROR_INVALID_PARAMETER;
   }
-  return LaunchContentImage(user_index, *content_data_ptr.as<XCONTENT_DATA*>(),
-                            xex_name ? xex_name.value() : std::string(), 0);
+  const auto name = xex_name ? ReadOwnedContentString(xex_name.guest_address(),
+                                                     kTitleLaunchPathBytes)
+                             : std::make_optional(std::string{});
+  if (!name) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  return LaunchContentImage(user_index, *data, *name, 0);
 }
 DECLARE_XAM_EXPORT1(XamContentLaunchImage, kContent, kSketchy);
 
 dword_result_t XamContentLaunchImageInternal_entry(lpvoid_t content_data_ptr,
                                                    lpstring_t xex_name) {
-  if (!content_data_ptr) {
-    return X_ERROR_INVALID_PARAMETER;
-  }
-  // XCONTENT_DATA_INTERNAL has the XUID and title ID at the same offsets.
-  return LaunchContentImage(XUserIndexNone,
-                            *content_data_ptr.as<XCONTENT_AGGREGATE_DATA*>(),
-                            xex_name ? xex_name.value() : std::string(), 0);
+  return LaunchContentImageInternal(content_data_ptr.guest_address(),
+                                    xex_name.guest_address(), 0);
 }
 DECLARE_XAM_EXPORT1(XamContentLaunchImageInternal, kContent, kSketchy);
 
@@ -1225,11 +1405,27 @@ dword_result_t XamContentGetMetaDataInternal_entry(
   if (!content_data_ptr || !metadata_ptr) {
     return CompleteRequest(overlapped_ptr, X_ERROR_INVALID_PARAMETER);
   }
+  const bool dashboard_internal_record =
+      Is17559DashboardContentCall(0x922F5ACC, 0x486459B1);
+  std::optional<XCONTENT_AGGREGATE_DATA> native_data;
+  if (dashboard_internal_record) {
+    native_data = ReadDashboardInternalContentRecord(content_data_ptr.guest_address());
+    if (!native_data) {
+      return CompleteRequest(overlapped_ptr, X_ERROR_INVALID_PARAMETER);
+    }
+  }
   std::vector<uint8_t> metadata;
+  const auto& data = native_data ? *native_data
+                                 : *content_data_ptr.as<XCONTENT_AGGREGATE_DATA*>();
   X_RESULT result = kernel_state()->content_manager()->GetContentMetadata(
-      0, *content_data_ptr.as<XCONTENT_AGGREGATE_DATA*>(), &metadata);
+      0, data, &metadata);
   if (!result) {
-    std::memcpy(metadata_ptr, metadata.data(), metadata.size());
+    if (!dashboard_internal_record) {
+      std::memcpy(metadata_ptr, metadata.data(), metadata.size());
+    } else if (XFAILED(util::WriteGuestIoBuffer(*kernel_state()->memory(),
+                   metadata_ptr.guest_address(), metadata))) {
+      result = X_ERROR_INVALID_PARAMETER;
+    }
   }
   return CompleteRequest(overlapped_ptr, result);
 }
@@ -1297,12 +1493,9 @@ DECLARE_XAM_EXPORT1(XamContentGetAttributesInternal, kContent, kImplemented);
 dword_result_t XamContentLaunchImageInternalEx_entry(lpvoid_t content_data_ptr,
                                                      lpstring_t xex_name,
                                                      dword_t flags) {
-  if (!content_data_ptr) {
-    return X_ERROR_INVALID_PARAMETER;
-  }
-  return LaunchContentImage(XUserIndexNone,
-                            *content_data_ptr.as<XCONTENT_AGGREGATE_DATA*>(),
-                            xex_name ? xex_name.value() : std::string(), flags);
+  return LaunchContentImageInternal(content_data_ptr.guest_address(),
+      xex_name.guest_address(), flags,
+      Is17559DashboardContentCall(0x9218997C, 0x487B13C1));
 }
 DECLARE_XAM_EXPORT1(XamContentLaunchImageInternalEx, kContent, kSketchy);
 

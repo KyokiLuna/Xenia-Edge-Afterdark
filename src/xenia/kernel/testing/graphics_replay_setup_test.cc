@@ -49,7 +49,11 @@ TEST_CASE("All direct replay launch APIs reject before touching guest state",
       [&] { return replay.LaunchDiscArchive("missing.zar"); },
       [&] { return replay.LaunchStfsContainer("missing.stfs"); },
       [&] { return replay.LaunchDiscPackage("missing", "package"); },
-      [&] { return replay.LaunchDefaultModule("missing.xex"); }};
+      [&] {
+        return replay.LaunchDefaultModule("missing.xex",
+                                          XDeploymentType::kOpticalDisc,
+                                          "\\Device\\Cdrom0");
+      }};
   for (const auto &launch : launchers) {
     REQUIRE(launch() == X_STATUS_INVALID_PARAMETER);
     REQUIRE_FALSE(replay.memory());

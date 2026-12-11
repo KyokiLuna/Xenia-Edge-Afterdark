@@ -299,6 +299,22 @@ TEST_CASE("Device selector keeps requested bytes in one full PPC register",
       kernel::NativeSystemUiPublicCall::kShowGuide, guide));
 }
 
+TEST_CASE("Profile dialogs take only the original caller's controller slot",
+          "[kernel][guest_call_abi][native_public]") {
+  using Call = kernel::NativeSystemUiPublicCall;
+  const auto call = GENERATE(Call::kShowGamerCard, Call::kShowEditProfile);
+  const auto* profile = kernel::NativeSystemUiPublicProfile(call);
+  REQUIRE(profile);
+  CHECK(kernel::NativeSystemPublicFamilyRouteEnabled(profile->family));
+  CHECK(profile->argument_count == 1);
+  CHECK(kernel::NativeSystemUiPublicArgumentsValid(
+      call, std::array<uint64_t, 1>{3}));
+  CHECK_FALSE(kernel::NativeSystemUiPublicArgumentsValid(
+      call, std::array<uint64_t, 2>{3, 0}));
+  CHECK_FALSE(kernel::NativeSystemUiPublicArgumentsValid(
+      call, std::array<uint64_t, 1>{uint64_t(1) << 32}));
+}
+
 TEST_CASE("Wide register failures restore full caller register state",
           "[kernel][guest_call_abi]") {
   AbiFixture fixture;

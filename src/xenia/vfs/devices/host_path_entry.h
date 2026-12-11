@@ -11,16 +11,20 @@
 #define XENIA_VFS_DEVICES_HOST_PATH_ENTRY_H_
 
 #include <atomic>
+#include <memory>
 #include <string>
 
 #include "xenia/base/filesystem.h"
 #include "xenia/vfs/entry.h"
+#include "xenia/vfs/file.h"
 
+namespace xe::filesystem {struct RetainedFileMetadata;}
 namespace xe {
 namespace vfs {
 
 class HostPathDevice;
 class ManagedFileNamespaceView;
+class StfsCanonicalMetadataView;
 
 class HostPathEntry : public Entry {
  public:
@@ -33,10 +37,15 @@ class HostPathEntry : public Entry {
                                xe::filesystem::FileInfo file_info);
 
   const std::filesystem::path& host_path() const { return host_path_; }
+  using CheckpointCoordinate=Entry::CheckpointCoordinate;
+  // Metadata only, protected by the existing GCRC. Retained closed IO follows
+  // real Entry/directory renames; this grants no File or native read authority.
+  std::shared_ptr<const CheckpointCoordinate> RetainCheckpointCoordinate() override;
 
   X_STATUS Open(uint32_t desired_access, File** out_file) override;
 
-  bool can_map() const override { return true; }
+  bool can_map() const override;
+  bool allows_namespace_mutation() const override;
   std::unique_ptr<MappedMemory> OpenMapped(MappedMemory::Mode mode,
                                            size_t offset,
                                            size_t length) override;
@@ -45,6 +54,14 @@ class HostPathEntry : public Entry {
   bool has_open_files() const override;
   void RetainFile() override { open_files_.fetch_add(1); }
   void ReleaseFile() override;
+  // The namespace lock protects the committed signed membership.
+  bool HasCanonicalNamespaceMetadata() const { return bool(canonical_view_); }
+  bool MatchesCheckpointCoordinate(const CheckpointCoordinate& expected) const {
+    return checkpoint_coordinate_.get() == &expected;
+  }
+  // Under the existing namespace lock. An opened file can keep this Entry
+  // alive after its name has been removed from the signed package view.
+  bool IsDetachedCanonicalEntry() const;
   bool Overwrite() override;
   InPlaceOverwriteResult OverwriteInPlace() override;
 
@@ -63,9 +80,19 @@ class HostPathEntry : public Entry {
   // with a payload path or used to bypass the exact managed open policy.
   std::shared_ptr<const ManagedFileNamespaceView> managed_namespace_view_;
   void ApplyManagedNamespaceView();
+  // Prepared actual device epoch metadata. Native FAT fields are decoded
+  // once at mount/commit, not revalidated or hashed during directory queries.
+  std::shared_ptr<const StfsCanonicalMetadataView> canonical_view_;
+  File::Information canonical_information_{};
+  void ApplyCanonicalInformation(std::shared_ptr<const StfsCanonicalMetadataView>,
+                                 const File::Information&) noexcept;
+  // Metadata comes from this still-owned FileHandle, not a replaced name.
+  // Called outside GCRC; publication itself acquires the normal namespace guard.
+  X_STATUS PublishRetainedFileMetadata(const filesystem::RetainedFileMetadata&);
   void SetOverwrittenSize(size_t size);
   void AbortOverwrite();
-  std::error_code CompleteOverwrite(filesystem::FileHandle&);
+  std::error_code CompleteOverwrite(filesystem::FileHandle &,
+                                    bool *mutation_entered = nullptr);
   std::error_code ReconcileOverwriteEof(filesystem::FileHandle&);
   std::error_code RetryRetainedOverwrite();
   void ReleaseOverwriteOwnership();
@@ -75,11 +102,13 @@ class HostPathEntry : public Entry {
                                              uint32_t attributes) override;
   bool DeleteEntryInternal(Entry* entry) override;
   X_STATUS
-  RenameEntryInternal(Entry* new_parent, const std::string_view name,
-                      std::shared_ptr<const filesystem::HostStorageFileLease>
-                          permitted) override;
+  RenameEntryInternal(
+      Entry *new_parent, const std::string_view name, bool replace_existing,
+      std::shared_ptr<const filesystem::HostStorageFileLease> permitted,
+      bool *mutation_entered) override;
 
   std::filesystem::path host_path_;
+  std::shared_ptr<CheckpointCoordinate> checkpoint_coordinate_;
   std::atomic<size_t> open_files_{0};
   // When set, size_ is a synthesized value (e.g. an STFS container size for a
   // collapsed content package) and update() must not overwrite it with the

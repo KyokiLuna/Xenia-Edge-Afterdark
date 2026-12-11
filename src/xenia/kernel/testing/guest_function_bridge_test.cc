@@ -1264,6 +1264,32 @@ void NativeCacheQueriesImage(std::vector<uint8_t>& image) {
   ImageWord(image, QueryAddress(0x816D8588),
             Branch(QueryAddress(0x816D8588), kCode + 0x1440, false));
 }
+// Retail XamAreMixedAccountsSignedIn runs on the same four native cache rows
+// and calls the same validity helper. Relocate only the save/restore helpers.
+constexpr uint32_t kNativeMixedAccountQuery = QueryAddress(0x816DE798);
+constexpr std::array<uint32_t, 33> kNativeMixedAccountBody{{
+    0x7D8802A6, 0x4804EC29, 0x9421FF80, 0x3D6081AA, 0x3B800000, 0x3BEB28E0,
+    0x3B600000, 0x3BA00000, 0x3BDF0044, 0x7FE4FB78, 0x7FA3EB78, 0x4BFF9CAD,
+    0x2C030000, 0x4180001C, 0x897E0000, 0x556B07FF, 0x4182000C, 0x3B800001,
+    0x48000008, 0x3B600001, 0x3BDE0290, 0x397F0A84, 0x3BBD0001, 0x7F1E5800,
+    0x4198FFC4, 0x2F1C0000, 0x419A0010, 0x2F1B0000, 0x38600001, 0x409A0008,
+    0x38600000, 0x38210080, 0x4804EBFC,
+}};
+
+void NativeMixedAccountImage(std::vector<uint8_t>& image) {
+  NativeCacheQueriesImage(image);
+  for (size_t i = 0; i < kNativeMixedAccountBody.size(); ++i) {
+    ImageWord(image, kNativeMixedAccountQuery + uint32_t(i * 4),
+              kNativeMixedAccountBody[i]);
+  }
+  // Extend the existing native r28 save/restore fixtures to include r27.
+  ImageWord(image, kCode + 0x13FC, 0xFB61FFD0);
+  ImageWord(image, kCode + 0x143C, 0xEB61FFD0);
+  ImageWord(image, kNativeMixedAccountQuery + 4,
+            Branch(kNativeMixedAccountQuery + 4, kCode + 0x13FC, true));
+  ImageWord(image, kNativeMixedAccountQuery + 128,
+            Branch(kNativeMixedAccountQuery + 128, kCode + 0x143C, false));
+}
 }  // namespace
 
 TEST_CASE(
@@ -1333,5 +1359,50 @@ TEST_CASE(
         "766cd6615f5d7580131ee3c03e89d7c9e83ea3a78027cf618f78909fa3886151");
   CHECK(fixture.Hash(QueryAddress(0x816D8590), 12) ==
         "766cd6615f5d7580131ee3c03e89d7c9e83ea3a78027cf618f78909fa3886151");
+}
+
+TEST_CASE("Native mixed accounts use only valid signed-in parental categories",
+          "[cpu][guest_function_bridge][native_cache_query]") {
+  BridgeFixture fixture(NativeMixedAccountImage);
+  constexpr uint32_t cache_block = 0x81AA0000;
+  constexpr uint32_t cache = 0x81AA28E0;
+  auto* heap = fixture.memory.LookupHeap(cache_block);
+  REQUIRE(heap);
+  REQUIRE(heap->AllocFixed(cache_block, 0x10000, 0x10000,
+                           kMemoryAllocationReserve | kMemoryAllocationCommit,
+                           kMemoryProtectRead | kMemoryProtectWrite));
+  std::memset(fixture.memory.TranslateVirtual(cache_block), 0, 0x10000);
+  const auto publish = [&](uint32_t slot, uint32_t flags, uint8_t category) {
+    const uint32_t row = cache + slot * 0x290;
+    xe::store_and_swap<uint32_t>(fixture.memory.TranslateVirtual(row), flags);
+    *fixture.memory.TranslateVirtual<uint8_t*>(row + 0x44) = category;
+  };
+  const auto mixed = [&] {
+    auto* context = fixture.thread->context();
+    context->r[3] = 0xA5A5A5A5ABCDEF01ull;
+    REQUIRE(fixture.processor->Execute(fixture.thread.get(),
+                                       kNativeMixedAccountQuery));
+    return context->r[3];
+  };
+  CHECK(mixed() == 0);  // No stale caller value on an empty roster.
+  publish(0, 1, 0);
+  CHECK(mixed() == 0);  // A single local adult.
+  publish(3, 1, 1);
+  CHECK(mixed() == 1);
+  publish(0, 0, 0);
+  CHECK(mixed() == 0);  // A single child.
+  publish(3, 0, 1);
+  publish(0, 1, 0);
+  publish(4, 1, 1);
+  CHECK(mixed() == 0);  // Stale child entry and data beyond slot 3.
+  publish(2, 4, 1);
+  CHECK(mixed() == 0);  // Guest bit without valid sign-in.
+  publish(2, 5, 0x80);
+  CHECK(mixed() == 0);  // Valid guest in the adult category.
+  publish(2, 5, 0x81);
+  CHECK(mixed() == 1);  // Valid guest in the parental category.
+  publish(0, 0, 0);
+  CHECK(mixed() == 0);  // Removal does not cache the previous result.
+  fixture.CheckNoOverlay();
 }
 }  // namespace xe::cpu::test

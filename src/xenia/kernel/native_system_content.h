@@ -22,12 +22,16 @@
 
 namespace xe {
 class Memory;
+class NativeAvatarBackingLease;
 namespace kernel {
 class GuestRuntimeCallExecutor;
 class NativeSystemAllocationAuthority;
 class NativeSystemUiStartupCatalog;
 class NativeSystemUiStartupRuntime;
 class NativeAvatarService;
+class NativeImportDomain;
+class NativeSystemUiService;
+class KernelState;
 class XThread;
 struct ValidatedGuestRuntimePlan;
 
@@ -109,6 +113,12 @@ class NativeSystemContent {
     // content-provider bridge. This snapshot never grants avatar admission.
   };
   ~NativeSystemContent();
+  static constexpr bool HooksIndexedLookup(uint64_t address) {
+    return address == 0x816A2F80 || address == 0x816E9BF8;
+  }
+  static uint64_t GuardIndexedEntry(void*, uint64_t address) noexcept;
+  static void ReapIndexedLookups(KernelState*) noexcept;
+
   Snapshot snapshot() const;
   // Exact fixed closure/root/data/import ownership. This validates driver
   // registration and later callback entry without requiring pristine mutable
@@ -117,6 +127,13 @@ class NativeSystemContent {
 
  private:
   friend class NativeAvatarService;
+  friend class NativeSystemUiService;
+  uint32_t RunIndexedLookup(const std::shared_ptr<NativeImportDomain>&,
+                            std::string_view member, uint32_t output,
+                            uint32_t capacity, uint32_t auxiliary) const;
+  std::shared_ptr<const NativeAvatarBackingLease> BorrowPackageModeOutput(
+      uint32_t output) const;
+
   // Actual current source/index/package observation, privately borrowed by
   // the avatar owner. A copied Snapshot or caller readiness flag cannot mint
   // this retained source capability.

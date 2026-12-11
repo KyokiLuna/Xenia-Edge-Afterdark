@@ -178,7 +178,8 @@ std::unique_ptr<PreparedSnapshotPublication> SnapshotPublisher::PrepareInternal(
     std::span<const uint8_t> intended, const std::atomic<bool>* canceled,
     std::string_view exact_nonce, std::error_code post_stage_parent_error,
     PrivateSnapshotPurpose purpose,
-    std::unique_ptr<HostStorageSnapshotStage> retained_stage) {
+    std::unique_ptr<HostStorageSnapshotStage> retained_stage,
+    bool stop_during_avatar_asset_write) {
   auto prepared = std::make_unique<PreparedSnapshotPublication>();
   auto& receipt = prepared->receipt_;
   receipt.expected = expected;
@@ -209,6 +210,18 @@ std::unique_ptr<PreparedSnapshotPublication> SnapshotPublisher::PrepareInternal(
   const auto& root = expected->root();
   receipt.error = owner.CheckTarget(*root);
   if (receipt.error) { return prepared; }
+  const bool avatar_asset = purpose == PrivateSnapshotPurpose::kOrdinary &&
+                            root->IsAdmittedAvatarAsset(expected->relative());
+  const auto& stage_root = avatar_asset ? owner.root() : root;
+  if ((avatar_asset && (!exact_nonce.empty() || retained_stage)) ||
+      (stop_during_avatar_asset_write && (!avatar_asset || intended.size() < 2))) {
+    receipt.error = std::make_error_code(std::errc::invalid_argument);
+    return prepared;
+  }
+  if (avatar_asset &&
+      (receipt.error = root->CheckAvatarAssetStageTarget(expected->relative(), *stage_root))) {
+    return prepared;
+  }
   receipt.phase = SnapshotPublicationPhase::kStageCreate;
   std::unique_ptr<HostStorageSnapshotStage> stage;
   if (retained_stage) {
@@ -244,7 +257,9 @@ std::unique_ptr<PreparedSnapshotPublication> SnapshotPublisher::PrepareInternal(
     receipt.staged_count = intended.size();
   } else {
     if (exact_nonce.empty()) {
-      stage = NewStage(root, expected->relative().parent_path(), false,
+      const auto parent = avatar_asset ? std::filesystem::path{}
+                                      : expected->relative().parent_path();
+      stage = NewStage(stage_root, parent, avatar_asset,
                        receipt.stage, receipt.stage_created, receipt.error);
     } else {
       receipt.stage = expected->relative().parent_path() /
@@ -253,9 +268,17 @@ std::unique_ptr<PreparedSnapshotPublication> SnapshotPublisher::PrepareInternal(
     }
     if (!stage) { return prepared; }
     receipt.phase = SnapshotPublicationPhase::kStageWrite;
-    const auto staged = WriteSnapshotBytes(*stage, intended, canceled);
+    // Deny-only fixture cut. The actual protected file receives a prefix
+    // through the ordinary writer, then remains uncommitted on interruption.
+    const auto bytes = stop_during_avatar_asset_write
+        ? intended.first(std::min<size_t>(4096, intended.size() / 2))
+        : intended;
+    const auto staged = WriteSnapshotBytes(*stage, bytes, canceled);
     receipt.error = staged.error;
     receipt.staged_count = staged.bytes;
+    if (!receipt.error && stop_during_avatar_asset_write) {
+      receipt.error = std::make_error_code(std::errc::operation_canceled);
+    }
   }
   if (receipt.error || stop()) { prepared->stage_ = std::move(stage); return prepared; }
   receipt.phase = SnapshotPublicationPhase::kStageFlush;
@@ -264,7 +287,7 @@ std::unique_ptr<PreparedSnapshotPublication> SnapshotPublisher::PrepareInternal(
   // File fsync alone cannot preserve its directory entry across power loss.
   // Do not expose a prepared stage until both real barriers have succeeded.
   if (!receipt.error) {
-    receipt.error = root->FlushDirectory(receipt.stage.parent_path());
+    receipt.error = stage_root->FlushDirectory(receipt.stage.parent_path());
   }
   // A private fault seam can only make a real successful barrier uncertain;
   // it cannot skip native I/O or manufacture durable preparation.
@@ -316,6 +339,16 @@ std::unique_ptr<PreparedSnapshotPublication> SnapshotPublisher::PrepareInternal(
 }
 SnapshotPublicationReceipt SnapshotPublisher::Commit(
     PreparedSnapshotPublication& prepared, const std::atomic<bool>* canceled) {
+  return CommitInternal(prepared, canceled, nullptr);
+}
+SnapshotPublicationReceipt SnapshotPublisher::CommitWithSnapshotGuard(
+    PreparedSnapshotPublication& prepared, const HostStorageSnapshotBatch& guard,
+    const std::atomic<bool>* canceled) {
+  return CommitInternal(prepared, canceled, &guard);
+}
+SnapshotPublicationReceipt SnapshotPublisher::CommitInternal(
+    PreparedSnapshotPublication& prepared, const std::atomic<bool>* canceled,
+    const HostStorageSnapshotBatch* guard) {
   auto& receipt = prepared.receipt_;
   if (prepared.consumed_) {
     auto refused = receipt;
@@ -335,7 +368,7 @@ SnapshotPublicationReceipt SnapshotPublisher::Commit(
   receipt.phase = SnapshotPublicationPhase::kCompareAndPublish;
   const auto result = receipt.expected->root()->CompareAndPublishSnapshotInternal(
       *receipt.expected, *prepared.stage_, prepared.intended_, prepared.recovery_,
-      prepared.purpose_);
+      prepared.purpose_, guard);
   receipt.error = result.error;
   receipt.published = result.published;
   receipt.durable = result.durable;
@@ -392,7 +425,8 @@ SnapshotPublicationReceipt SnapshotPublisher::DeleteInternal(
   receipt.kind = SnapshotMutationKind::kDelete;
   receipt.expected = expected;
   if (owner.error() || !owner.root() || !expected || !expected->exists() ||
-      expected->relative().has_parent_path() || expected->root()->read_only() ||
+      !expected->root()->AllowsSnapshotDeletion(expected->relative()) ||
+      expected->root()->read_only() ||
       !expected->root()->IsPrivateSnapshotTarget(expected->relative(),purpose)) {
     receipt.error = owner.error()
                         ? owner.error()

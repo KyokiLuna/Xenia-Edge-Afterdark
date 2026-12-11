@@ -13,23 +13,69 @@ viewing/playback (including H.264/AAC MP4), and both library surfaces. Follow th
 [combined system contracts](17559-hdd-system-contracts.md). Live email/Gold/P2P,
 XNA runtime and unrelated system/network applications remain later work.
 
+The Live gate will replace the stock Xbox Live network test with an Afterdark
+connectivity test. From the emulated dashboard, verify that the emulator can
+reach the replacement network and populate its dashboard tiles from a real
+response. A failure should identify whether reachability or tile loading
+failed. The test uses Afterdark services exclusively and belongs to the Live
+gate. The HDD gate preserves stock sign-in consent and tests local profiles
+through the original offline path.
+
+Call of Duty: Ghosts DLC is a Live-gate compatibility case. Reproduce the
+reported verification step with a named, supplied add-on and record its
+package, title update and exact guest request. Establish whether the request
+uses local package validation, Xbox Live entitlement, or a publisher service.
+Implement the applicable shared contract in Afterdark and verify in-game access
+to the add-on. The retained install-disc package and v17 title update are
+separate inputs. A separate downloadable add-on is required for that test.
+
 Before profile feature implementation, complete native achievements/notification
 routing (game placement, native sound/look, automatic Xenia fallback) and remove
 the replaced/fixed notification preferences. Continue this settings audit at
 every subsystem boundary so unsupported or ineffective choices do not remain
 in the application UI.
 
-The phase table and Guide task list below retain their historical baseline
-scope; the combined gate supersedes their separate HDD/profile/avatar ordering.
+The current sequence is **combined HDD acceptance → first stable GitHub release
+→ performance and system resources → Fake Live → remaining system apps →
+network apps**. The phase table and Guide task list retain their historical
+baseline scope.
+
+## Next phase after the stable HDD release
+
+Publish the finished HDD AppImage and matching `source.zip` as Afterdark's first
+stable GitHub release. Start the dedicated performance and system-resource
+pass after publication, before Live feature work. Use the published AppImage
+as the Linux baseline and record its release tag and SHA-256. The targeted XNA,
+XMA, GPU and CPU fidelity review and full HDD acceptance precede publication.
+
+- Repeat matched cold and warmed runs covering dashboard idle, Guide and
+  title transitions, native media playback, and game scenes. Include the
+  Ghosts opening sequence, BO1 Multiplayer and Zombies at native resolution,
+  and XNA gameplay where already functional. Separate shader warm-up from
+  steady-state frame times when measuring progress toward BO1's 60 FPS target.
+- Keep MangoHud off. Record the build, host and driver, settings, scene,
+  shader/cache state and sampling method. Compare frame-time distributions,
+  CPU/GPU time and utilization, process RAM, VRAM, disk I/O and cache growth.
+  Capture idle, peak and post-teardown resource use across repeated
+  Guide open/close and title launch/exit cycles. Measure Guide response from
+  input to the first visible frame. Include any Afterdark helper processes in
+  the resource totals. Separate instrumented diagnosis from clean timing runs.
+- Use the measurements to prioritize CPU/JIT work, Vulkan submission and
+  shader costs, XMA/audio underruns, and resource retention during title or
+  Guide teardown. Audit recurring logging, captures, polling and helper work
+  against the [console-fidelity policy](17559-console-fidelity-policy.md).
+  Keep useful diagnostics available behind disabled-by-default guards.
+- Preserve guest behavior and the 20 GiB project-filesystem reserve. Report
+  matched before/after measurements, correctness and lifecycle regression
+  results, and any unverified targets.
 
 ## Historical phase ranking and baseline boundaries
 
 Baseline source: `b65dd2514a5fdb92a2d4fd7ccfce5fdd4d4647d1`.
-The user's implementation order is **guide → HDD/storage → profiles → avatars →
-XNA → Fake Live → remaining system apps → network apps**. This supersedes the
-baseline's earlier cross-subsystem ranking. Work proceeds through these phases;
-shared prerequisites discovered within a phase are repaired there. Independent
-feature work in later phases waits for the earlier foundation.
+The historical implementation order was **guide → HDD/storage → profiles →
+avatars → XNA → Fake Live → remaining system apps → network apps**. Use the
+current sequence above to schedule work. Repair shared prerequisites in the
+phase that needs them.
 
 Fake Live retains direct-only networking, no relays or mandatory port forwarding,
 metadata-only discovery/signaling helpers, persistent accepted/blocked contacts,
@@ -38,8 +84,9 @@ System and network apps keep the supplied binaries intact where possible; option
 local adapters remain limited to demonstrated obsolete protocols. Linux is the
 current runtime host; native macOS acceptance remains required later.
 
-BO1 performance is a later track. A common GPU correctness bug is pulled forward
-only if it blocks acceptance of the current system phase.
+BO1 performance measurements belong to the post-release pass. A common GPU
+correctness bug is pulled forward only if it blocks acceptance of the current
+system phase.
 
 Every completed gate also requires an up-to-date upstream comparison and a
 tested local Linux AppImage for downtime testing, with reasons for any changes

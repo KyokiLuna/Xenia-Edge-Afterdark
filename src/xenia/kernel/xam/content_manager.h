@@ -22,9 +22,11 @@
 #include "xenia/base/host_storage.h"
 #include "xenia/base/managed_volume_authority.h"
 #include "xenia/base/media_reference_store.h"
+#include "xenia/base/managed_media_copy_owner.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/mutex.h"
 #include "xenia/base/profile_intent_owner.h"
+#include "xenia/base/retained_file_metadata.h"
 #include "xenia/base/string_key.h"
 #include "xenia/base/string_util.h"
 #include "xenia/kernel/xam/content_source.h"
@@ -53,6 +55,8 @@ namespace kernel {
 namespace xam {
 
 class ProfileManager;
+class ProfileAccountSnapshot;
+namespace test { class ProfileSettingsReadTestAccess; }
 // Issued only by the actual CM/source selection. Retains the package admission
 // through the caller's cache handoff. Destruction only releases owned claims;
 // it never retries, publishes, cancels or invokes a callback.
@@ -230,6 +234,15 @@ struct XCONTENT_DATA_INTERNAL : XCONTENT_DATA {  // 0x0 sz:0x134
   }
 };
 static_assert_size(XCONTENT_DATA_INTERNAL, 0x200);
+
+inline XCONTENT_AGGREGATE_DATA ProjectInternalContentIdentity(
+    const XCONTENT_DATA_INTERNAL& source) {
+  XCONTENT_AGGREGATE_DATA result{};
+  static_cast<XCONTENT_DATA&>(result) = source;
+  result.xuid = source.xuid;
+  result.title_id = source.title_id;
+  return result;
+}
 
 // FILETIMEs and the size in bytes.
 struct ContentAttributes {
@@ -430,11 +443,13 @@ class ContentManager {
     std::string id, name;
     bool folder = false, active = false;
     std::error_code error;
+    bool managed_copy = false;
   };
   struct MediaReferenceResult {
     std::string id;
     bool persisted = false, durable = false, active = false, removed = false;
     std::error_code error;
+    bool pending = false;
   };
   // Actual host lifecycle Producer must retain this manager while these
   // synchronous operations run. Never call under GCRC or a guest callback.
@@ -445,6 +460,11 @@ class ContentManager {
       vfs::VirtualFileSystem&);
   MediaReferenceResult RemoveMediaReference(std::string_view id,
                                             vfs::VirtualFileSystem&);
+  MediaReferenceResult AddMediaCopy(
+      const std::vector<std::filesystem::path>&, bool folder,
+      vfs::VirtualFileSystem&, const std::atomic<bool>* canceled);
+  MediaReferenceResult RemoveMediaCopy(std::string_view id,
+                                       vfs::VirtualFileSystem&);
   ContentSourceRegistry& sources() { return sources_; }
   const ContentSourceRegistry& sources() const { return sources_; }
 
@@ -461,18 +481,24 @@ class ContentManager {
   std::vector<XContentType> ListContentTypes(const uint32_t device_id,
                                              const uint64_t xuid,
                                              const uint32_t title_id) const;
-  // A record for each release in the game library, which the dashboard lists
-  // as its games.
-  std::vector<XCONTENT_AGGREGATE_DATA> ListLibraryContent() const;
-  // The game library path of the release a ListLibraryContent record names.
-  std::optional<std::filesystem::path> LibraryContentPath(
-      const XCONTENT_AGGREGATE_DATA& data) const;
+  struct LibraryContentProjection {
+    std::shared_ptr<const std::vector<TitleCatalogVariant>> catalog;
+    std::vector<XCONTENT_AGGREGATE_DATA> rows;
+    std::unordered_set<std::string> represented_families;
+  };
+  LibraryContentProjection ListLibraryContent(
+      std::optional<XContentType> content_type = std::nullopt) const;
+  // Success with no variant denotes an ordinary package. An invalid or stale
+  // XLIB record returns an error before any ordinary path is considered.
+  X_RESULT ResolveLibraryContent(const XCONTENT_AGGREGATE_DATA& data,
+                                 std::optional<TitleCatalogVariant>& variant) const;
   // Matches exact physical variants already resolved by the UI snapshot.
   // Neither config state nor source package bytes are modified here.
   std::optional<TitleCatalogVariant>
   LibraryContentVariant(uint64_t xuid, const XCONTENT_AGGREGATE_DATA &data);
-  bool LibraryContainsPhysicalContent(uint64_t xuid,
-                                      const XCONTENT_AGGREGATE_DATA &data);
+  bool LibraryReplacesPhysicalContent(uint64_t xuid,
+                                      const XCONTENT_AGGREGATE_DATA& data,
+                                      const LibraryContentProjection& projection);
   X_RESULT ResolveGuestContentPath(uint64_t xuid,
                                     const XCONTENT_AGGREGATE_DATA& data,
                                     bool for_write, std::string& path);
@@ -530,10 +556,17 @@ class ContentManager {
   X_RESULT GetContentThumbnail(const uint64_t xuid,
                                const XCONTENT_AGGREGATE_DATA& data,
                                std::vector<uint8_t>* buffer);
-  // The package header's metadata, an XContentMetadata.
+  // The package header's metadata, an XContentMetadata. Enumeration can
+  // skip projecting embedded artwork because its row has no image fields.
+  struct MetadataLicense {
+    std::optional<uint32_t> catalog_effective;
+    std::optional<uint32_t> installed_unrestricted;
+  };
   X_RESULT GetContentMetadata(const uint64_t xuid,
                               const XCONTENT_AGGREGATE_DATA& data,
-                              std::vector<uint8_t>* buffer);
+                              std::vector<uint8_t>* buffer,
+                              bool include_catalog_artwork = true,
+                              MetadataLicense* license = nullptr);
   // The package's file times and size. A game's size includes its data files.
   X_RESULT GetContentAttributes(const uint64_t xuid,
                                 const XCONTENT_AGGREGATE_DATA& data,
@@ -562,7 +595,8 @@ class ContentManager {
   std::unique_ptr<PreparedImport> PrepareHostImport(
       const std::filesystem::path& input,
       const std::optional<ContentImportTarget>&,
-      std::error_code&);
+      std::error_code&,
+      filesystem::RetainedFileInput retained = {});
   X_RESULT SetContentThumbnail(const uint64_t xuid,
                                const XCONTENT_AGGREGATE_DATA& data,
                                std::vector<uint8_t> buffer);
@@ -581,6 +615,8 @@ class ContentManager {
   friend class ContentPackage;
   friend class ProfileManager;
   friend class ProfilePackageDeletion;
+  friend class test::ProfileSettingsReadTestAccess;
+  std::error_code RepairLooseProfileHeader(const ProfileAccountSnapshot&);
   std::shared_ptr<ProfilePackageDeletion> PrepareProfilePackageDeletion(
       const ContentSourceState&, uint64_t xuid, std::error_code&);
   std::shared_ptr<ProfilePackageDeletion> PrepareProfilePackageDeletion(
@@ -738,12 +774,23 @@ class ContentManager {
   // Pending owned operations retain uncertainty but never borrow guest runtime.
   std::shared_ptr<ManagedFormat::Owners> managed_owners_;
   struct MediaOwner;
+  bool EnsureMediaCopyRegistration(bool create, std::error_code&);
+  std::unique_ptr<filesystem::ManagedMediaCopyOwner> OpenMediaCopyOwner(
+      std::shared_ptr<const filesystem::MediaReferenceStore::WriterLease>,
+      bool create, std::error_code&);
+  MediaReferenceResult AddMediaSource(
+      const std::vector<std::filesystem::path>&, bool folder,
+      vfs::VirtualFileSystem&, bool managed_copy,
+      const std::atomic<bool>* canceled);
+  enum class MediaSourceRundown { kComplete, kBusy, kForeign };
+  MediaSourceRundown RetireOwnedMediaSource(const std::string& id,
+                                             vfs::VirtualFileSystem&);
   // Declared before the registry: actual source/device owners retire before
   // private metadata protection or uncertain publication receipts are dropped.
   std::shared_ptr<MediaOwner> media_owner_;
   bool InitializeMediaMetadata(vfs::VirtualFileSystem&, std::error_code&);
   void CleanupRemovedMediaReferences(
-      vfs::VirtualFileSystem&, const std::vector<filesystem::MediaReference>&);
+      vfs::VirtualFileSystem&, const std::vector<filesystem::MediaCatalogRecord>&);
   std::vector<MediaReferenceInfo> RestoreMediaReferencesOwned(
       vfs::VirtualFileSystem&, std::error_code&);
   ContentSourceRegistry sources_;

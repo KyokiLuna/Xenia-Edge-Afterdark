@@ -11,6 +11,7 @@
 
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/logging.h"
+#include "xenia/kernel/native_content_storage_driver.h"
 #include "xenia/kernel/xobject.h"
 #include "xenia/kernel/xthread.h"
 
@@ -487,6 +488,11 @@ X_STATUS ObjectTable::GetObjectByName(const std::string_view name,
   // We need to ref the handle. I think.
   auto obj = LookupObject(it->second, true);
   if (obj) {
+    if (!NativeContentStorageDriver::AllowsPortableNameReference(*obj)) {
+      obj->Release();
+      *out_handle = X_INVALID_HANDLE_VALUE;
+      return X_STATUS_OBJECT_NAME_NOT_FOUND;
+    }
     obj->RetainHandle();
     obj->Release();
   }

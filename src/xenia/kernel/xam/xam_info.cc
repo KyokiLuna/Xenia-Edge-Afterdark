@@ -38,6 +38,7 @@
 #include "xenia/kernel/xboxkrnl/xboxkrnl_error.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_memory.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_modules.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_ob.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xconfig.h"
 #include "xenia/kernel/xenumerator.h"
@@ -926,12 +927,13 @@ void LaunchTitle(std::string path, std::string_view d_drive_path,
   kernel_state()->ExitToDashboard();
 }
 
-void LaunchHostTitle(const std::filesystem::path& host_path, uint32_t flags) {
+void LaunchHostTitle(const std::filesystem::path& host_path,
+                     std::string module, uint32_t flags) {
   auto* xam = kernel_state()->GetKernelModule<XamModule>("xam.xex").get();
   auto& loader_data = xam->loader_data();
   loader_data.launch_flags = flags;
   loader_data.launch_data_present = true;
-  StartTitle(loader_data, host_path, {}, {});
+  StartTitle(loader_data, host_path, std::move(module), {});
 }
 
 void XamLoaderLaunchTitle_entry(lpstring_t raw_name_ptr, dword_t flags) {
@@ -1827,7 +1829,12 @@ DECLARE_XAM_EXPORT1(XamUpdateGetCurrentSystemVersion, kNone, kImplemented);
 // there is one.
 static uint32_t GetOptionalMediaUpdateVersion(lpstring_t module_name) {
   constexpr uint32_t kOptionalMediaUpdateTitleId = 0xFFFE07DF;
-  constexpr std::string_view kRoot = "CodecPackLoaderRoot";
+  // OpenContent is a host API. Capture the caller's DOS namespace once so
+  // its mount and XexLoadImage agree for both TITLE and SYSTEM callers.
+  std::string dos_root = "CodecPackLoaderRoot:";
+  xboxkrnl::xeObCaptureFilePathForCaller(dos_root, 0);
+  std::string_view content_root(dos_root);
+  content_root.remove_suffix(1);
   auto content_manager = kernel_state()->content_manager();
   auto thread_state = XThread::GetCurrentThread()->thread_state();
   uint32_t newest = 0;
@@ -1835,12 +1842,12 @@ static uint32_t GetOptionalMediaUpdateVersion(lpstring_t module_name) {
            static_cast<uint32_t>(DummyDeviceId::HDD), 0,
            kOptionalMediaUpdateTitleId, XContentType::kMarketplaceContent)) {
     uint32_t license = 0;
-    if (content_manager->OpenContent(kRoot, 0, data, license)) {
+    if (content_manager->OpenContent(content_root, 0, data, license)) {
       continue;
     }
     for (std::string_view suffix : {"", "Latest"}) {
       const std::string path =
-          fmt::format("{}:\\{}{}.xex", kRoot, module_name.value(), suffix);
+          fmt::format("{}\\{}{}.xex", dos_root, module_name.value(), suffix);
       if (!kernel_state()->file_system()->ResolvePath(path)) {
         continue;
       }
@@ -1856,7 +1863,7 @@ static uint32_t GetOptionalMediaUpdateVersion(lpstring_t module_name) {
       }
       xboxkrnl::xeXexUnloadImage(hmodule);
     }
-    content_manager->CloseContent(kRoot);
+    content_manager->CloseContent(content_root);
   }
   return newest;
 }

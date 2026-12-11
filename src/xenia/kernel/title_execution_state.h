@@ -12,6 +12,9 @@
 
 #include <cstdint>
 #include <mutex>
+#include <optional>
+
+#include "xenia/xbox.h"
 
 namespace xe::kernel {
 
@@ -33,6 +36,13 @@ class TitleExecutionState {
     bool operator==(const Snapshot&) const = default;
   };
 
+  struct Content {
+    XDeploymentType deployment = XDeploymentType::kOther;
+    uint32_t unrestricted_package_mask = 0;
+    uint32_t configured_mask = 0;
+    bool operator==(const Content&) const = default;
+  };
+
   // Only an unloaded record can begin another attempt. Zero is never a valid
   // generation and is returned on rejection or generation exhaustion.
   uint64_t BeginPreparing();
@@ -40,7 +50,8 @@ class TitleExecutionState {
   // changing it requires cancelling/stopping and a fresh generation. A zero
   // title ID is valid for an executable without execution-info metadata.
   bool SetPreparedIdentity(uint64_t generation, uint32_t title_id,
-                           uint32_t hmodule, uint32_t main_thread_id);
+                           uint32_t hmodule, uint32_t main_thread_id,
+                           std::optional<Content> content = std::nullopt);
   bool MarkRunning(uint64_t generation, uint32_t hmodule,
                    uint32_t main_thread_id);
 
@@ -51,6 +62,9 @@ class TitleExecutionState {
   bool CompleteStop(uint64_t generation);
   bool CancelPreparing(uint64_t generation);
 
+  // Own-title XAM queries never borrow an unstarted, stopping or replaced title.
+  std::optional<uint32_t> ContentLicenseMask(uint64_t generation) const;
+  bool UpdateContentLicenseConfiguration(uint64_t generation, uint32_t mask);
   Snapshot snapshot() const;
   // Zero selects the current generation. A stale generation or any phase
   // other than Running returns zero, without exposing a preparing title ID.
@@ -61,6 +75,7 @@ class TitleExecutionState {
 
   mutable std::mutex mutex_;
   Snapshot snapshot_;
+  std::optional<Content> content_;
 };
 
 }  // namespace xe::kernel

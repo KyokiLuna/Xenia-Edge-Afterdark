@@ -180,5 +180,19 @@ until the current executable is exercised. Complete SAVE/GPD/container flush
 publication, native profile creation/repair, stock 3D avatars, two-device and
 media runtime acceptance still belong to the combined HDD gate. The supplied
 XNA title update and XMA/GPU/CPU fidelity review remain required before closure.
-Optional Media Update/CodecPack02 remains an explicit native AAC prerequisite.
+The 2011 Optional Media Update is now available for the native AAC test.
+Its `LIVE` package reports title `FFFE07DF`, content type `00000002` and
+SHA-256 `5d256dcc633fae7ae6c6b3d4dc53ed0a6c72226fdc0a4b67c8fcb0e82376e895`.
+The 381,934-byte ZIP has SHA-256
+`268fa24767b64d0b3230f164f11fe600acbb54a4b457cd967602678165753400` and
+contains package bytes identical to the supplied local copy. These pins name
+the exact third-party mirror copy supplied for emulator testing.
+The STFS root hash and 96 accessed blocks verified, including the original
+`CodecPack02.xex` and `AAC.XEX` members. The private Release test verified
+managed installation, cold restart and matching installed bytes. The first
+native codec queries exposed a SYSTEM mount namespace mismatch. The detached
+fix reused the caller's DOS namespace for mount, load and close, and all 54
+fixture assertions passed. Actual H.264/AAC playback and seeking in the
+dashboard player remain pending.
+[Optional Media Update archive](https://digiex.net/attachments/optional-media-update-12-12-2011-zip.7794/)
 MangoHud stays disabled; macOS execution remains unverified.

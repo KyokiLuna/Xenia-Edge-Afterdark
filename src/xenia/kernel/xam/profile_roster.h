@@ -2,6 +2,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -12,9 +13,11 @@ namespace xe::kernel {
 class KernelState;
 class XThread;
 class NativeProfileIdentityOwner;
+class NativeProfileSaveOwner;
+class NativeProfileSavePublication;
 class NativeSystemUiService;
 namespace xam {
-namespace test { class ProfileSettingsReadTestAccess; }
+namespace test { class ProfileSettingsReadTestAccess; class NativeProfileSaveWriterTestAccess; }
 class ProfileManager;
 struct ProfileRosterAuthority;
 class UserProfile;
@@ -24,6 +27,11 @@ class ProfileRosterNativeCompletion;
 class ProfileRosterNativeBinding;
 class ProfileRosterNativeReadTicket;
 class ProfileRosterNativeReadScope;
+class ProfileRosterNativeWriter;
+struct ProfileGpdWriter;
+struct ProfileGpdMutationOrigin;
+struct ProfileGpdReadCapture;
+class ProfileGpdNativeContinuation;
 
 struct ProfileRosterSlot final {
   uint64_t xuid = 0, sign_in_generation = 0;
@@ -45,6 +53,26 @@ class HostRoster final {
   explicit HostRoster(std::shared_ptr<const State>);
   std::shared_ptr<const State> state_;
 };
+
+// Session coordinates carried across one in-process Kernel replacement.
+// The successor authenticates its own Accounts and owns all new leases.
+class ProfileRelaunchRoster final {
+ private:
+  friend class ProfileManager;
+  ProfileRelaunchRoster() = default;
+
+  struct Slot {
+    uint64_t xuid = 0;
+    uint32_t device_id = 0;
+    std::string source_id;
+    std::array<uint8_t, 16> source_uuid{};
+    uint64_t content_epoch = 0;
+    uint64_t directory_file_id = 0;
+    std::filesystem::path configured_location;
+  };
+  std::array<Slot, 4> slots_{};
+};
+
 struct ProfileRosterSelectionOrigin final {
   uint32_t device_id = 0;
   std::string source_id;
@@ -104,6 +132,8 @@ class ProfileRosterIntent final {
   // This is no replacement or image-read receipt.
   bool HasPublishedUnchangedOwners(uint32_t actual_protocol_value) const;
   bool HasPublishedRequestedRows(uint32_t actual_protocol_value) const;
+  // Immutable numeric operation coordinate for owned diagnostics only.
+  uint64_t DiagnosticOperation() const noexcept;
   const std::array<uint8_t, 4 * 0x188>& NativeRowsForPrepared() const;
   // Fixed old work never follows the publisher selector. Only exact writer
   // descendants may receive the separately preallocated following ticket.
@@ -179,6 +209,61 @@ class ProfileRosterNativeBinding final {
   struct State;
   explicit ProfileRosterNativeBinding(std::shared_ptr<State>);
   std::shared_ptr<State> state_; // metadata/weak actual-owner target only
+};
+// Distinct bounded native SAVE writer/source admission. It is never obtained
+// from a read ticket or generic Task ancestry. The concrete native owner first
+// authenticates its actual request plus real selected-profile getter/row, then
+// supplies that exact current/following roster and genuine operation here.
+// The token itself performs no write; the existing stamped model Begin remains
+// the one mutation admission. Native owner retains it through original request,
+// managed IO, durable/model publication and real own-return or factual stop.
+class ProfileRosterNativeWriter final {
+ public:
+  ~ProfileRosterNativeWriter();
+  ProfileRosterNativeWriter(const ProfileRosterNativeWriter&) = delete;
+ private:
+  friend class ::xe::kernel::NativeProfileSaveOwner;
+  friend class ::xe::kernel::NativeProfileSavePublication;
+  friend class test::NativeProfileSaveWriterTestAccess;
+  friend class ::xe::kernel::NativeProfileIdentityOwner;
+  // Owner timeline values are candidates only. Read the actual PM selector,
+  // then require its exact retained envelope to belong to those candidates.
+  static std::shared_ptr<ProfileRosterNativeWriter> CaptureFromActualGetter(
+      ProfileManager&, const std::shared_ptr<const HostRoster>& candidate_current,
+      const std::shared_ptr<ProfileRosterIntent>& exact_active_intent,
+      uint8_t user_slot, uint64_t actual_profile_xuid, std::error_code&);
+  static std::shared_ptr<ProfileRosterNativeWriter> CaptureFromActualSelectedRow(
+      ProfileManager&, const std::shared_ptr<const HostRoster>& actual_selected,
+      const std::shared_ptr<ProfileRosterIntent>& actual_job, uint8_t user_slot,
+      uint64_t actual_profile_xuid, std::error_code&);
+  // SAME actual counted roster lease, derived only from the predecessor's
+  // exact native model continuation. No PM/XUID writer lookup or new writer
+  // count is performed. The existing PM gate and try-held selector lock stay
+  // with this finite preparation through the whole owner's no-fail Apply.
+  class PreparedContinuation final {
+   public:
+    ~PreparedContinuation();
+    const std::shared_ptr<ProfileRosterNativeWriter>& successor() const;
+    void Apply() noexcept;
+    void ReleaseLocksAfterApply() noexcept;
+   private:
+    friend class ProfileRosterNativeWriter;
+    struct Data;
+    explicit PreparedContinuation(std::unique_ptr<Data>);
+    std::unique_ptr<Data> data_;
+  };
+  std::unique_ptr<PreparedContinuation> PrepareContinuation(
+      std::shared_ptr<const ProfileGpdNativeContinuation>,std::error_code&) const;
+  // Metadata/source selection plus original model version, not IO authority.
+  // A token goes stale after its own successful model publication too; retain
+  // it for real cleanup rather than rebinding it to a fresh same-XUID model.
+  bool Current(std::error_code&) const;
+  const ProfileGpdWriter& writer() const;
+  const ProfileGpdMutationOrigin& origin() const;
+  const ProfileGpdReadCapture& before() const;
+  struct State;
+  explicit ProfileRosterNativeWriter(std::shared_ptr<State>);
+  std::shared_ptr<State> state_;
 };
 class ProfileRosterNativeReadTicket final {
  private:

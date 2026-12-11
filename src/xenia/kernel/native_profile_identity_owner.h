@@ -22,7 +22,10 @@ class GuestRuntimeCallExecutor;
 class NativeSystemAllocationAuthority;
 class NativeSystemTaskContinuation;
 class NativeSystemUiService;
-namespace identity_detail { class NativeIdentityJoinedHostStack; }
+namespace identity_detail {
+class NativeIdentityJoinedHostStack;
+class NativeTaskTerminalReceipt;
+}
 class NativeSystemUiStartupCatalog;
 class NativeInitialEmptyProfileWitness;
 class NativeNotificationPresentationObserver;
@@ -126,6 +129,9 @@ class NativeProfileIdentityOwner final
     uint64_t kernel=0,domain=0,root_generation=0,birth_generation=0,invocation=0,module_generation=0;
     uint32_t task=0,thread=0,pcr=0,dispatcher_sp=0,body_sp=0;
     uint32_t callback=0,argument=0,module=0,callback_lr=0;
+    // Original B9C14, from the already authenticated initial publication.
+    // No resampling of a live, mutable Task or lookup of a reused pointer.
+    std::optional<uint32_t> original_queued_flags;
   };
   static std::optional<TaskExecutionObservation> CurrentTaskExecution(
       void* actual_context,uint32_t authenticated_actual_task) noexcept;
@@ -139,6 +145,8 @@ class NativeProfileIdentityOwner final
     uint32_t native_status=0,task=0;
     uint64_t birth_generation=0,birth_origin=0;
     bool validated_birth=false;
+    uint64_t terminal_capture=0,terminal_copy=0;
+    std::shared_ptr<const identity_detail::NativeTaskTerminalReceipt> terminal_receipt{};
   };
 
   // Only an already retained actual ThreadState cell is consulted under the
@@ -265,6 +273,8 @@ class NativeProfileIdentityOwner final
 
   static std::optional<TaskAllocationReturnObservation> TakeTaskAllocationReturnAtNativeCut(
       void* actual_context) noexcept;
+  static bool ObservedTerminalTaskClose(
+      const std::shared_ptr<const identity_detail::NativeTaskTerminalReceipt>&) noexcept;
   // Permission to release exactly our own actual getter reference. This is
   // independent of execution Birth and carries no read/source/publication
   // authority. Only the retained Avatar producer can prepare it, before PPC.
@@ -425,7 +435,7 @@ class NativeProfileIdentityOwner final
     uint64_t job_source=0;
   };
   std::optional<SaveSelectionCandidates> CaptureSaveSelectionCandidates() const noexcept;
-  static bool ObserveExecutionEntry(void*,uint32_t) noexcept;
+  static bool ObserveExecutionEntry(void*,uint32_t,uint64_t& guard_result) noexcept;
   static bool ObserveExecutionReturn(void*,uint32_t) noexcept;
   explicit NativeProfileIdentityOwner(std::shared_ptr<State>);
   std::shared_ptr<State> state_;

@@ -66,6 +66,12 @@ constexpr NativeSystemUiPublicCallProfile profiles[] = {
     {NativeSystemUiPublicCall::kShowKeyboard, "native-public-show-keyboard",
      0x816C1F38, 132,
      "9e20591bb745e86753a3fac242be606741345d934395d0edb6d14c5438661ae5", 8},
+    {NativeSystemUiPublicCall::kShowGamerCard, "native-public-show-gamer-card",
+     0x816C40F0, 152,
+     "ecdf53f26eeb177f03e7cc996b90128a638255963b7a2d2398ac3891ee2375bc", 1},
+    {NativeSystemUiPublicCall::kShowEditProfile, "native-public-show-edit-profile",
+     0x816C4B40, 156,
+     "6ebcb3053f06253115d1898087b63e4ba8a5df8114e4b93c3c02bc07654362f0", 1},
     {NativeSystemUiPublicCall::kShowMessageBox, "native-public-show-messagebox",
      0x816C5508, 536,
      "f28d164282ae1eec032b1a22e7bd87151d43332ae108a6530f263ebccb46c6b8", 9},
@@ -73,6 +79,21 @@ constexpr NativeSystemUiPublicCallProfile profiles[] = {
      "native-public-show-device-selector", 0x816C5300, 36,
      "07ff8ca536b92c61acb8e2834efb441076ed14bd3376c0483b5400b270abdb45", 6,
      1u << 3},
+    {NativeSystemUiPublicCall::kGetPackageExperienceMode,
+     "native-public-package-experience-mode", 0x816E9AC0, 156,
+     "7b71588db0590502ec69c1b03a91a4d06d67444b0bb1899be2003bed0575cbdf", 1,
+     0, NativeSystemPublicFamily::kPackageManager,
+     kOwnedSystemRuntime | kNativeTaskTransport | kSystemContentIndexAndOpen},
+    {NativeSystemUiPublicCall::kPngDecode,
+     "native-public-png-decode", 0x816B11C0, 120,
+     "b37a50415459789660693e8b44b1981fa494c84e36046f6c69c6fdb3ede2e471", 7,
+     0, NativeSystemPublicFamily::kImageCodec,
+     kOwnedSystemRuntime | kNativeTaskTransport},
+    {NativeSystemUiPublicCall::kPngEncodeEx,
+     "native-public-png-encode-ex", 0x816B1140, 128,
+     "b9ecd24857ed03e8f5c2c76925bd7de86a137b1f869213448e18ddf5c553085d", 8,
+     0, NativeSystemPublicFamily::kImageCodec,
+     kOwnedSystemRuntime | kNativeTaskTransport},
     {NativeSystemUiPublicCall::kNotifyPosition, "native-public-notify-position",
      0x816aba78, 80,
      "a8c34508acd463f7b349ef43883632d57d4a3621d1ccb0c25cdf91251a70823b", 1, 0x0,
@@ -140,6 +161,16 @@ constexpr NativeSystemUiPublicCallProfile profiles[] = {
      "61530c9835f633f75976229959fef2d9349fcfcf9502ca3bcd338518f7462487", 6, 0,
      NativeSystemPublicFamily::kAvatarEngine,
      kOwnedSystemRuntime | kNativeTaskTransport | kNativeAvatarEngineReady},
+    {NativeSystemUiPublicCall::kAvatarGetAssetIcon,
+     "native-public-avatar-get-asset-icon", 0x81674C18, 164,
+     "86fd4e18c698c59fa88d757f0bbe669d287994d968991f33f96a577513c16f3a", 5, 0,
+     NativeSystemPublicFamily::kAvatarEngine,
+     kOwnedSystemRuntime | kNativeTaskTransport | kNativeAvatarEngineReady},
+    {NativeSystemUiPublicCall::kAvatarGetAssetBinary,
+     "native-public-avatar-get-asset-binary", 0x81674B70, 164,
+     "504b4f01bdece1aae167ec004cd53b1ea1ca7c18cc40b460a4d26b2aa89f6052", 5, 0,
+     NativeSystemPublicFamily::kAvatarEngine,
+     kOwnedSystemRuntime | kNativeTaskTransport | kNativeAvatarEngineReady},
     {NativeSystemUiPublicCall::kAvatarLoadAnimation,
      "native-public-avatar-load-animation", 0x81674D48, 152,
      "79dfc783867f65459133dc1938776d496134763bb54e304a97fc95726b147a96", 4, 0,
@@ -188,7 +219,9 @@ NativeSystemUiPublicProfiles() {
   return profiles;
 }
 bool NativeSystemPublicFamilyRouteEnabled(NativeSystemPublicFamily family) {
-  return family == NativeSystemPublicFamily::kUiInput;
+  return family == NativeSystemPublicFamily::kUiInput ||
+         family == NativeSystemPublicFamily::kPackageManager ||
+         family == NativeSystemPublicFamily::kImageCodec;
 }
 const NativeSystemUiPublicCallProfile* NativeSystemUiPublicProfile(
     NativeSystemUiPublicCall call) {
@@ -276,6 +309,38 @@ bool NativeSystemUiPublicArgumentsValid(NativeSystemUiPublicCall call,
       return false;
     }
   }
+  if (call == NativeSystemUiPublicCall::kPngDecode) {
+    // The linear form waits for native completion. Surface ownership and a
+    // caller-supplied overlap need a separate lifetime beyond these buffers.
+    return arguments[0] && arguments[1] && arguments[2] && arguments[3] &&
+           arguments[1] - 1 <= UINT32_MAX - arguments[0] &&
+           arguments[3] - 1 <= UINT32_MAX - arguments[2] &&
+           !arguments[4] && !arguments[5] && !arguments[6];
+  }
+  if (call == NativeSystemUiPublicCall::kPngEncodeEx) {
+    const auto bytes = NativePngEncodeInputBytes(uint32_t(arguments[1]),
+                                                 uint32_t(arguments[2]),
+                                                 uint32_t(arguments[3]));
+    return bytes && arguments[0] && *bytes - 1 <= UINT32_MAX - arguments[0] &&
+           arguments[4] && arguments[5] && !(arguments[5] & 3) &&
+           !(arguments[6] & ~uint64_t{1}) && !arguments[7];
+  }
   return true;
+}
+
+std::optional<uint32_t> NativePngEncodeInputBytes(uint32_t width,
+                                                 uint32_t height,
+                                                 uint32_t stride) {
+  // Both stock color lanes consume padded 32-bit pixels. The native writer
+  // steps by the caller stride and reads only the active pixels in each row.
+  const uint64_t row_bytes = uint64_t(width) * 4;
+  if (!width || !height || row_bytes > stride) {
+    return {};
+  }
+  const uint64_t extent = uint64_t(height - 1) * stride + row_bytes;
+  if (extent > UINT32_MAX) {
+    return {};
+  }
+  return uint32_t(extent);
 }
 }  // namespace xe::kernel

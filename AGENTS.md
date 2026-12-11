@@ -52,3 +52,9 @@ version. Pin its identity and recover its installation, bootstrap, runtime,
 content and native-call contracts; do not substitute an older dashboard
 launcher or a host workaround for that analysis. Preserve original packages
 and the 20 GiB project-filesystem reserve.
+
+Keep the local Afterdark work on the internal drive. This includes build
+inputs and outputs, fixtures, evidence, temporary storage, and release
+staging. Check helper manifests and symlink targets before reusing historical
+paths. Preserve existing archives and record how to restore compressed
+research outputs. Reclaim space through verified local retention.

@@ -78,6 +78,7 @@ class GameListPanel : public wxPanel {
     uint32_t version = 0;
     uint64_t variant_id = 0;
     std::string title_name;
+    std::string family;
     std::filesystem::path path;
     std::filesystem::path icon_path;
     vfs::TitlePresentationDescriptor presentation;
@@ -99,6 +100,7 @@ class GameListPanel : public wxPanel {
   // Launches `path` if it exists, else offers to browse for a replacement and
   // drops the stale `path` from the release it belonged to.
   void LaunchOrPrompt(const LibraryKey& key, const std::filesystem::path& path);
+  void LaunchCatalogEntry(const Entry& entry);
 
   // Stamps `key` as launched now, in the library and in the loaded row.
   void MarkPlayed(const LibraryKey& key);

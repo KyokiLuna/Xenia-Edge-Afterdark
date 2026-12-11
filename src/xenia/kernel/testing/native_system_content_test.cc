@@ -9,6 +9,7 @@
 #include <array>
 #include <set>
 #include <string>
+#include <string_view>
 
 #include "third_party/catch/include/catch.hpp"
 #include "xenia/kernel/guest_runtime_plan.h"
@@ -179,13 +180,30 @@ TEST_CASE("Native storage readiness needs its real initialized ownership",
 TEST_CASE("Avatar catalog documents prerequisites without enabling its routes",
           "[kernel][native_system_content][native_avatar_catalog]") {
   std::set<uint16_t> ordinals;
-  size_t avatars = 0;
+  std::set<uint16_t> avatar_ordinals;
   size_t notifications = 0;
   size_t managed_io = 0;
+  size_t package_manager = 0;
   for (const auto& profile : NativeSystemUiPublicProfiles()) {
     REQUIRE(ordinals.insert(uint16_t(profile.call)).second);
     if (profile.family == NativeSystemPublicFamily::kUiInput) {
       CHECK(NativeSystemPublicFamilyRouteEnabled(profile.family));
+      continue;
+    }
+    if (profile.family == NativeSystemPublicFamily::kPackageManager) {
+      ++package_manager;
+      CHECK(profile.call == NativeSystemUiPublicCall::kGetPackageExperienceMode);
+      CHECK(NativeSystemPublicFamilyRouteEnabled(profile.family));
+      CHECK(profile.argument_count == 1);
+      CHECK(profile.uint64_register_mask == 0);
+      CHECK(profile.prerequisites == (kOwnedSystemRuntime | kNativeTaskTransport |
+                                     kSystemContentIndexAndOpen));
+      continue;
+    }
+    if (profile.family == NativeSystemPublicFamily::kImageCodec) {
+      CHECK((profile.call == NativeSystemUiPublicCall::kPngDecode ||
+             profile.call == NativeSystemUiPublicCall::kPngEncodeEx));
+      CHECK(profile.prerequisites == (kOwnedSystemRuntime | kNativeTaskTransport));
       continue;
     }
     CHECK_FALSE(NativeSystemPublicFamilyRouteEnabled(profile.family));
@@ -208,12 +226,45 @@ TEST_CASE("Avatar catalog documents prerequisites without enabling its routes",
       CHECK(profile.uint64_register_mask == 0);
       continue;
     }
-    ++avatars;
+    avatar_ordinals.insert(uint16_t(profile.call));
     CHECK(profile.uint64_register_mask == 0);
   }
-  CHECK(avatars == 13);
+  const std::set<uint16_t> expected_avatar_ordinals = {
+      0x5DC, 0x5DD, 0x5DE, 0x5E0, 0x5E1, 0x5E4, 0x5E7, 0x5EB,
+      0x5EE, 0x5EF, 0x5F1, 0x5F3, 0x5F5, 0x6A4, 0x7DB};
+  CHECK(avatar_ordinals == expected_avatar_ordinals);
   CHECK(managed_io == 2);
+  CHECK(package_manager == 1);
   CHECK(notifications == 6);
+
+  struct AvatarAssetImport {
+    NativeSystemUiPublicCall call;
+    uint16_t ordinal;
+    std::string_view identity;
+    uint32_t address;
+  };
+  // XamAvatarGetAssetIcon and XamAvatarGetAssetBinary are actual 17559
+  // AvatarEditor imports. The catalog records only their dormant contracts.
+  constexpr std::array asset_imports{
+      AvatarAssetImport{NativeSystemUiPublicCall::kAvatarGetAssetIcon, 0x5F3,
+                        "native-public-avatar-get-asset-icon", 0x81674C18},
+      AvatarAssetImport{NativeSystemUiPublicCall::kAvatarGetAssetBinary, 0x5F5,
+                        "native-public-avatar-get-asset-binary", 0x81674B70}};
+  constexpr uint32_t kAssetPrerequisites =
+      kOwnedSystemRuntime | kNativeTaskTransport | kNativeAvatarEngineReady;
+  for (const auto& asset : asset_imports) {
+    CAPTURE(asset.ordinal);
+    const auto* profile = NativeSystemUiPublicProfile(
+        static_cast<NativeSystemUiPublicCall>(asset.ordinal));
+    REQUIRE(profile);
+    CHECK(profile->call == asset.call);
+    CHECK(profile->identity == asset.identity);
+    CHECK(profile->address == asset.address);
+    CHECK(profile->argument_count == 5);
+    CHECK(profile->family == NativeSystemPublicFamily::kAvatarEngine);
+    CHECK(profile->prerequisites == kAssetPrerequisites);
+    CHECK_FALSE(NativeSystemPublicFamilyRouteEnabled(profile->family));
+  }
   const auto* init =
       NativeSystemUiPublicProfile(NativeSystemUiPublicCall::kAvatarInitialize);
   REQUIRE(init);
@@ -224,6 +275,53 @@ TEST_CASE("Avatar catalog documents prerequisites without enabling its routes",
   CHECK(signed_out->family == NativeSystemPublicFamily::kAvatarProfiles);
   CHECK(signed_out->prerequisites & kPersistentProfileProvider);
   CHECK_FALSE(signed_out->prerequisites & kNativeAvatarEngineReady);
+}
+
+TEST_CASE("Native PNG decode admits the stock synchronous linear buffer ABI",
+          "[kernel][native_system_content][native_png]") {
+  constexpr auto call = NativeSystemUiPublicCall::kPngDecode;
+  const auto* profile = NativeSystemUiPublicProfile(call);
+  REQUIRE(profile);
+  CHECK(profile->address == 0x816B11C0);
+  CHECK(NativeSystemPublicFamilyRouteEnabled(profile->family));
+  const std::array<uint64_t, 7> request{0x10000, 112, 0x20000, 0x4000, 0, 0, 0};
+  REQUIRE(NativeSystemUiPublicArgumentsValid(call, request));
+  for (size_t index = 0; index != 4; ++index) {
+    auto missing = request;
+    missing[index] = 0;
+    CHECK_FALSE(NativeSystemUiPublicArgumentsValid(call, missing));
+  }
+  for (size_t index = 4; index != request.size(); ++index) {
+    auto unowned = request;
+    unowned[index] = 0x30000;
+    CHECK_FALSE(NativeSystemUiPublicArgumentsValid(call, unowned));
+  }
+  auto wrapped = request;
+  wrapped[2] = 0xFFFFFFFE;
+  CHECK_FALSE(NativeSystemUiPublicArgumentsValid(call, wrapped));
+  wrapped[2] = 0x100000000;
+  CHECK_FALSE(NativeSystemUiPublicArgumentsValid(call, wrapped));
+}
+
+TEST_CASE("Native PNG encode bounds padded input rows and its count pointer",
+          "[kernel][native_system_content][native_png]") {
+  constexpr auto call = NativeSystemUiPublicCall::kPngEncodeEx;
+  const auto* profile = NativeSystemUiPublicProfile(call);
+  REQUIRE(profile);
+  CHECK(profile->address == 0x816B1140);
+  CHECK(NativePngEncodeInputBytes(64, 2, 272) == 528);
+  CHECK_FALSE(NativePngEncodeInputBytes(64, 2, 252));
+  CHECK_FALSE(NativePngEncodeInputBytes(0xFFFFFFFF, 2, 0xFFFFFFFF));
+  CHECK_FALSE(NativePngEncodeInputBytes(64, 0xFFFFFFFF, 272));
+  std::array<uint64_t, 8> request{0x10000, 64, 64, 256, 0x20000, 0x30000, 0, 0};
+  CHECK(NativeSystemUiPublicArgumentsValid(call, request));
+  request[6] = 1;
+  CHECK(NativeSystemUiPublicArgumentsValid(call, request));
+  request[7] = 0x40000;
+  CHECK_FALSE(NativeSystemUiPublicArgumentsValid(call, request));
+  request[7] = 0;
+  request[5] += 2;
+  CHECK_FALSE(NativeSystemUiPublicArgumentsValid(call, request));
 }
 }  // namespace
 }  // namespace xe::kernel::test

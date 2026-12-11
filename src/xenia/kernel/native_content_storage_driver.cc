@@ -29,11 +29,13 @@
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/native_content_storage_protocol.h"
+#include "xenia/kernel/native_media_service.h"
 #include "xenia/kernel/native_import_domain.h"
 #include "xenia/kernel/native_system_callback_dispatcher.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/native_wait_snapshot.h"
+#include "xenia/kernel/xobject.h"
 #include "xenia/kernel/xam/content_source.h"
 #include "xenia/kernel/xam/selected_media_source_proof.h"
 #include "xenia/kernel/xam/content_manager.h"
@@ -162,7 +164,75 @@ std::optional<ProcessingPacket> ReadProcessingPacket(Memory& memory, uint32_t at
   return {};
 }
 bool BindingType(uint32_t type) { return type == 1 || type == 16; }
+
+std::optional<size_t> SelectedMassSlot(std::string_view root) {
+  constexpr std::string_view prefix = R"(\Device\Mass)";
+  if (root.size() != prefix.size() + 1 || !root.starts_with(prefix) ||
+      root.back() < '0' || root.back() > '9') {
+    return {};
+  }
+  return size_t(root.back() - '0');
+}
 }  // namespace
+
+class NativeContentStorageDriver::NamedPortableVolume final : public XObject {
+ public:
+  struct Publication {
+    object_ref<NamedPortableVolume> body;
+    ~Publication() {
+      if (body) body->ReleasePublication();
+    }
+  };
+
+  NamedPortableVolume(KernelState& kernel,
+                      std::weak_ptr<NativeContentStorageDriver> owner,
+                      const NativeContentStorageDevice& device, uint64_t cookie,
+                      uint32_t worker, uint32_t pcr, uint32_t worker_sp)
+      : XObject(&kernel, Type::Device, true),
+        owner_(std::move(owner)),
+        device_(device),
+        cookie_(cookie),
+        worker_(worker),
+        pcr_(pcr),
+        worker_sp_(worker_sp),
+        primary_handle_(handles().empty() ? X_INVALID_HANDLE_VALUE : handle()) {}
+
+  X_STATUS PublishName();
+  void ReleasePublication();
+  void UnpublishName();
+  void Seal() noexcept { published_.store(false, std::memory_order_release); }
+
+  bool SameSource(const NativeContentStorageDevice& device) const {
+    return device_.identity == device.identity &&
+           device_.generation == device.generation &&
+           device_.source_volume == device.source_volume &&
+           device_.selected_media_proof == device.selected_media_proof &&
+           device_.guest_volume_root == device.guest_volume_root;
+  }
+
+  bool CurrentBacking() const;
+  bool MatchesOriginalCall(const cpu::ppc::PPCContext&, uint32_t lr) const;
+  bool MatchesNamedOperands(const cpu::ppc::PPCContext&) const;
+  bool CurrentDelivery() const;
+  void ObserveReference(const cpu::ppc::PPCContext&, uint32_t output);
+  X_STATUS QueryControl(const cpu::ppc::PPCContext&);
+
+ private:
+  static constexpr uint32_t kNamedReturn = 0x8167AB50;
+  static constexpr uint32_t kControlReturn = 0x8167AB7C;
+  static constexpr uint32_t kControlCode = 0x002D001C;
+  static constexpr uint32_t kQueryDepth = 0x270;
+
+  std::weak_ptr<NativeContentStorageDriver> owner_;
+  const NativeContentStorageDevice device_;
+  const uint64_t cookie_;
+  const uint32_t worker_, pcr_, worker_sp_;
+  X_HANDLE primary_handle_;
+  std::atomic<bool> published_{false};
+  // The original no-buffer request consumes the actual preceding name
+  // reference. Both the reference observation and consumption hold GCRC.
+  bool reference_observed_ = false;
+};
 
 struct NativeContentStorageDriver::State {
   mutable std::mutex mutex;
@@ -199,6 +269,7 @@ struct NativeContentStorageDriver::State {
   // These contain only metadata/weak common proofs, never an old MVA lease.
   std::array<std::optional<ProcessingDelivery>, 64> processing_deliveries;
   std::array<std::optional<Binding>, 20> bindings;
+  std::array<std::unique_ptr<NamedPortableVolume::Publication>, 10> portable_names;
   NativeStorageProcessingProtocol processing;
   std::optional<NativeContentStorageDevice> bootstrap;
   bool bootstrap_claimed = false, binding_failed = false;
@@ -211,6 +282,206 @@ struct NativeContentStorageDriver::State {
     for (auto& binding : bindings) { binding.reset(); }
   }
 };
+X_STATUS NativeContentStorageDriver::NamedPortableVolume::PublishName() {
+  if (primary_handle_ == X_INVALID_HANDLE_VALUE) return X_STATUS_NO_MEMORY;
+  const uint32_t type = kernel_state()->GetKernelGuestGlobals() +
+      offsetof(KernelGuestGlobals, IoDeviceObjectType);
+  // This original caller treats the body as opaque. Do not expose an
+  // invented DEVICE_OBJECT or accept anonymous named opens of this body.
+  if (!CreateNativeNonDispatch(sizeof(uint32_t), type)) {
+    return X_STATUS_NO_MEMORY;
+  }
+  auto status = kernel_state()->object_table()->AddNameMapping(
+      device_.guest_volume_root, primary_handle_);
+  if (XSUCCEEDED(status)) published_.store(true, std::memory_order_release);
+  return status;
+}
+
+void NativeContentStorageDriver::NamedPortableVolume::UnpublishName() {
+  Seal();
+  auto* table = kernel_state()->object_table();
+  if (primary_handle_ != X_INVALID_HANDLE_VALUE &&
+      table->IsNameMappedTo(device_.guest_volume_root, primary_handle_)) {
+    table->RemoveNameMapping(device_.guest_volume_root);
+  }
+}
+
+void NativeContentStorageDriver::NamedPortableVolume::ReleasePublication() {
+  auto global = global_critical_region::AcquireDirect();
+  UnpublishName();
+  if (primary_handle_ != X_INVALID_HANDLE_VALUE) {
+    kernel_state()->object_table()->ReleaseHandle(
+        std::exchange(primary_handle_, X_INVALID_HANDLE_VALUE));
+  }
+}
+
+bool NativeContentStorageDriver::NamedPortableVolume::CurrentBacking() const {
+  const auto& proof = device_.selected_media_proof;
+  const auto& volume = device_.source_volume;
+  if (!proof || !volume || !proof->SourceCurrentCached() ||
+      !volume->available_cached() ||
+      volume->origin() != filesystem::ConsoleStorageVolume::Origin::kRegisteredSource ||
+      volume->type() != xam::DeviceType::USBMASS ||
+      volume->source_id() != device_.identity ||
+      volume->generation() != device_.generation || proof->source_id() != device_.identity ||
+      proof->generation() != device_.generation ||
+      proof->guest_volume_root_ != device_.guest_volume_root ||
+      volume->device_id() != proof->device_id_) {
+    return false;
+  }
+  // The caller already holds GCRC. Read the exact published VFS generation
+  // without taking a backing-owner reference or performing filesystem work.
+  const auto* mounted = kernel_state()->file_system()->GetDevice(device_.guest_volume_root);
+  if (!mounted || mounted->namespace_retiring() ||
+      !mounted->is_read_only() || mounted->storage_volume() != volume) {
+    return false;
+  }
+  const auto exact = mounted->weak_from_this();
+  return !exact.owner_before(proof->device_) && !proof->device_.owner_before(exact);
+}
+
+bool NativeContentStorageDriver::NamedPortableVolume::MatchesOriginalCall(
+    const cpu::ppc::PPCContext& context, uint32_t lr) const {
+  auto* kernel = kernel_state();
+  const auto* thread = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
+  if (!thread || thread->kernel_state() != kernel ||
+      thread->thread_id() != worker_ || thread->pcr_ptr() != pcr_ ||
+      context.kernel_state != kernel || context.processor != kernel->processor() ||
+      context.thread_state != thread->thread_state() ||
+      thread->thread_state()->context() != &context ||
+      thread->native_frame_thread_identity().process_type != X_PROCTYPE_SYSTEM ||
+      Pointer(context.r[13]) != pcr_ || Pointer(context.lr) != lr ||
+      worker_sp_ <= kQueryDepth ||
+      Pointer(context.r[1]) != worker_sp_ - kQueryDepth) {
+    return false;
+  }
+
+  const auto word = [&](uint32_t address) -> std::optional<uint32_t> {
+    std::array<uint8_t, 4> raw;
+    if (!internal::ReadNativeWaitSnapshot(*kernel->memory(), address, raw)) return {};
+    return xe::load_and_swap<uint32_t>(raw.data());
+  };
+  const uint32_t sp = worker_sp_ - kQueryDepth;
+  const auto caller = kernel->ResolveNativeImportCaller(lr);
+  const auto owner = owner_.lock();
+  if (!owner || !caller.domain || !caller.domain->active() ||
+      caller.domain->id() != owner->generation_) {
+    return false;
+  }
+  return word(sp + 0x68) == 0x8167E60Cu &&
+         word(sp + 0x1E8) == 0x8167E994u &&
+         word(sp + 0x268) == 0x8167EC40u &&
+         word(lr - 4) == (lr == kNamedReturn ? 0x483F7A09u : 0x483F79CDu);
+}
+
+bool NativeContentStorageDriver::NamedPortableVolume::MatchesNamedOperands(
+    const cpu::ppc::PPCContext& context) const {
+  if (!MatchesOriginalCall(context, kNamedReturn)) return false;
+  const uint32_t sp = worker_sp_ - kQueryDepth;
+  if (Pointer(context.r[3]) != sp + 0x58 || context.r[4] != 0x40 ||
+      context.r[5] || context.r[6] || Pointer(context.r[7]) != sp + 0x50) {
+    return false;
+  }
+  std::array<uint8_t, 8> ansi;
+  auto& memory = *kernel_state()->memory();
+  if (!internal::ReadNativeWaitSnapshot(memory, sp + 0x58, ansi)) return false;
+  const auto length = xe::load_and_swap<uint16_t>(ansi.data());
+  const auto capacity = xe::load_and_swap<uint16_t>(ansi.data() + 2);
+  const auto address = xe::load_and_swap<uint32_t>(ansi.data() + 4);
+  std::array<uint8_t, 64> path;
+  return length == device_.guest_volume_root.size() && capacity == length + 1 &&
+         capacity <= path.size() && internal::ReadNativeWaitSnapshot(
+             memory, address, std::span(path).first(capacity)) && !path[length] &&
+         xe::utf8::equal_case(
+             std::string_view(reinterpret_cast<const char*>(path.data()), length),
+             device_.guest_volume_root);
+}
+
+bool NativeContentStorageDriver::NamedPortableVolume::CurrentDelivery() const {
+  const auto owner = owner_.lock();
+  if (!owner || !published_.load(std::memory_order_acquire) || !CurrentBacking()) {
+    return false;
+  }
+  const auto& state = *owner->state_;
+  std::lock_guard lock(state.mutex);
+  if (state.stopping || state.binding_failed || !state.queue.IsDesired(device_) ||
+      !device_.selected_media_proof->SourceCurrentCached() ||
+      !device_.source_volume->available_cached()) {
+    return false;
+  }
+  const auto original = state.processing.PendingUsbInsertion(
+      worker_, pcr_, device_.guest_volume_root);
+  return original == cookie_ && std::any_of(
+      state.processing_deliveries.begin(), state.processing_deliveries.end(),
+      [&](const auto& delivery) {
+        return delivery && delivery->cookie == cookie_ && !delivery->bootstrap &&
+               delivery->thread == worker_ && delivery->pcr == pcr_ &&
+               delivery->worker_sp == worker_sp_ && SameSource(delivery->device);
+      });
+}
+
+void NativeContentStorageDriver::NamedPortableVolume::ObserveReference(
+    const cpu::ppc::PPCContext& context, uint32_t output) {
+  if (!MatchesNamedOperands(context) || Pointer(context.r[7]) != output) return;
+  std::array<uint8_t, 4> body;
+  reference_observed_ = internal::ReadNativeWaitSnapshot(
+      *kernel_state()->memory(), output, body) &&
+      xe::load_and_swap<uint32_t>(body.data()) == guest_object();
+}
+
+X_STATUS NativeContentStorageDriver::NamedPortableVolume::QueryControl(
+    const cpu::ppc::PPCContext& context) {
+  if (context.r[3] != kControlCode || Pointer(context.r[4]) != guest_object() ||
+      context.r[5] || context.r[6] || context.r[7] || context.r[8] || context.r[9] ||
+      !MatchesOriginalCall(context, kControlReturn)) {
+    return X_STATUS_INVALID_DEVICE_REQUEST;
+  }
+  if (!std::exchange(reference_observed_, false)) return X_STATUS_INVALID_DEVICE_REQUEST;
+  const uint32_t slot = worker_sp_ - kQueryDepth + 0x50;
+  std::array<uint8_t, 4> body;
+  if (!internal::ReadNativeWaitSnapshot(*kernel_state()->memory(), slot, body) ||
+      xe::load_and_swap<uint32_t>(body.data()) != guest_object()) {
+    return X_STATUS_INVALID_DEVICE_REQUEST;
+  }
+  // For this verified no-buffer media probe, the exact live read-only VFS
+  // publication is the connected-volume result. It grants no other controls.
+  return CurrentDelivery() ? X_STATUS_SUCCESS : kDeviceNotConnected;
+}
+
+bool NativeContentStorageDriver::AllowsPortableNameReference(
+    const XObject& object) noexcept try {
+  if (object.type() != XObject::Type::Device) return true;
+  const auto* portable = dynamic_cast<const NamedPortableVolume*>(&object);
+  if (!portable) return true;
+  if (!XThread::IsInThread()) return false;
+  const auto* context = XThread::GetCurrentThread()->thread_state()->context();
+  return context && portable->MatchesNamedOperands(*context) &&
+         portable->CurrentDelivery();
+} catch (...) {
+  return false;
+}
+
+void NativeContentStorageDriver::ObservePortableNameReference(
+    XObject& object, const cpu::ppc::PPCContext& context, uint32_t output) noexcept try {
+  if (object.type() != XObject::Type::Device) return;
+  if (auto* portable = dynamic_cast<NamedPortableVolume*>(&object)) {
+    portable->ObserveReference(context, output);
+  }
+} catch (...) {
+}
+
+std::optional<X_STATUS> NativeContentStorageDriver::QueryPortableVolumeControl(
+    KernelState& kernel, uint32_t body,
+    const cpu::ppc::PPCContext& context) noexcept try {
+  auto global = global_critical_region::AcquireDirect();
+  const auto actual = kernel.object_table()->LookupAllocatedBody(body);
+  auto* portable = actual ? dynamic_cast<NamedPortableVolume*>(actual.get()) : nullptr;
+  if (!portable) return {};
+  return portable->QueryControl(context);
+} catch (...) {
+  return X_STATUS_INVALID_DEVICE_REQUEST;
+}
+
 struct NativeContentStorageDriver::Call {
   std::shared_ptr<const NativeContentStorageDriver> owner;
   bool config_use = false;
@@ -569,6 +840,10 @@ X_STATUS NativeContentStorageDriver::GetNotification(uint32_t guest_output) {
     return kDeviceNotConnected;
   }
   bool resignal = false;
+  // Drop candidate/retired handles only after the GCRC and driver state scopes
+  // unwind, including every failed publication path.
+  std::unique_ptr<NamedPortableVolume::Publication> portable_candidate;
+  std::unique_ptr<NamedPortableVolume::Publication> portable_removed;
   try {
     auto memory_lock = global_critical_region::AcquireDirect();
     auto& memory = *config_.kernel->memory();
@@ -652,6 +927,55 @@ X_STATUS NativeContentStorageDriver::GetNotification(uint32_t guest_output) {
         ProtocolFailed();
         return kDeviceNotConnected;
       }
+      auto processing_slot = state_->processing_deliveries.end();
+      if (processing) {
+        processing_slot = std::find_if(
+            state_->processing_deliveries.begin(), state_->processing_deliveries.end(),
+            [&](const auto& value) {
+              return value && value->thread == processing->thread;
+            });
+        if (processing_slot == state_->processing_deliveries.end()) {
+          processing_slot = std::find_if(
+              state_->processing_deliveries.begin(), state_->processing_deliveries.end(),
+              [](const auto& value) { return !value; });
+        }
+      }
+
+      const auto& device = delivery->change().device;
+      auto portable_slot = SelectedMassSlot(path);
+      const bool selected_portable = device.type == xam::DeviceType::USBMASS &&
+                                     device.selected_media_proof;
+      if (selected_portable && !portable_slot) {
+        return X_STATUS_INVALID_PARAMETER;
+      }
+      if (selected_portable &&
+          delivery->change().transition == NativeContentStorageTransition::kInserted) {
+        if (!processing || processing_slot == state_->processing_deliveries.end() ||
+            !device.available || !state_->queue.IsDesired(device)) {
+          return kDeviceNotConnected;
+        }
+        if (state_->portable_names[*portable_slot]) {
+          return X_STATUS_OBJECT_NAME_COLLISION;
+        }
+        portable_candidate = std::make_unique<NamedPortableVolume::Publication>();
+        portable_candidate->body = object_ref<NamedPortableVolume>(
+            new NamedPortableVolume(*config_.kernel, weak_from_this(), device,
+                processing->cookie, processing->thread, processing->pcr,
+                processing->worker_sp));
+        if (!portable_candidate->body->CurrentBacking()) return kDeviceNotConnected;
+        const auto status = portable_candidate->body->PublishName();
+        if (XFAILED(status)) return status;
+      } else if (selected_portable &&
+                 delivery->change().transition == NativeContentStorageTransition::kRemoved) {
+        auto& published = state_->portable_names[*portable_slot];
+        if (published && published->body->SameSource(device)) {
+          // Make the old name reusable before the next pending insertion.
+          // Release the counted publication reference outside the State lock.
+          published->body->UnpublishName();
+          portable_removed = std::move(published);
+        }
+      }
+
       std::memcpy(memory.TranslateVirtual(guest_output), &output,
                   sizeof(output));
       // Same owner lock as preparation: this commit cannot become stale, and
@@ -663,20 +987,15 @@ X_STATUS NativeContentStorageDriver::GetNotification(uint32_t guest_output) {
         return kDeviceNotConnected;
       }
       if (processing) {
-        auto slot = std::find_if(state_->processing_deliveries.begin(),
-            state_->processing_deliveries.end(), [&](const auto& value) {
-              return value && value->thread == processing->thread;
-            });
-        if (slot == state_->processing_deliveries.end()) {
-          slot = std::find_if(state_->processing_deliveries.begin(),
-              state_->processing_deliveries.end(), [](const auto& value) { return !value; });
-        }
-        if (slot != state_->processing_deliveries.end()) {
+        if (processing_slot != state_->processing_deliveries.end()) {
           state_->processing_cookie = processing->cookie;
-          *slot = std::move(processing);  // no allocation after guest output
+          *processing_slot = std::move(processing);
         } else {
           state_->binding_failed = true;
         }
+      }
+      if (portable_candidate) {
+        state_->portable_names[*portable_slot] = std::move(portable_candidate);
       }
       state_->batch_cost += cost;
       ++state_->delivered;
@@ -880,7 +1199,7 @@ void NativeContentStorageDriver::OnProcessingReturn(
   if (!frame) { StopFormatBindings(); return; }
   const auto packet = ReadProcessingPacket(*config_.kernel->memory(), saved->packet);
   if (!packet) { StopFormatBindings(); return; }
-  std::lock_guard lock(state_->mutex);
+  std::unique_lock lock(state_->mutex);
   if (state_->stopping || state_->binding_failed) { return; }
   auto receipt = state_->processing.Complete(*frame, uint32_t(context.r[3]),
       packet->path_pointer, packet->transition, packet->type,
@@ -896,6 +1215,13 @@ void NativeContentStorageDriver::OnProcessingReturn(
   if (delivery == state_->processing_deliveries.end()) { return; }
   auto owned = std::move(**delivery);
   delivery->reset();
+  const auto media_source = owned.device.selected_media_proof;
+  const auto finish_attachment = [&](uint32_t id) {
+    if (!media_source) return;
+    lock.unlock();
+    NativeMediaService::CompleteStorageAttachment(
+        config_.kernel, *this, owned.cookie, id, media_source);
+  };
   const auto& volume=owned.device.source_volume;
   const auto& optical=owned.device.optical_source_proof;
   const bool optical_valid=optical && receipt->call.type==4 &&
@@ -911,7 +1237,11 @@ void NativeContentStorageDriver::OnProcessingReturn(
           volume->source_id()==owned.device.identity && volume->generation()==owned.device.generation &&
           volume->type()==owned.device.type)) &&
       (!owned.device.selected_media_proof || owned.device.selected_media_proof->SourceCurrentCached());
-  if(!receipt->succeeded || receipt->call.transition!=1 || (!optical_valid && !registered_valid))return;
+  if (!receipt->succeeded || receipt->call.transition != 1 ||
+      (!optical_valid && !registered_valid)) {
+    finish_attachment(0);
+    return;
+  }
   // Optical is an authentic native-produced row, not a queue notification or
   // format capability. Capturing/consuming it later also requires the same
   // live existing VFS Device/title generation, outside this metadata mutex.
@@ -921,13 +1251,19 @@ void NativeContentStorageDriver::OnProcessingReturn(
     // An old unrelated mapping survived a native-ID reuse: do not pick either.
     same_id->reset();
     state_->binding_failed = true;
+    finish_attachment(0);
     return;
   }
   auto free = std::find_if(state_->bindings.begin(), state_->bindings.end(),
       [](const auto& value) { return !value; });
-  if (free == state_->bindings.end()) { state_->binding_failed = true; return; }
+  if (free == state_->bindings.end()) {
+    state_->binding_failed = true;
+    finish_attachment(0);
+    return;
+  }
   free->emplace(State::Binding{std::move(owned.device), receipt->native_id,
                                receipt->call.delivery_cookie});
+  finish_attachment(receipt->native_id);
 }
 std::optional<NativeContentStorageDriver::ContentProcessingReceipt>
 NativeContentStorageDriver::CaptureContentProcessing(uint32_t native_id) const noexcept try {
@@ -1170,6 +1506,32 @@ bool NativeContentStorageDriver::SelectedMediaProcessingCurrent(
       });
 } catch(...) {return false;}
 
+std::optional<NativeContentStorageDriver::SelectedMediaInsertionWitness>
+NativeContentStorageDriver::CaptureSelectedMediaInsertion(
+    std::string_view path) const noexcept try {
+  const auto use = AcquireConfigUse();
+  if (!use || !AuthorizeCurrentCaller()) return {};
+  const auto* thread = XThread::GetCurrentThread();
+  std::lock_guard lock(state_->mutex);
+  if (state_->stopping || state_->binding_failed) return {};
+  const auto cookie = state_->processing.PendingUsbInsertion(
+      thread->thread_id(), thread->pcr_ptr(), path);
+  if (!cookie) return {};
+  for (const auto& delivery : state_->processing_deliveries) {
+    if (!delivery || delivery->cookie != cookie) continue;
+    const auto& device = delivery->device;
+    const auto& source = device.selected_media_proof;
+    if (source && device.available && source->SourceCurrentCached() &&
+        state_->queue.IsDesired(device)) {
+      return SelectedMediaInsertionWitness{cookie, source};
+    }
+    return {};
+  }
+  return {};
+} catch (...) {
+  return {};
+}
+
 void NativeContentStorageDriver::ProtocolFailed() noexcept {
   const auto use = AcquireConfigUse();
   if (!use) return;
@@ -1197,11 +1559,16 @@ void NativeContentStorageDriver::BeginStop() noexcept {
       --state->config_uses;state->drained.notify_all();}}
   } tail{state_.get()};
   std::shared_ptr<NativeContentStorageSource::Subscription> subscription;
+  decltype(state_->portable_names) removed;
   {
     std::lock_guard lock(state_->mutex);
     state_->stopping = true;
     if (state_->retired || state_->retiring) return;
     state_->CloseBindings();
+    for (const auto& named : state_->portable_names) {
+      if (named) named->body->Seal();
+    }
+    removed = std::move(state_->portable_names);
     state_->callback = 0;
     state_->drained.notify_all();
     if (state_->config_uses == SIZE_MAX) return;
@@ -1291,6 +1658,9 @@ bool NativeContentStorageDriver::RetireAfterActualKernelStop(
 namespace test {
 class NativeContentStorageDriverTestAccess {
  public:
+  static std::shared_ptr<void> StageOpaquePortableName(
+      KernelState*, std::string_view root, X_HANDLE& handle, uint32_t& body,
+      X_STATUS& result);
   static std::shared_ptr<NativeContentStorageDriver> HostOnlyOwner(
       KernelState*,std::shared_ptr<void>);
   static uint32_t AllocateHostPath(
@@ -1304,6 +1674,27 @@ class NativeContentStorageDriverTestAccess {
       const NativeOpticalStorageProof&);
 };
 }  // namespace test
+std::shared_ptr<void>
+test::NativeContentStorageDriverTestAccess::StageOpaquePortableName(
+    KernelState* kernel, std::string_view root, X_HANDLE& handle, uint32_t& body,
+    X_STATUS& result) {
+  // Exercise the ordinary object table and body/ref rundown only. No source,
+  // native driver/caller, original notification or control can be admitted.
+  NativeContentStorageDevice unadmitted;
+  unadmitted.guest_volume_root = root;
+  const auto publication =
+      std::make_shared<NativeContentStorageDriver::NamedPortableVolume::Publication>();
+  publication->body = object_ref<NativeContentStorageDriver::NamedPortableVolume>(
+      new NativeContentStorageDriver::NamedPortableVolume(*kernel, {}, unadmitted,
+                                                            0, 0, 0, 0));
+  auto guard = global_critical_region::AcquireDirect();
+  result = publication->body->PublishName();
+  if (XFAILED(result)) return {};
+  handle = publication->body->handle();
+  body = publication->body->guest_object();
+  return publication;
+}
+
 std::shared_ptr<NativeContentStorageDriver>
 test::NativeContentStorageDriverTestAccess::HostOnlyOwner(
     KernelState* kernel,std::shared_ptr<void> lifetime) {

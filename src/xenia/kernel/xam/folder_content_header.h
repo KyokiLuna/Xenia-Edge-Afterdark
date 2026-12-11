@@ -309,6 +309,9 @@ class NativeFolderHeaderFormat final : public filesystem::ContentMutationOwner::
     // flush/descriptor duties remain unsupported until their real owner exists.
     return {};
   }
+  std::error_code ValidateCanonicalReplay(const filesystem::ManagedDeviceIdentity&,
+      const std::filesystem::path& package, std::span<const uint8_t> before,
+      std::span<const uint8_t> intended, filesystem::ContentPackageStreamSource&) const override;
  private:
   const ConsoleSigningIdentity::Certificate trusted_;
 };

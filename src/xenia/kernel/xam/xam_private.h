@@ -47,9 +47,10 @@ std::optional<SystemLaunchTarget> CaptureSystemLaunchTarget(
 // XamLoaderLaunchTitleEx, which doesn't return.
 void LaunchTitle(std::string path, std::string_view d_drive_path,
                  uint32_t flags);
-// Launches the title at |host_path| on the host, from its default module.
-// Doesn't return.
-void LaunchHostTitle(const std::filesystem::path& host_path, uint32_t flags);
+// Launches an admitted host-library variant. A nonempty module is the exact
+// rooted guest path selected from that variant. Doesn't return.
+void LaunchHostTitle(const std::filesystem::path& host_path,
+                     std::string module, uint32_t flags);
 
 // Loads the XUI string table |file_name| names in |module|'s |section|
 // package, or the section itself without a name, as XuiLoadStringTableFromFile

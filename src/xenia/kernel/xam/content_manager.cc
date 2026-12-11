@@ -27,6 +27,7 @@
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/guest_io_buffer.h"
+#include "xenia/kernel/xam/local_profile_initial_recipe.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/native_folder_content.h"
 #include "xenia/kernel/xam/user_profile.h"
@@ -92,8 +93,9 @@ struct ContentManager::MediaOwner {
   std::atomic<bool> busy{false};
   MediaOwner() { uncertain.reserve(64); }
   std::shared_ptr<filesystem::MediaReferenceStore::Metadata> metadata;
+  std::shared_ptr<const filesystem::ManagedMediaCopyOwner::Registration> copy_registration;
   struct Active {
-    filesystem::MediaReference reference;
+    filesystem::MediaCatalogRecord record;
     uint64_t generation;
     std::shared_ptr<const SelectedMediaPublication> publication;
   };
@@ -118,16 +120,56 @@ struct MediaOperation {
 std::error_code MediaBusy() {
   return std::make_error_code(std::errc::device_or_resource_busy);
 }
-ContentSource MediaSource(const filesystem::MediaReference& reference) {
-  ContentSource source;
-  source.id = reference.id;
-  source.device_id = reference.device_id;
-  source.device_type = DeviceType::USBMASS;
-  source.kind = ContentSourceKind::kSelectedMedia;
-  source.name = xe::to_utf16(reference.name);
-  source.read_only = true;
-  source.guest_root = source.guest_volume_root = reference.guest_volume_root;
-  return source;
+const std::string& MediaRecordId(const filesystem::MediaCatalogRecord& record) {
+  return std::visit([](const auto& value) -> const std::string& {
+    return value.id;
+  }, record);
+}
+std::string MediaMassRoot(unsigned slot) {
+  return R"(\Device\Mass)" + std::to_string(slot);
+}
+ContentSource MediaSource(const filesystem::MediaCatalogRecord& record) {
+  return std::visit([](const auto& value) {
+    ContentSource source;
+    source.id = value.id;
+    source.device_id = value.device_id;
+    source.device_type = DeviceType::USBMASS;
+    source.kind = ContentSourceKind::kSelectedMedia;
+    source.name = xe::to_utf16(value.name);
+    source.read_only = true;
+    if constexpr (std::is_same_v<std::decay_t<decltype(value)>,
+                                 filesystem::MediaReference>) {
+      source.guest_volume_root = value.guest_volume_root;
+    } else {
+      source.guest_volume_root = MediaMassRoot(value.mass_slot);
+    }
+    source.guest_root = source.guest_volume_root;
+    return source;
+  }, record);
+}
+std::optional<filesystem::MediaCatalogRecord> ReadMediaRecord(
+    const filesystem::HostStorageRoot& catalog, const std::string& id,
+    std::error_code& error) {
+  const auto leaf = filesystem::MediaReferenceStore::Leaf(id);
+  if (leaf.empty()) {
+    error = std::make_error_code(std::errc::invalid_argument);
+    return {};
+  }
+  const auto token = catalog.CaptureSnapshot(
+      leaf, filesystem::MediaReferenceStore::kMaximumWireBytes, error, true);
+  if (!token) {
+    return {};
+  }
+  if (!token->exists()) {
+    error = std::make_error_code(std::errc::no_such_file_or_directory);
+    return {};
+  }
+  auto row = filesystem::MediaReferenceStore::DecodeCatalogRecord(leaf, token->bytes());
+  if (!row || MediaRecordId(*row) != id) {
+    error = std::make_error_code(std::errc::bad_message);
+    return {};
+  }
+  return row;
 }
 bool MediaHostEntry() {
   return !global_critical_region::is_held_by_current_thread() &&
@@ -541,13 +583,61 @@ bool ContentManager::InitializeMediaMetadata(vfs::VirtualFileSystem& fs,
       *media_owner_->metadata->root());
   return !error;
 }
+bool ContentManager::EnsureMediaCopyRegistration(bool create,
+                                                 std::error_code& error) {
+  error.clear();
+  if (!media_owner_->copy_registration) {
+    media_owner_->copy_registration =
+        filesystem::ManagedMediaCopyOwner::RegisterPayload(
+            storage_context_->data_parent(), media_owner_->metadata,
+            storage_context_->legacy_recovery(), error, create);
+  }
+  return bool(media_owner_->copy_registration);
+}
+
+std::unique_ptr<filesystem::ManagedMediaCopyOwner>
+ContentManager::OpenMediaCopyOwner(
+    std::shared_ptr<const filesystem::MediaReferenceStore::WriterLease> writer,
+    bool create, std::error_code& error) {
+  if (!EnsureMediaCopyRegistration(create, error)) {
+    return {};
+  }
+  return filesystem::ManagedMediaCopyOwner::Open(
+      media_owner_->copy_registration, std::move(writer), error);
+}
+
+ContentManager::MediaSourceRundown ContentManager::RetireOwnedMediaSource(
+    const std::string& id, vfs::VirtualFileSystem& fs) {
+  auto current = sources_.Source(id);
+  if (!current) {
+    return MediaSourceRundown::kComplete;
+  }
+  const auto owned = media_owner_->active.find(id);
+  if (owned == media_owner_->active.end() ||
+      !sources_.OwnsSelectedMedia(*current, owned->second.publication)) {
+    return MediaSourceRundown::kForeign;
+  }
+  const bool withdraw = bool(current->selected_media);
+  current.reset();  // Do not retain the resulting guest view's payload lease.
+  const auto& publication = owned->second.publication;
+  const auto generation = owned->second.generation;
+  if ((!withdraw || sources_.WithdrawSelectedMedia(id, generation, publication)) &&
+      sources_.ForgetSelectedMedia(id, generation, fs, publication)) {
+    return MediaSourceRundown::kComplete;
+  }
+  current = sources_.Source(id);
+  return current && sources_.OwnsSelectedMedia(*current, publication)
+             ? MediaSourceRundown::kBusy
+             : MediaSourceRundown::kForeign;
+}
+
 void ContentManager::CleanupRemovedMediaReferences(
     vfs::VirtualFileSystem& fs,
-    const std::vector<filesystem::MediaReference>& references) {
+    const std::vector<filesystem::MediaCatalogRecord>& references) {
   for (auto it = media_owner_->active.begin();
        it != media_owner_->active.end();) {
     if (std::any_of(references.begin(), references.end(),
-                    [&](const auto& r) { return r.id == it->first; })) {
+                    [&](const auto& r) { return MediaRecordId(r) == it->first; })) {
       ++it;
       continue;
     }
@@ -576,24 +666,39 @@ ContentManager::RestoreMediaReferencesOwned(vfs::VirtualFileSystem& fs,
     return {};
   }
   const auto metadata = media_owner_->metadata;
+  auto writer = filesystem::MediaReferenceStore::AcquireWriter(metadata, error);
+  if (!writer) {
+    return {};
+  }
   auto references =
-      filesystem::MediaReferenceStore::List(*metadata->root(), error);
+      filesystem::MediaReferenceStore::ListCatalog(*metadata->root(), error);
   if (error) {
     return {};
   }
   CleanupRemovedMediaReferences(fs, references);
   std::vector<MediaReferenceInfo> result;
   result.reserve(references.size());
-  for (const auto& reference : references) {
-    MediaReferenceInfo row{reference.id, reference.name, reference.folder};
-    if (!::utf8::is_valid(reference.name.begin(), reference.name.end()) ||
-        xe::to_utf16(reference.name).size() > 63) {
+  std::error_code copy_error;
+  // Register any existing private payload namespace even when the catalog only
+  // has references. A V1-only installation needs no new payload directory.
+  auto copies = OpenMediaCopyOwner(writer, false, copy_error);
+  for (auto& record : references) {
+    const auto* reference = std::get_if<filesystem::MediaReference>(&record);
+    using Copy = filesystem::managed_media_copy::Record;
+    auto* copy = std::get_if<Copy>(&record);
+    const std::string id = MediaRecordId(record);
+    const auto& name = reference ? reference->name : copy->name;
+    MediaReferenceInfo row{id, name, reference ? reference->folder :
+        copy->input == filesystem::managed_media_copy::InputKind::kFolder};
+    row.managed_copy = bool(copy);
+    if (!::utf8::is_valid(name.begin(), name.end()) ||
+        xe::to_utf16(name).size() > 63) {
       row.error = std::make_error_code(std::errc::bad_message);
       result.push_back(std::move(row));
       continue;
     }
-    const auto current = sources_.Source(reference.id);
-    const auto old = media_owner_->active.find(reference.id);
+    auto current = sources_.Source(id);
+    const auto old = media_owner_->active.find(id);
     // Never adopt a different actual publication, even if its ID and numeric
     // generation match an old owned record (forget/re-register ABA).
     if (current &&
@@ -603,9 +708,9 @@ ContentManager::RestoreMediaReferencesOwned(vfs::VirtualFileSystem& fs,
       result.push_back(std::move(row));
       continue;
     }
-    if (current && current->available && old != media_owner_->active.end() &&
-        old->second.reference == reference &&
-        sources_.SelectedMediaAvailable(reference.id,
+    if (current && current->available && (!copy || copies) && old != media_owner_->active.end() &&
+        old->second.record == record &&
+        sources_.SelectedMediaAvailable(id,
                                         old->second.publication)) {
       row.active = true;
       result.push_back(std::move(row));
@@ -619,58 +724,80 @@ ContentManager::RestoreMediaReferencesOwned(vfs::VirtualFileSystem& fs,
         continue;
       }
       generation = current->generation + 1;
-      if (current->selected_media &&
-          !sources_.WithdrawSelectedMedia(reference.id, old->second.generation,
-                                          old->second.publication)) {
-        row.error = MediaBusy();
+      current.reset();
+      const auto rundown = RetireOwnedMediaSource(id, fs);
+      if (rundown != MediaSourceRundown::kComplete) {
+        row.error = rundown == MediaSourceRundown::kBusy
+            ? MediaBusy() : std::make_error_code(std::errc::address_in_use);
         result.push_back(std::move(row));
         continue;
       }
-      if (!sources_.ForgetSelectedMedia(reference.id, old->second.generation,
-                                        fs, old->second.publication)) {
-        row.error = MediaBusy();
+      media_owner_->active.erase(id);
+    }
+    std::shared_ptr<filesystem::MediaSelection> selection;
+    std::error_code load_error;
+    if (reference) {
+      auto loaded = filesystem::MediaReferenceStore::Load(*metadata->root(), id);
+      if (!loaded.reference || *loaded.reference != *reference) {
+        row.error = loaded.error ? loaded.error :
+            std::make_error_code(std::errc::resource_unavailable_try_again);
         result.push_back(std::move(row));
         continue;
       }
-      media_owner_->active.erase(reference.id);
+      load_error = loaded.error;
+      selection = std::move(loaded.selection);
+    } else if (!copies) {
+      load_error = copy_error;
+    } else {
+      using namespace filesystem::managed_media_copy;
+      if (copy->phase != Phase::kReady) {
+        const auto recovery = copies->Recover(*copy);
+        load_error = recovery.error;
+        if (recovery.ready && !load_error) {
+          const auto recovered = ReadMediaRecord(*metadata->root(), id, load_error);
+          const auto* next = recovered ? std::get_if<Copy>(&*recovered) : nullptr;
+          auto expected = *copy;
+          expected.phase = Phase::kReady;
+          if (next && *next == expected) {
+            record = *next;
+            copy = std::get_if<Copy>(&record);
+          } else if (!load_error) {
+            load_error = std::make_error_code(std::errc::state_not_recoverable);
+          }
+        } else if (!load_error) {
+          // The owner completed discard or removal. There is no saved source.
+          continue;
+        }
+      }
+      if (!load_error) {
+        selection = copies->OpenReadySelection(*copy, load_error);
+      }
     }
-    auto loaded =
-        filesystem::MediaReferenceStore::Load(*metadata->root(), reference.id);
-    // Inventory and reopened intent must describe the same operation. A
-    // concurrent metadata replacement is not adopted into this generation.
-    if (!loaded.reference || *loaded.reference != reference) {
-      row.error =
-          loaded.error
-              ? loaded.error
-              : std::make_error_code(std::errc::resource_unavailable_try_again);
-      result.push_back(std::move(row));
-      continue;
-    }
-    const auto source = MediaSource(reference);
+    const auto source = MediaSource(record);
     // Allocate plain owner metadata BEFORE actual registry/namespace publish.
     // Reentrant observers see the real operation's busy seal, never half-owner
     // state. The actual source capability is still issued only by the registry.
-    const bool available = bool(loaded.selection) && !loaded.error;
+    const bool available = bool(selection) && !load_error;
     media_owner_->active.insert_or_assign(
-        reference.id,
-        MediaOwner::Active{reference, available ? generation : 0, {}});
-    auto& issued = media_owner_->active.at(reference.id).publication;
+        id,
+        MediaOwner::Active{record, available ? generation : 0, {}});
+    auto& issued = media_owner_->active.at(id).publication;
     if (!available) {
-      row.error = loaded.error
-                      ? loaded.error
+      row.error = load_error
+                      ? load_error
                       : std::make_error_code(std::errc::no_such_device);
       if (!sources_.RegisterUnavailableSelectedMedia(source, &issued)) {
-        media_owner_->active.erase(reference.id);
+        media_owner_->active.erase(id);
       }
-    } else if (sources_.RegisterSelectedMedia(source, loaded.selection,
+    } else if (sources_.RegisterSelectedMedia(source, selection,
                                               generation, fs, &issued)) {
       // Registration proves a commit, not survival of its real callbacks.
-      row.active = sources_.SelectedMediaAvailable(reference.id, issued);
+      row.active = sources_.SelectedMediaAvailable(id, issued);
       if (!row.active) {
         row.error = MediaBusy();
       }
     } else {
-      media_owner_->active.erase(reference.id);
+      media_owner_->active.erase(id);
       row.error = MediaBusy();
     }
     result.push_back(std::move(row));
@@ -680,6 +807,19 @@ ContentManager::RestoreMediaReferencesOwned(vfs::VirtualFileSystem& fs,
 ContentManager::MediaReferenceResult ContentManager::AddMediaReference(
     const std::vector<std::filesystem::path>& paths, bool folder,
     vfs::VirtualFileSystem& fs) {
+  return AddMediaSource(paths, folder, fs, false, nullptr);
+}
+
+ContentManager::MediaReferenceResult ContentManager::AddMediaCopy(
+    const std::vector<std::filesystem::path>& paths, bool folder,
+    vfs::VirtualFileSystem& fs, const std::atomic<bool>* canceled) {
+  return AddMediaSource(paths, folder, fs, true, canceled);
+}
+
+ContentManager::MediaReferenceResult ContentManager::AddMediaSource(
+    const std::vector<std::filesystem::path>& paths, bool folder,
+    vfs::VirtualFileSystem& fs, bool managed_copy,
+    const std::atomic<bool>* canceled) {
   MediaReferenceResult result;
   try {
     if (!MediaHostEntry()) {
@@ -698,7 +838,12 @@ ContentManager::MediaReferenceResult ContentManager::AddMediaReference(
     if (!InitializeMediaMetadata(fs, result.error)) {
       return result;
     }
-    const auto records = filesystem::MediaReferenceStore::List(
+    auto writer = filesystem::MediaReferenceStore::AcquireWriter(
+        media_owner_->metadata, result.error);
+    if (!writer) {
+      return result;
+    }
+    const auto records = filesystem::MediaReferenceStore::ListCatalog(
         *media_owner_->metadata->root(), result.error);
     if (result.error) {
       return result;
@@ -716,13 +861,20 @@ ContentManager::MediaReferenceResult ContentManager::AddMediaReference(
         mounts.insert(source.source.guest_volume_root);
       }
     }
-    for (const auto& reference : records) {
-      ids.insert(reference.device_id);
-      mounts.insert(reference.guest_volume_root);
+    for (const auto& record : records) {
+      std::visit([&](const auto& value) {
+        ids.insert(value.device_id);
+        if constexpr (std::is_same_v<std::decay_t<decltype(value)>,
+                                     filesystem::MediaReference>) {
+          mounts.insert(value.guest_volume_root);
+        } else {
+          mounts.insert(MediaMassRoot(value.mass_slot));
+        }
+      }, record);
     }
     std::string mount;
     for (unsigned i = 0; i < 10; ++i) {
-      auto candidate = "\\Device\\Mass" + std::to_string(i);
+      auto candidate = MediaMassRoot(i);
       if (!mounts.contains(candidate) && !fs.AcquireDevice(candidate)) {
         mount = std::move(candidate);
         break;
@@ -778,7 +930,7 @@ ContentManager::MediaReferenceResult ContentManager::AddMediaReference(
       auto id = filesystem::MediaReferenceStore::NewId();
       if (!sources_.Source(id) &&
           std::none_of(records.begin(), records.end(),
-                       [&](const auto& r) { return r.id == id; })) {
+                       [&](const auto& r) { return MediaRecordId(r) == id; })) {
         result.id = std::move(id);
         break;
       }
@@ -811,24 +963,65 @@ ContentManager::MediaReferenceResult ContentManager::AddMediaReference(
     decltype(media_owner_->active) prepared;
     prepared.emplace(result.id, MediaOwner::Active{{}, 1, {}});
     auto node = prepared.extract(result.id);
-    filesystem::MediaReference attempted;
-    auto saved = filesystem::MediaReferenceStore::Save(
-        *media_owner_->metadata->root(), *storage_context_->legacy_recovery(),
-        result.id, device, name, mount, *selection, nullptr, &attempted);
-    result.persisted = saved.published;
-    result.durable = saved.durable;
-    result.error = saved.error;
-    if (saved.error || !saved.durable) {
-      if (!result.error) {
-        result.error = std::make_error_code(std::errc::state_not_recoverable);
+    if (managed_copy) {
+      using namespace filesystem::managed_media_copy;
+      auto copies = OpenMediaCopyOwner(writer, true, result.error);
+      if (!copies) {
+        return result;
       }
-      media_owner_->uncertain.push_back(std::move(saved));
-      return result;
+      auto input = filesystem::MediaCopySource::Capture(selection, result.error, canceled);
+      if (!input) {
+        return result;
+      }
+      const auto kind = folder ? InputKind::kFolder : InputKind::kFiles;
+      const auto slot = uint8_t(mount.back() - '0');
+      const auto imported = copies->Import({result.id, name, device, slot, kind},
+                                            *input, canceled);
+      result.error = imported.error;
+      result.persisted = !imported.catalog.erased &&
+                         (imported.catalog.published || imported.catalog.durable);
+      result.durable = result.persisted && imported.catalog.durable;
+      result.pending = imported.catalog.phase && !imported.ready;
+      if (result.error || !imported.ready) {
+        if (!result.error) {
+          result.error = std::make_error_code(std::errc::state_not_recoverable);
+        }
+        return result;
+      }
+      auto exact = ReadMediaRecord(*media_owner_->metadata->root(), result.id,
+                                   result.error);
+      const auto* record = exact ? std::get_if<Record>(&*exact) : nullptr;
+      if (!record || record->name != name || record->device_id != device ||
+          record->mass_slot != slot || record->input != kind ||
+          record->phase != Phase::kReady) {
+        if (!result.error) {
+          result.error = std::make_error_code(std::errc::state_not_recoverable);
+        }
+        return result;
+      }
+      selection = copies->OpenReadySelection(*record, result.error);
+      if (!selection || result.error) {
+        return result;
+      }
+      node.mapped().record = std::move(*exact);
+    } else {
+      filesystem::MediaReference attempted;
+      auto saved = filesystem::MediaReferenceStore::Save(
+          *writer, *storage_context_->legacy_recovery(),
+          result.id, device, name, mount, *selection, nullptr, &attempted);
+      result.persisted = saved.published;
+      result.durable = saved.durable;
+      result.error = saved.error;
+      if (saved.error || !saved.durable) {
+        if (!result.error) {
+          result.error = std::make_error_code(std::errc::state_not_recoverable);
+        }
+        media_owner_->uncertain.push_back(std::move(saved));
+        return result;
+      }
+      node.mapped().record = std::move(attempted);
     }
-    // Publish the SAME captured readonly selection and attempted immutable
-    // metadata used by the successful Save, not a later path/metadata relookup.
-    const auto source = MediaSource(attempted);
-    node.mapped().reference = std::move(attempted);
+    const auto source = MediaSource(node.mapped().record);
     media_owner_->active.insert(std::move(node));
     auto& issued = media_owner_->active.at(result.id).publication;
     const bool published =
@@ -873,8 +1066,13 @@ ContentManager::MediaReferenceResult ContentManager::RemoveMediaReference(
       result.error = std::make_error_code(std::errc::state_not_recoverable);
       return result;
     }
+    auto writer = filesystem::MediaReferenceStore::AcquireWriter(
+        media_owner_->metadata, result.error);
+    if (!writer) {
+      return result;
+    }
     auto removed = filesystem::MediaReferenceStore::Remove(
-        *media_owner_->metadata->root(), *storage_context_->legacy_recovery(),
+        *writer, *storage_context_->legacy_recovery(),
         id);
     result.persisted = removed.published;
     result.durable = removed.durable;
@@ -907,6 +1105,93 @@ ContentManager::MediaReferenceResult ContentManager::RemoveMediaReference(
     }
     if (!result.error) {
       media_owner_->active.erase(result.id);
+    }
+    return result;
+  } catch (const std::bad_alloc&) {
+    result.error = std::make_error_code(std::errc::not_enough_memory);
+    return result;
+  } catch (...) {
+    result.error = std::make_error_code(std::errc::io_error);
+    return result;
+  }
+}
+
+ContentManager::MediaReferenceResult ContentManager::RemoveMediaCopy(
+    std::string_view id, vfs::VirtualFileSystem& fs) {
+  MediaReferenceResult result;
+  try {
+    result.id = id;
+    if (!MediaHostEntry()) {
+      result.error = std::make_error_code(std::errc::operation_not_permitted);
+      return result;
+    }
+    MediaOperation operation(media_owner_->busy);
+    if (!operation.acquired) {
+      result.error = MediaBusy();
+      return result;
+    }
+    if (!InitializeMediaMetadata(fs, result.error)) {
+      return result;
+    }
+    auto writer = filesystem::MediaReferenceStore::AcquireWriter(
+        media_owner_->metadata, result.error);
+    if (!writer) {
+      return result;
+    }
+    auto copies = OpenMediaCopyOwner(writer, false, result.error);
+    if (!copies) {
+      return result;
+    }
+    using Copy = filesystem::managed_media_copy::Record;
+    const auto actual = ReadMediaRecord(*media_owner_->metadata->root(), result.id,
+                                        result.error);
+    const auto* copy = actual ? std::get_if<Copy>(&*actual) : nullptr;
+    if (!copy) {
+      if (!result.error) {
+        result.error = std::make_error_code(std::errc::invalid_argument);
+      }
+      return result;
+    }
+    if (const auto current = sources_.Source(result.id)) {
+      const auto owned = media_owner_->active.find(result.id);
+      const auto* prior = owned == media_owner_->active.end() ? nullptr
+          : std::get_if<Copy>(&owned->second.record);
+      if (!prior || prior->owner != copy->owner ||
+          prior->tree_inode != copy->tree_inode ||
+          !sources_.OwnsSelectedMedia(*current, owned->second.publication)) {
+        result.error = std::make_error_code(std::errc::address_in_use);
+        return result;
+      }
+    }
+    const auto removal = copies->BeginRemoval(*copy);
+    result.persisted = removal.catalog.published || removal.catalog.durable;
+    result.durable = removal.catalog.durable;
+    result.pending = removal.catalog.phase ==
+        filesystem::managed_media_copy::Phase::kRemovalPending;
+    result.error = removal.error;
+    if (result.error || !result.durable || !result.pending) {
+      return result;
+    }
+    switch (RetireOwnedMediaSource(result.id, fs)) {
+      case MediaSourceRundown::kForeign:
+        result.error = std::make_error_code(std::errc::address_in_use);
+        return result;
+      case MediaSourceRundown::kBusy:
+        result.error = MediaBusy();
+        return result;
+      case MediaSourceRundown::kComplete:
+        break;
+    }
+    media_owner_->active.erase(result.id);
+    auto tombstone = *copy;
+    tombstone.phase = filesystem::managed_media_copy::Phase::kRemovalPending;
+    const auto removed = copies->Recover(tombstone);
+    result.removed = removed.payload_removed && removed.catalog.erased &&
+                     removed.catalog.durable;
+    result.pending = !result.removed;
+    result.error = removed.error;
+    if (!result.removed && !result.error) {
+      result.error = std::make_error_code(std::errc::state_not_recoverable);
     }
     return result;
   } catch (const std::bad_alloc&) {
@@ -1098,6 +1383,16 @@ bool ContentManager::RegisterManagedSource(ContentSource source) {
   }
   return sources_.RegisterManaged(std::move(source), volume->identity(), volume);
 }
+static std::filesystem::path PackageHeaderPath(
+    const std::filesystem::path& package_path) {
+  // Header path:
+  // content_root/xuid/title_id/Headers/content_type/package_name.header
+  const auto content_type_path = package_path.parent_path();
+  return content_type_path.parent_path() / kGameContentHeaderDirName /
+         content_type_path.filename() /
+         package_path.filename().concat(".header");
+}
+
 // Prepare exact existing source/package policies before HostPathDevice builds
 // its namespace. Retention belongs to the REAL mount resources, never another
 // source/device registry. No payload bytes are read, migrated or repacked here.
@@ -1173,12 +1468,23 @@ X_STATUS ContentManager::PrepareNativeFolderPolicies(const ContentSourceState& s
           if (!std::filesystem::is_directory(kind)) { continue; }
           auto physical = source.storage->Subroot(package, false, error);
           if (!physical) { return vfs::HostStorageError(error); }
-          const auto target = package.parent_path().parent_path() / "Headers" /
-              package.parent_path().filename() / (leaf.generic_string() + ".header");
+          // Resolve the real spelling through the same registered source used
+          // by normal content access. This census never creates Header parents.
+          const auto header = sources_.Resolve(source, PackageHeaderPath(package), false);
+          if (!header) { return X_STATUS_ACCESS_DENIED; }
+          using Mutations = filesystem::ContentMutationOwner;
           const auto actual = source.volume->mutations()->CaptureMetadata(
-              filesystem::ContentMutationOwner::Kind::kHeader, package, target, error);
-          if (!actual) { return vfs::HostStorageError(error); }
-          if (!actual->exists() || actual->bytes().size() < 4 ||
+              Mutations::Kind::kHeader, package,
+              header->lexically_relative(source.storage->path()), error,
+              Mutations::HeaderParents::kExistingOnly);
+          if (!actual) {
+            if (error == std::errc::no_such_file_or_directory) {
+              error.clear();
+              continue;
+            }
+            return vfs::HostStorageError(error);
+          }
+          if (actual->bytes().size() < 4 ||
               std::memcmp(actual->bytes().data(), "CON ", 4)) { continue; }
           std::shared_ptr<NativeFolderContent> policy;
           // Existing source-view refresh reuses the exact SAME live policy.
@@ -1919,30 +2225,37 @@ static std::vector<uint8_t> ReadCatalogIcon(const std::filesystem::path &path) {
   return read == bytes.size() ? bytes : std::vector<uint8_t>{};
 }
 
-static std::string LibraryFileName(const Emulator::LibraryTitle& title) {
-  return CatalogVariantFileName(title);
-}
-
-static std::optional<Emulator::LibraryTitle> FindLibraryTitle(
-    Emulator* emulator, const XCONTENT_AGGREGATE_DATA& data) {
-  if (!emulator ||
-      data.device_id != static_cast<uint32_t>(DummyDeviceId::HDD)) {
-    return std::nullopt;
+X_RESULT ContentManager::ResolveLibraryContent(
+    const XCONTENT_AGGREGATE_DATA& data,
+    std::optional<TitleCatalogVariant>& variant) const {
+  variant.reset();
+  const auto filename = data.file_name();
+  if (!IsCatalogVariantFileName(filename)) {
+    return X_ERROR_SUCCESS;
   }
-  const auto parsed = ParseCatalogVariantFileName(data.file_name());
-  if (!parsed) {
-    return std::nullopt;
+  const auto parsed = ParseCatalogVariantFileName(filename);
+  if (!parsed || !parsed->variant_id ||
+      data.device_id != static_cast<uint32_t>(DummyDeviceId::HDD) ||
+      data.xuid != 0 || data.title_id != parsed->title_id) {
+    return X_ERROR_INVALID_PARAMETER;
   }
-  const auto titles = emulator->LibraryTitles();
+  const auto titles = kernel_state_ ? kernel_state_->emulator()->LibraryTitles() : nullptr;
   if (!titles) {
-    return std::nullopt;
+    return X_ERROR_FILE_NOT_FOUND;
   }
   const auto index = UniqueCatalogVariantIndex(*titles, *parsed);
-  if (!index || !CatalogVariantMatchesPhysicalFile((*titles)[*index],
-                                                   (*titles)[*index].path)) {
-    return std::nullopt;
+  if (!index) {
+    return X_ERROR_FILE_NOT_FOUND;
   }
-  return (*titles)[*index];
+  const auto& selected = (*titles)[*index];
+  if (data.content_type != CatalogVariantContentType(selected)) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  if (!CatalogVariantMatchesPhysicalFile(selected, selected.path)) {
+    return X_ERROR_FILE_NOT_FOUND;
+  }
+  variant = selected;
+  return X_ERROR_SUCCESS;
 }
 
 X_RESULT ContentManager::ResolvePackagePath(const uint64_t xuid,
@@ -1955,6 +2268,9 @@ X_RESULT ContentManager::ResolvePackagePath(const uint64_t xuid,
     source_id->clear();
   }
   if (relative_target) { relative_target->clear(); }
+  if (IsCatalogVariantFileName(data.file_name())) {
+    return X_ERROR_ACCESS_DENIED;
+  }
 
   if (data.title_id == kCurrentlyRunningTitleId && !kernel_state_) {
     return X_ERROR_NOT_SUPPORTED;
@@ -2044,9 +2360,7 @@ X_RESULT ContentManager::ResolveWritePath(uint64_t xuid,
   if (source_id) {
     source_id->clear();
   }
-  if (IsDiscContent(data) ||
-      FindLibraryTitle(kernel_state_ ? kernel_state_->emulator() : nullptr,
-                       data)) {
+  if (IsDiscContent(data) || IsCatalogVariantFileName(data.file_name())) {
     return X_ERROR_ACCESS_DENIED;
   }
   bool read_only = false;
@@ -2099,6 +2413,11 @@ X_RESULT ContentManager::CheckPackageName(const uint64_t xuid,
   std::filesystem::path path;
   const auto read = ResolveReadPath(xuid, data, path);
   if (!read) { return X_ERROR_SUCCESS; }
+  // A missing catalog backing cannot become a new managed content name.
+  if (read == X_ERROR_FILE_NOT_FOUND &&
+      IsCatalogVariantFileName(data.file_name())) {
+    return X_ERROR_PATH_NOT_FOUND;
+  }
   if (read != X_ERROR_PATH_NOT_FOUND && read != X_ERROR_FILE_NOT_FOUND) {
     return read;
   }
@@ -2119,16 +2438,6 @@ X_RESULT ContentManager::CheckPackageName(const uint64_t xuid,
   if (error == std::errc::no_such_file_or_directory) { return X_ERROR_SUCCESS; }
   if (error == std::errc::file_too_large) { return read; }
   return error ? xboxkrnl::xeRtlNtStatusToDosError(vfs::HostStorageError(error)) : read;
-}
-
-static std::filesystem::path PackageHeaderPath(
-    const std::filesystem::path& package_path) {
-  // Header path:
-  // content_root/xuid/title_id/Headers/content_type/package_name.header
-  const auto content_type_path = package_path.parent_path();
-  return content_type_path.parent_path() / kGameContentHeaderDirName /
-         content_type_path.filename() /
-         package_path.filename().concat(".header");
 }
 
 std::optional<std::filesystem::path> ContentManager::ResolveSourcePath(
@@ -2878,6 +3187,37 @@ X_RESULT ContentManager::CommitPreparedContent(const RootAdmission& claim,
   return result;
 }
 
+std::error_code ContentManager::RepairLooseProfileHeader(
+    const ProfileAccountSnapshot& account) {
+  const auto& identity = account.identity();
+  const auto& storage = identity->storage();
+  const auto source = sources_.Source(storage->source_id());
+  if (!source || !source->available || !source->profile_writable ||
+      source->generation != storage->source_generation() ||
+      source->source.device_id != storage->device_id() ||
+      source->storage != storage->guest_generation() ||
+      source->managed_identity != storage->managed_identity() ||
+      !source->volume || !source->volume->mutations()) {
+    return std::make_error_code(std::errc::no_such_device);
+  }
+  const auto& physical = storage->view()->path();
+  const auto relative = physical.lexically_relative(source->storage->path());
+  if (!ProfileManager::CanonicalProfileRelative(relative, storage->xuid())) {
+    return std::make_error_code(std::errc::permission_denied);
+  }
+  auto descriptor = DescribeLooseLocalProfile(account.account(), storage->xuid());
+  if (!descriptor) { return std::make_error_code(std::errc::bad_message); }
+  const auto target = sources_.Resolve(*source,
+      PackageHeaderPath(physical).lexically_relative(source->storage->path()), true);
+  if (!target) { return std::make_error_code(std::errc::no_such_device); }
+  descriptor->device_id = storage->device_id();
+  descriptor->set_file_name(xe::path_to_utf8(physical.filename()));
+  return source->volume->mutations()->RepairEmptyProfileHeader(
+      relative, target->lexically_relative(source->storage->path()), account.token(),
+      {reinterpret_cast<const uint8_t*>(&*descriptor), sizeof(*descriptor)},
+      identity->cancellation());
+}
+
 X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid,
                                                 XCONTENT_AGGREGATE_DATA data) {
   return PublishContentHeader(xuid, std::move(data), false);
@@ -3389,13 +3729,105 @@ X_STATUS ContentManager::RetireMountedDeviceTreeWithPolicy(
   return status;
 }
 
+static uint32_t HeaderThumbnailLimit(const vfs::XContentMetadata& metadata) {
+  return metadata.metadata_version >= 2 ? vfs::XContentMetadata::kThumbLengthV2
+                                        : vfs::XContentMetadata::kThumbLengthV1;
+}
+
+static std::span<const uint8_t> HeaderThumbnail(
+    const vfs::XContentMetadata& metadata) {
+  const uint32_t length = metadata.thumbnail_size;
+  if (!length || length > HeaderThumbnailLimit(metadata)) {
+    return {};
+  }
+  // V1 uses the space reserved for extended languages in V2.
+  const auto bytes = std::span(reinterpret_cast<const uint8_t*>(&metadata),
+                               sizeof(metadata));
+  return bytes.subspan(offsetof(vfs::XContentMetadata, thumbnail), length);
+}
+
+static bool CatalogArtworkUsesPhysicalHeader(const TitleCatalogVariant& title) {
+  // The container parser publishes a native category, including zero. An
+  // executable can have the same content type without carrying that field.
+  return title.native_category.has_value();
+}
+
+static X_RESULT ReadCatalogArtworkHeader(
+    const TitleCatalogVariant& title,
+    std::unique_ptr<vfs::XContentContainerHeader>& header) {
+  const auto backing = vfs::XContentReadBacking::Open(title.path);
+  if (backing) {
+    const auto& expected = title.physical_files.front();
+    if (expected.native_identity) {
+      const auto sources = backing->GuestBackings();
+      if (!sources || sources->size() != 1 || !sources->front().opened_file) {
+        return X_ERROR_FILE_NOT_FOUND;
+      }
+      const auto& opened = *sources->front().opened_file;
+      if (opened.filesystem_id != expected.device ||
+          opened.file_id != expected.inode || opened.size != expected.size) {
+        return X_ERROR_FILE_NOT_FOUND;
+      }
+    }
+    header = vfs::XContentContainerDevice::ReadContainerHeader(*backing);
+  }
+  // The open-file identity also covers a pathname swapped away and back.
+  // The catalog comparison catches changes to it or its companions during I/O.
+  return CatalogVariantMatchesPhysicalFile(title, title.path)
+             ? X_ERROR_SUCCESS
+             : X_ERROR_FILE_NOT_FOUND;
+}
+
+static void FillMissingCatalogArtwork(vfs::XContentMetadata& metadata,
+                                       const TitleCatalogVariant& title) {
+  if (!title.embedded_artwork || title.embedded_artwork->empty() ||
+      title.embedded_artwork->size() > HeaderThumbnailLimit(metadata) ||
+      metadata.execution_info.title_id != title.title_id ||
+      metadata.execution_info.media_id != title.media_id ||
+      metadata.execution_info.version_value != title.version ||
+      metadata.content_type != title.content_type) {
+    return;
+  }
+  const auto& artwork = *title.embedded_artwork;
+  auto* bytes = reinterpret_cast<uint8_t*>(&metadata);
+  if (!metadata.thumbnail_size) {
+    std::memcpy(bytes + offsetof(vfs::XContentMetadata, thumbnail),
+                artwork.data(), artwork.size());
+    metadata.thumbnail_size = static_cast<uint32_t>(artwork.size());
+  }
+  if (!metadata.title_thumbnail_size) {
+    std::memcpy(bytes + offsetof(vfs::XContentMetadata, title_thumbnail),
+                artwork.data(), artwork.size());
+    metadata.title_thumbnail_size = static_cast<uint32_t>(artwork.size());
+  }
+}
+
 X_RESULT ContentManager::GetContentThumbnail(
     const uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
     std::vector<uint8_t>* buffer) {
   auto global_lock = global_critical_region_.Acquire();
-  if (const auto title = FindLibraryTitle(
-          kernel_state_ ? kernel_state_->emulator() : nullptr, data)) {
-    *buffer = ReadCatalogIcon(title->icon_path);
+  std::optional<TitleCatalogVariant> title;
+  if (const auto result = ResolveLibraryContent(data, title)) {
+    return result;
+  }
+  if (title) {
+    if (CatalogArtworkUsesPhysicalHeader(*title)) {
+      std::unique_ptr<vfs::XContentContainerHeader> header;
+      if (const auto result = ReadCatalogArtworkHeader(*title, header)) {
+        return result;
+      }
+      if (header && header->content_header.is_magic_valid()) {
+        FillMissingCatalogArtwork(header->content_metadata, *title);
+        const auto thumbnail = HeaderThumbnail(header->content_metadata);
+        if (thumbnail.empty()) {
+          return X_ERROR_FILE_NOT_FOUND;
+        }
+        buffer->assign(thumbnail.begin(), thumbnail.end());
+        return X_ERROR_SUCCESS;
+      }
+    }
+    *buffer = title->embedded_artwork ? *title->embedded_artwork
+                                      : ReadCatalogIcon(title->icon_path);
     return buffer->empty() ? X_ERROR_FILE_NOT_FOUND : X_ERROR_SUCCESS;
   }
 
@@ -3440,71 +3872,54 @@ X_RESULT ContentManager::GetContentThumbnail(
   if (!header || !header->content_header.is_magic_valid()) {
     return X_ERROR_FILE_NOT_FOUND;
   }
-  const auto& metadata = header->content_metadata;
-  const uint32_t max_thumbnail_size =
-      metadata.metadata_version >= 2 ? vfs::XContentMetadata::kThumbLengthV2
-                                     : vfs::XContentMetadata::kThumbLengthV1;
-  if (metadata.thumbnail_size == 0 ||
-      metadata.thumbnail_size > max_thumbnail_size) {
+  const auto thumbnail = HeaderThumbnail(header->content_metadata);
+  if (thumbnail.empty()) {
     return X_ERROR_FILE_NOT_FOUND;
   }
-  buffer->assign(metadata.thumbnail,
-                 metadata.thumbnail + metadata.thumbnail_size);
+  buffer->assign(thumbnail.begin(), thumbnail.end());
   return X_ERROR_SUCCESS;
 }
 
-// A disc image or bare executable has no type of its own and counts as a
-// title.
-static XContentType LibraryContentType(const Emulator::LibraryTitle& title) {
-  return title.content_type == XContentType::kInvalid
-             ? XContentType::kXbox360Title
-             : title.content_type;
-}
-
-std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListLibraryContent()
-    const {
+ContentManager::LibraryContentProjection ContentManager::ListLibraryContent(
+    std::optional<XContentType> content_type) const {
+  LibraryContentProjection content;
   if (!kernel_state_) {
-    return {};
-  }
-  std::vector<XCONTENT_AGGREGATE_DATA> content;
-  const auto titles = kernel_state_->emulator()->LibraryTitles();
-  if (!titles) {
     return content;
   }
-  for (const auto index : PreferredCatalogVariants(*titles)) {
-    const auto &title = (*titles)[index];
-    // A release without a name, like a loose executable, isn't listed.
+  content.catalog = kernel_state_->emulator()->LibraryTitles();
+  if (!content.catalog) {
+    return content;
+  }
+  const auto& titles = *content.catalog;
+  for (const auto index : PreferredCatalogVariants(titles, content_type)) {
+    const auto& title = titles[index];
     if (title.name.empty() || !title.available || !title.metadata_valid ||
         !UniqueCatalogVariantIndex(
-            *titles, CatalogVariantName{title.title_id, title.version,
-                                        title.variant_id})) {
+            titles, CatalogVariantName{title.title_id, title.version,
+                                       title.variant_id}) ||
+        !CatalogVariantMatchesPhysicalFile(title, title.path)) {
       continue;
     }
     XCONTENT_AGGREGATE_DATA data{};
     data.device_id = static_cast<uint32_t>(DummyDeviceId::HDD);
-    data.content_type = LibraryContentType(title);
+    data.content_type = CatalogVariantContentType(title);
     data.set_display_name(xe::to_utf16(title.name));
-    data.set_file_name(LibraryFileName(title));
+    data.set_file_name(CatalogVariantFileName(title));
     data.title_id = title.title_id;
-    content.push_back(data);
+    content.rows.push_back(data);
+    content.represented_families.insert(CatalogFamilyKey(title));
   }
   return content;
-}
-
-std::optional<std::filesystem::path> ContentManager::LibraryContentPath(
-    const XCONTENT_AGGREGATE_DATA& data) const {
-  if (auto title = FindLibraryTitle(
-          kernel_state_ ? kernel_state_->emulator() : nullptr, data)) {
-    return std::move(title->path);
-  }
-  return std::nullopt;
 }
 
 std::optional<TitleCatalogVariant>
 ContentManager::LibraryContentVariant(uint64_t xuid,
                                       const XCONTENT_AGGREGATE_DATA &data) {
-  if (auto synthetic = FindLibraryTitle(
-          kernel_state_ ? kernel_state_->emulator() : nullptr, data)) {
+  std::optional<TitleCatalogVariant> synthetic;
+  if (ResolveLibraryContent(data, synthetic)) {
+    return std::nullopt;
+  }
+  if (synthetic) {
     return synthetic;
   }
   if (!kernel_state_) {
@@ -3523,13 +3938,25 @@ ContentManager::LibraryContentVariant(uint64_t xuid,
   return std::nullopt;
 }
 
-bool ContentManager::LibraryContainsPhysicalContent(
-    uint64_t xuid, const XCONTENT_AGGREGATE_DATA &data) {
-  // Stored content is omitted only when this very file has a usable catalog
-  // variant. Package type, title ID or a matching display name are
-  // insufficient.
-  const auto variant = LibraryContentVariant(xuid, data);
-  return variant && variant->available && variant->metadata_valid;
+bool ContentManager::LibraryReplacesPhysicalContent(
+    uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+    const LibraryContentProjection& projection) {
+  std::filesystem::path physical;
+  if (!projection.catalog || projection.represented_families.empty() ||
+      ResolveReadPath(xuid, data, physical)) {
+    return false;
+  }
+  // Suppress an exact selected backing only when the same projection emitted
+  // its family. Another record type can choose a different family variant.
+  for (const auto& variant : *projection.catalog) {
+    if (variant.title_id == data.title_id &&
+        CatalogVariantContentType(variant) == data.content_type &&
+        projection.represented_families.contains(CatalogFamilyKey(variant)) &&
+        CatalogVariantMatchesPhysicalFile(variant, physical)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 X_RESULT ContentManager::ResolveGuestContentPath(
@@ -3599,10 +4026,13 @@ X_RESULT ContentManager::ResolveReadPath(const uint64_t xuid,
   if (read_only) {
     *read_only = false;
   }
-  auto title = FindLibraryTitle(
-      kernel_state_ ? kernel_state_->emulator() : nullptr, data);
+  std::optional<TitleCatalogVariant> title;
+  const auto library_result = ResolveLibraryContent(data, title);
   if (library) {
     *library = title.has_value();
+  }
+  if (library_result) {
+    return library_result;
   }
   if (title) {
     if (read_only) {
@@ -3704,10 +4134,14 @@ static std::unique_ptr<vfs::XContentContainerHeader> MakeContentHeader(
 
 X_RESULT ContentManager::GetContentMetadata(const uint64_t xuid,
                                             const XCONTENT_AGGREGATE_DATA& data,
-                                            std::vector<uint8_t>* buffer) {
+                                            std::vector<uint8_t>* buffer,
+                                            bool include_catalog_artwork,
+                                            MetadataLicense* license) {
   auto global_lock = global_critical_region_.Acquire();
-  const auto title = FindLibraryTitle(
-      kernel_state_ ? kernel_state_->emulator() : nullptr, data);
+  std::optional<TitleCatalogVariant> title;
+  if (const auto result = ResolveLibraryContent(data, title)) {
+    return result;
+  }
   std::filesystem::path package_path;
   std::string source_id;
   if (title) {
@@ -3724,7 +4158,12 @@ X_RESULT ContentManager::GetContentMetadata(const uint64_t xuid,
   // the header file, which a game library release has none of.
   const bool extracted = std::filesystem::is_directory(package_path, ec);
   std::unique_ptr<vfs::XContentContainerHeader> header;
-  if (!extracted || !title) {
+  if (title && include_catalog_artwork &&
+      CatalogArtworkUsesPhysicalHeader(*title)) {
+    if (const auto result = ReadCatalogArtworkHeader(*title, header)) {
+      return result;
+    }
+  } else if (!extracted || !title) {
     const auto header_path =
         extracted
             ? ResolveSourcePath(package_path, PackageHeaderPath(package_path),
@@ -3734,11 +4173,34 @@ X_RESULT ContentManager::GetContentMetadata(const uint64_t xuid,
       header = vfs::XContentContainerDevice::ReadContainerHeader(*header_path);
     }
   }
+  MetadataLicense projection;
+  if (license) {
+    if (title) {
+      projection.catalog_effective = title->presentation.effective_license_mask;
+    } else if (header && header->content_header.is_magic_valid() &&
+               header->content_metadata.content_type == data.content_type &&
+               header->content_metadata.execution_info.title_id == data.title_id) {
+      // An offline inventory has no named-license authentication receipt.
+      // Use the wildcard bits in the same physical header as this row.
+      projection.installed_unrestricted =
+          vfs::XContentContainerDevice::ReadPackageLicenseMasks(*header)
+              .unrestricted;
+    }
+  }
   if (title && (!header || !header->content_header.is_magic_valid())) {
     // A disc image or executable has only what the game library knows.
-    header = MakeContentHeader(LibraryContentType(*title), title->title_id,
-                               xe::to_utf16(title->name),
-                               ReadCatalogIcon(title->icon_path));
+    std::vector<uint8_t> legacy_artwork;
+    std::span<const uint8_t> artwork;
+    if (include_catalog_artwork) {
+      if (title->embedded_artwork) {
+        artwork = *title->embedded_artwork;
+      } else {
+        legacy_artwork = ReadCatalogIcon(title->icon_path);
+        artwork = legacy_artwork;
+      }
+    }
+    header = MakeContentHeader(CatalogVariantContentType(*title), title->title_id,
+                               xe::to_utf16(title->name), artwork);
   } else if (!header || !header->content_header.is_magic_valid()) {
     // A header file with only the package's content data gives its type,
     // title and name.
@@ -3750,6 +4212,9 @@ X_RESULT ContentManager::GetContentMetadata(const uint64_t xuid,
     }
     header = MakeContentHeader(stored.content_type, stored.title_id,
                                stored.display_name(), {});
+  } else if (title && include_catalog_artwork &&
+             CatalogArtworkUsesPhysicalHeader(*title)) {
+    FillMissingCatalogArtwork(header->content_metadata, *title);
   }
   // The package's numeric category is already a native field; XEX-only SPA
   // metadata has no verified native wire category and remains unspecified.
@@ -3761,6 +4226,9 @@ X_RESULT ContentManager::GetContentMetadata(const uint64_t xuid,
   TerminateMetadataStrings(metadata);
   const auto* bytes = reinterpret_cast<const uint8_t*>(&metadata);
   buffer->assign(bytes, bytes + sizeof(metadata));
+  if (license) {
+    *license = projection;
+  }
   return X_ERROR_SUCCESS;
 }
 
@@ -3955,10 +4423,19 @@ class NativeContentImportSource final
   static std::unique_ptr<NativeContentImportSource> Open(
       const std::filesystem::path& input,
       std::vector<uint8_t>& raw_header, vfs::XContentContainerHeader& header,
-      std::error_code& error) {
+      std::error_code& error, filesystem::RetainedFileInput retained) {
     error.clear();
-    auto file = filesystem::FileHandle::OpenExisting(
-        input, filesystem::FileAccess::kFileReadData);
+    const auto* staged_file = retained.file.get();
+    if (staged_file) {
+      error = filesystem::CheckRetainedFileContents(*staged_file,
+                                                   retained.metadata);
+      if (error) {
+        return {};
+      }
+    }
+    auto file = staged_file ? std::move(retained.file)
+                            : filesystem::FileHandle::OpenExisting(
+                                  input, filesystem::FileAccess::kFileReadData);
     const auto info = file ? file->QueryInfo(error) : std::nullopt;
     if (!file || !info || error || !info->regular || info->directory) {
       if (!error) { error = std::make_error_code(std::errc::invalid_argument); }
@@ -3975,7 +4452,9 @@ class NativeContentImportSource final
     const uint32_t declared_header_size = parsed->content_header.header_size;
     const bool stfs_header =
         parsed->content_metadata.volume_type == vfs::XContentVolumeType::kStfs;
-    if (stfs_header && declared_header_size < sizeof(header)) {
+    // A retained single-file input cannot supply an SVOD sibling tree.
+    if ((staged_file && !stfs_header) ||
+        (stfs_header && declared_header_size < sizeof(header))) {
       error = std::make_error_code(std::errc::bad_message); return {};
     }
     // Preserve the actual packed source's alignment bytes. The
@@ -4013,7 +4492,8 @@ class NativeContentImportSource final
     }
     auto source = std::unique_ptr<NativeContentImportSource>(
         new NativeContentImportSource(
-            std::shared_ptr<vfs::XContentContainerDevice>(std::move(unique))));
+            std::shared_ptr<vfs::XContentContainerDevice>(std::move(unique)),
+            staged_file, retained.metadata));
     vfs::Device& source_device = *source->device_;
     auto* root = source_device.ResolvePath("");
     if (!root) { error = std::make_error_code(std::errc::bad_message); return {}; }
@@ -4046,14 +4526,18 @@ class NativeContentImportSource final
       return true;
     };
     if (!walk(root, {}, 0)) { return {}; }
+    if ((error = source->CheckCurrent())) { return {}; }
     return source;
   }
   std::span<const filesystem::ContentPackageStreamMember> members()
       const override { return members_; }
   std::error_code CheckCurrent() const override {
-    return device_ && !device_->namespace_retiring()
-        ? std::error_code{}
-        : std::make_error_code(std::errc::no_such_device);
+    if (!device_ || device_->namespace_retiring()) {
+      return std::make_error_code(std::errc::no_such_device);
+    }
+    return staged_file_ ? filesystem::CheckRetainedFileContents(
+                              *staged_file_, staged_metadata_)
+                        : std::error_code{};
   }
   filesystem::FileIoResult Read(size_t member, uint64_t offset,
                                 std::span<uint8_t> output) override {
@@ -4080,13 +4564,20 @@ class NativeContentImportSource final
             transferred};
   }
  private:
-  explicit NativeContentImportSource(
-      std::shared_ptr<vfs::XContentContainerDevice> device)
-      : device_(std::move(device)) {}
+  NativeContentImportSource(
+      std::shared_ptr<vfs::XContentContainerDevice> device,
+      const filesystem::FileHandle* staged_file,
+      filesystem::RetainedFileMetadata staged_metadata)
+      : device_(std::move(device)),
+        staged_file_(staged_file),
+        staged_metadata_(staged_metadata) {}
   struct DestroyFile {
     void operator()(vfs::File* file) const { if (file) { file->Destroy(); } }
   };
   std::shared_ptr<vfs::XContentContainerDevice> device_;
+  // When set, this is the exact file retained by device_'s packed backing.
+  const filesystem::FileHandle* staged_file_;
+  const filesystem::RetainedFileMetadata staged_metadata_;
   std::vector<filesystem::ContentPackageStreamMember> members_;
   std::vector<vfs::Entry*> entries_;  // Immutable tree owned by device_.
   std::unique_ptr<vfs::File, DestroyFile> opened_;
@@ -4161,8 +4652,8 @@ std::error_code ContentManager::PreparedImport::Execute(
 
 std::unique_ptr<ContentManager::PreparedImport> ContentManager::PrepareHostImport(
     const std::filesystem::path& input,
-    const std::optional<ContentImportTarget>& target,
-    std::error_code& error) {
+    const std::optional<ContentImportTarget>& target, std::error_code& error,
+    filesystem::RetainedFileInput retained) {
   error.clear();
   if (global_critical_region::is_held_by_current_thread()) {
     error = std::make_error_code(std::errc::operation_not_permitted); return {};
@@ -4170,7 +4661,7 @@ std::unique_ptr<ContentManager::PreparedImport> ContentManager::PrepareHostImpor
   auto state = std::make_unique<PreparedImport::State>();
   vfs::XContentContainerHeader header{};
   state->input = NativeContentImportSource::Open(
-      input, state->raw_header, header, error);
+      input, state->raw_header, header, error, std::move(retained));
   if (!state->input) { return {}; }
   TerminateMetadataStrings(header.content_metadata);
   auto descriptor = vfs::XContentContainerDevice::ContentDataFromHeader(header);
@@ -4290,12 +4781,19 @@ struct ContentManager::ContentFlush final {
   std::filesystem::path header;
   object_ref<XEvent> event;
   std::atomic<uint64_t> remaining{0};
-  std::vector<std::shared_ptr<util::IoBatchArrival>> file_arrivals;
+  std::shared_ptr<XFileIoCheckpoint> checkpoint;
+  std::shared_ptr<util::IoBatchArrival> drain_arrival;
   std::atomic<X_STATUS> first_error{X_STATUS_SUCCESS};
   std::atomic<X_RESULT> result{X_ERROR_IO_PENDING};
   std::atomic<bool> done{false};
   void Finish(bool dropped, X_STATUS unstarted_failure = X_STATUS_SUCCESS) {
     X_STATUS status = first_error.load(std::memory_order_acquire);
+    if (XSUCCEEDED(status) && checkpoint) {
+      status = checkpoint->Status();
+    }
+    if (status == X_STATUS_PENDING) {
+      status = X_STATUS(0xC00000E8);
+    }
     if (XSUCCEEDED(status) && XFAILED(unstarted_failure)) { status = unstarted_failure; }
     if (dropped && XSUCCEEDED(status)) { status = X_STATUS_CANCELLED; }
     X_RESULT output;
@@ -4318,6 +4816,13 @@ struct ContentManager::ContentFlush final {
     // Release this operation's filesystem pins BEFORE touching guest event
     // metadata. Existing file handles/queue runners retain their own refs and
     // actual format drain still checks those separately.
+    // A successful real fsync may acknowledge only its captured successful IO
+    // generations; earlier failures/newer work remain independently recorded.
+    if (output == X_ERROR_SUCCESS && checkpoint &&
+        !checkpoint->AcknowledgeSuccessful()) {
+      output = X_ERROR_BUSY;
+    }
+    checkpoint.reset();
     reservation.reset(); owner.reset(); mount.reset();
     result.store(output, std::memory_order_relaxed);
     done.store(true, std::memory_order_release);
@@ -4384,7 +4889,7 @@ X_RESULT ContentManager::FlushContent(std::string_view root_name) {
   std::error_code error;
   auto reservation = owner->BeginFlush(relative, error);
   if (!reservation) { return ContentMutationError(error); }
-  std::vector<object_ref<XFile>> files;
+  std::shared_ptr<XFileIoCheckpoint> checkpoint;
   std::shared_ptr<filesystem::HostStorageRoot> mount;
   {
     auto lock = global_critical_region_.Acquire();
@@ -4396,20 +4901,19 @@ X_RESULT ContentManager::FlushContent(std::string_view root_name) {
     const auto* owned = dynamic_cast<vfs::HostPathDevice*>(device.get());
     if (!owned || !owned->storage()) { return X_ERROR_NOT_SUPPORTED; }
     mount = owned->storage();
-    // Close cooperating new opens BEFORE this snapshot. Include existing
-    // retained folder aliases/child mounts rather than only a root-name ID.
-    for (auto& file : kernel_state_->object_table()->GetObjectsByType<XFile>(XObject::Type::File)) {
-      const auto retained = file->file()->retained_device();
-      const auto* host = dynamic_cast<vfs::HostPathDevice*>(retained.get());
-      if (!host || !host->storage() || host->storage()->retiring()) { continue; }
-      const auto* entry = dynamic_cast<vfs::HostPathEntry*>(file->entry());
-      if (!entry) { continue; }
-      const auto suffix = entry->host_path().lexically_relative(package_path);
-      if (!suffix.empty() && !suffix.is_absolute() && *suffix.begin() != "..") {
-        if (files.size() == 4096) { return X_ERROR_BUSY; }
-        files.push_back(file);
-      }
-    }
+  }
+  // Handles are not File lifetime: a PostIo runner can still own the exact
+  // File after the final handle slot was removed. Retain that real owner too.
+  X_STATUS capture_status = X_STATUS_UNSUCCESSFUL;
+  const auto captured_io = InvokeHostCall([&] {
+    checkpoint =
+        XFile::CaptureIoCheckpoint(*kernel_state_, *mount, capture_status);
+  });
+  if (captured_io != HostCallOutcome::kReturned || !checkpoint) {
+    return xboxkrnl::xeRtlNtStatusToDosError(
+        captured_io == HostCallOutcome::kReturned
+            ? capture_status
+            : HostCallFailureStatus(captured_io));
   }
   std::shared_ptr<ContentFlush> state;
   uint64_t serial = 0;
@@ -4418,14 +4922,12 @@ X_RESULT ContentManager::FlushContent(std::string_view root_name) {
     state->owner = std::move(owner); state->reservation = std::move(reservation);
     state->mount = std::move(mount);
     state->header = header->lexically_relative(captured->storage->path());
-    state->file_arrivals.reserve(files.size());
-    for (size_t i = 0; i < files.size(); ++i) {
-      state->file_arrivals.push_back(std::make_shared<util::IoBatchArrival>());
-    }
+    state->checkpoint = checkpoint;
+    state->drain_arrival = std::make_shared<util::IoBatchArrival>();
     state->event = object_ref<XEvent>(new XEvent(kernel_state_, true));
     state->event->Initialize(false, false);
     state->event->set_signal_ring_quiet(true);
-    state->remaining.store(files.size(), std::memory_order_relaxed);
+    state->remaining.store(1, std::memory_order_relaxed);
     std::lock_guard lock(content_flush_mutex_);
     if (content_flushes_.size() < 64 && next_content_flush_) {
       const auto candidate = next_content_flush_++;
@@ -4438,31 +4940,20 @@ X_RESULT ContentManager::FlushContent(std::string_view root_name) {
     return prepared == HostCallOutcome::kReturned ? X_ERROR_BUSY :
         xboxkrnl::xeRtlNtStatusToDosError(X_STATUS_INSUFFICIENT_RESOURCES);
   }
-  if (files.empty()) {
-    bool accepted = false;
-    const auto submitted = InvokeHostCall([&] {
-      accepted = kernel_state_->guest_scheduler()->PostHostCall(
-          [state] { state->Finish(false); }, GuestScheduler::BlockingCallClass::kConcurrent,
-          [state](GuestScheduler::HostCallDropReason) { state->Finish(true); });
-    });
-    if (submitted != HostCallOutcome::kReturned || !accepted) {
-      state->Finish(false, X_STATUS_INSUFFICIENT_RESOURCES);
-    }
-  } else {
-    for (size_t i = 0; i < files.size(); ++i) {
-      const auto arrival = state->file_arrivals[i];
-      const auto arrive = [state, arrival](X_STATUS result) {
-        arrival->CompleteOnce(result, [state](X_STATUS actual) { state->Arrive(actual); });
-      };
-      // Includes the caller-side callable conversion before FlushQueued entry.
-      // Every outcome shares this exact item's once-only arrival receipt.
-      util::SubmitIoBatchItem([&] { return files[i]->FlushQueued(arrive); }, arrive);
-    }
-  }
+  // The same real per-file FIFO/FD barrier feeds the existing owned host
+  // FlushTree/Header operation. No host worker waits for another worker.
+  const auto arrive = [state, arrival = state->drain_arrival](X_STATUS result) {
+    arrival->CompleteOnce(result,
+                          [state](X_STATUS actual) { state->Arrive(actual); });
+  };
+  util::SubmitIoBatchItem([&] { return checkpoint->Drain(arrive); }, arrive);
   auto* waiting = state.get();
   // Authority-bearing locals must be empty before a guest-fiber wait. Kernel
   // shutdown may reclaim an abandoned fiber without C++ stack unwinding.
-  files.clear(); captured.reset(); current.reset(); device.reset();
+  checkpoint.reset();
+  captured.reset();
+  current.reset();
+  device.reset();
   owner.reset(); reservation.reset(); mount.reset(); state.reset();
   while (!waiting->done.load(std::memory_order_acquire)) {
     // Same noninterruptible request discipline as KernelState::RunBlockingIo.

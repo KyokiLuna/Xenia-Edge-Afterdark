@@ -329,4 +329,42 @@ TEST_CASE(
                     [](uint8_t b) { return b == 0x31; }));
 }
 
+TEST_CASE("Native snapshots admit explicit video ABI bounds before reading",
+          "[kernel][memory][native_wait_snapshot]") {
+  using xe::kernel::internal::ReadNativeWaitSnapshot;
+  constexpr uint32_t kDescriptorBytes = 0x3F8;
+  constexpr uint32_t kLocalReplyBytes = 0x310;
+  SECTION("Descriptor and adjacent uncommitted page") {
+    VirtualFixture fixture;
+    std::array<uint8_t, kDescriptorBytes> descriptor{}, output{};
+    for (size_t i = 0; i < descriptor.size(); ++i) {
+      descriptor[i] = uint8_t(i / 256 + i);
+    }
+    constexpr uint32_t kAddress = VirtualFixture::kAddress + 0xC08;
+    std::memcpy(fixture.memory.TranslateVirtual(kAddress), descriptor.data(),
+                descriptor.size());
+
+    REQUIRE(ReadNativeWaitSnapshot<kDescriptorBytes>(fixture.memory, kAddress,
+                                                     output));
+    CHECK(output == descriptor);
+    CHECK_FALSE(ReadNativeWaitSnapshot<kDescriptorBytes>(fixture.memory,
+                                                         kAddress + 1, output));
+    CHECK(output == descriptor);
+    CHECK_FALSE(ReadNativeWaitSnapshot<kLocalReplyBytes>(fixture.memory,
+                                                         kAddress, output));
+    CHECK(output == descriptor);
+  }
+
+  SECTION("Local reply in physical backing") {
+    PhysicalFixture fixture;
+    std::array<uint8_t, kLocalReplyBytes> reply{};
+    REQUIRE(ReadNativeWaitSnapshot<kLocalReplyBytes>(
+        fixture.memory, PhysicalFixture::kAddress + 1, reply));
+    CHECK(std::all_of(reply.begin(), reply.end(),
+                      [](uint8_t byte) { return byte == 0x31; }));
+    CHECK(fixture.providers == 0);
+    CHECK(fixture.invalidations == 0);
+  }
+}
+
 }  // namespace xe::kernel::util::test

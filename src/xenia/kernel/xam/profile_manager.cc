@@ -29,7 +29,6 @@
 #include "xenia/kernel/util/crypto_utils.h"
 #include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xam/xam_content_device.h"
-#include "xenia/kernel/xboxkrnl/xecrypt_sha.h"
 #include "xenia/vfs/devices/host_path_device.h"
 #include <set>
 #include "xenia/base/xdbf_view.h"
@@ -296,75 +295,28 @@ ProfileManager::~ProfileManager() {
 
 bool ProfileManager::DecryptAccountFile(std::span<const uint8_t> bytes,
                                         X_XAMACCOUNTINFO* output, bool devkit) {
-  // The authentication prefix and confounder are part of the encrypted file.
-  // A full Account struct alone is still 24 bytes short. Never touch output
-  // until authentication succeeds, so failed repairs retain the old account.
-  if (!output || bytes.size() < sizeof(X_XAMACCOUNTINFO) + 0x18) {
+  static_assert(sizeof(*output) == util::kAccountPayloadSize);
+  if (!output || bytes.size() < util::kAccountEnvelopeSize) {
     return false;
   }
-  const uint8_t* data = bytes.data();
-  const uint8_t* key = util::GetXeKey(0x19, devkit);
-  if (!key) {
-    return false;  // this shouldn't happen...
-  }
-
-  // Generate RC4 key from data hash
-  uint8_t rc4_key[0x14];
-  xboxkrnl::XeCryptHmacSha(key, 0x10, data, 0x10, nullptr, 0, nullptr, 0,
-                           rc4_key, 0x14);
-
-  uint8_t dec_data[sizeof(X_XAMACCOUNTINFO) + 8];
-
-  // Decrypt data
-  util::RC4(rc4_key, 0x10, data + 0x10, sizeof(dec_data), dec_data,
-            sizeof(dec_data));
-
-  // Verify decrypted data against hash
-  uint8_t data_hash[0x14];
-  xboxkrnl::XeCryptHmacSha(key, 0x10, dec_data, sizeof(dec_data), nullptr, 0,
-                           nullptr, 0, data_hash, 0x14);
-
-  if (std::memcmp(data, data_hash, 0x10) == 0) {
-    // Copy account data to output
-    std::memcpy(output, dec_data + 8, sizeof(X_XAMACCOUNTINFO));
-    return true;
-  }
-
-  return false;
+  auto result = std::span<uint8_t, sizeof(*output)>(
+      reinterpret_cast<uint8_t*>(output), sizeof(*output));
+  return util::DecodeAccount(bytes.first<util::kAccountEnvelopeSize>(), result,
+                             devkit);
 }
 
 void ProfileManager::EncryptAccountFile(const X_XAMACCOUNTINFO* input,
                                         uint8_t* output, bool devkit) {
-  const uint8_t* key = util::GetXeKey(0x19, devkit);
-  if (!key) {
-    return;  // this shouldn't happen...
-  }
-
-  X_XAMACCOUNTINFO* output_acct =
-      reinterpret_cast<X_XAMACCOUNTINFO*>(output + 0x18);
-  std::memcpy(output_acct, input, sizeof(X_XAMACCOUNTINFO));
-
-  // Set confounder, should be random but meh
-  std::memset(output + 0x10, 0xFD, 8);
-
-  // Encrypted data = xam account info + 8 byte confounder
-  uint32_t enc_data_size = sizeof(X_XAMACCOUNTINFO) + 8;
-
-  // Set data hash
-  uint8_t data_hash[0x14];
-  xboxkrnl::XeCryptHmacSha(key, 0x10, output + 0x10, enc_data_size, nullptr, 0,
-                           nullptr, 0, data_hash, 0x14);
-
-  std::memcpy(output, data_hash, 0x10);
-
-  // Generate RC4 key from data hash
-  uint8_t rc4_key[0x14];
-  xboxkrnl::XeCryptHmacSha(key, 0x10, data_hash, 0x10, nullptr, 0, nullptr, 0,
-                           rc4_key, 0x14);
-
-  // Encrypt data
-  util::RC4(rc4_key, 0x10, output + 0x10, enc_data_size, output + 0x10,
-            enc_data_size);
+  static_assert(sizeof(*input) == util::kAccountPayloadSize);
+  const auto payload = std::span<const uint8_t, sizeof(*input)>(
+      reinterpret_cast<const uint8_t*>(input), sizeof(*input));
+  // Preserve the existing deterministic host Account writer. The original
+  // guest obfuscation entry obtains a fresh confounder when XAM calls it.
+  util::AccountConfounder confounder;
+  confounder.fill(0xFD);
+  util::EncodeAccount(payload, std::span<uint8_t, util::kAccountEnvelopeSize>(
+                                   output, util::kAccountEnvelopeSize),
+                      confounder, devkit);
 }
 
 ProfileManager::ProfileManager(KernelState* kernel_state,
@@ -388,38 +340,82 @@ ProfileManager::ProfileManager(KernelState* kernel_state,
   }
 }
 
-void ProfileManager::InitializeProfiles() {
+void ProfileManager::InitializeProfiles() { InitializeProfiles(nullptr); }
+
+void ProfileManager::InitializeProfiles(const ProfileRelaunchRoster* relaunch) {
   std::error_code error;
   const auto expected = CaptureRosterExpected(error);
-  if (error) { return; }
+  if (error) {
+    return;
+  }
   ProfileRosterDesired desired;
   desired.remember_slots = false;
-  const std::array<std::string, 4> configured = {
-      cvars::logged_profile_slot_0_xuid, cvars::logged_profile_slot_1_xuid,
-      cvars::logged_profile_slot_2_xuid, cvars::logged_profile_slot_3_xuid};
-  const std::array<std::string, 4> configured_sources = {
-      cvars::logged_profile_slot_0_source_id, cvars::logged_profile_slot_1_source_id,
-      cvars::logged_profile_slot_2_source_id, cvars::logged_profile_slot_3_source_id};
-  for (uint8_t slot = 0; slot != 4; ++slot) {
-    if (!configured[slot].empty()) {
-      desired.xuids[slot] = xe::string_util::from_string<uint64_t>(configured[slot], true);
-      if (desired.xuids[slot] && !configured_sources[slot].empty()) {
-        const auto source = content_manager_.sources().Source(configured_sources[slot]);
-        if (!source || !source->available || !source->profile_writable) {
-          XELOGW("Remembered profile source {} is unavailable", configured_sources[slot]); return;
+  if (relaunch) {
+    // A delivered empty roster is authoritative for this session. Remembered
+    // profiles are considered only by the cold startup path below.
+    for (size_t slot = 0; slot != relaunch->slots_.size(); ++slot) {
+      const auto& selected = relaunch->slots_[slot];
+      if (!selected.xuid) {
+        continue;
+      }
+      const auto source = content_manager_.sources().Source(selected.source_id);
+      if (!source || !source->available || !source->profile_writable ||
+          !source->storage || source->storage->retiring() ||
+          !source->managed_identity) {
+        continue;
+      }
+      const auto& identity = *source->managed_identity;
+      if (source->source.device_id != selected.device_id ||
+          identity.pending_format() || identity.retiring() ||
+          identity.device_id() != selected.device_id ||
+          identity.source_id() != selected.source_id ||
+          identity.uuid() != selected.source_uuid ||
+          identity.content_epoch() != selected.content_epoch ||
+          identity.directory_file_id() != selected.directory_file_id ||
+          identity.configured_location() != selected.configured_location) {
+        continue;
+      }
+      desired.xuids[slot] = selected.xuid;
+      desired.origins[slot] = ProfileRosterSelectionOrigin{
+          source->source.device_id, source->source.id, source->generation, {}};
+    }
+  } else {
+    const std::array<std::string, 4> configured = {
+        cvars::logged_profile_slot_0_xuid, cvars::logged_profile_slot_1_xuid,
+        cvars::logged_profile_slot_2_xuid, cvars::logged_profile_slot_3_xuid};
+    const std::array<std::string, 4> configured_sources = {
+        cvars::logged_profile_slot_0_source_id,
+        cvars::logged_profile_slot_1_source_id,
+        cvars::logged_profile_slot_2_source_id,
+        cvars::logged_profile_slot_3_source_id};
+    for (uint8_t slot = 0; slot != 4; ++slot) {
+      if (!configured[slot].empty()) {
+        desired.xuids[slot] =
+            xe::string_util::from_string<uint64_t>(configured[slot], true);
+        if (desired.xuids[slot] && !configured_sources[slot].empty()) {
+          const auto source =
+              content_manager_.sources().Source(configured_sources[slot]);
+          if (!source || !source->available || !source->profile_writable) {
+            XELOGW("Remembered profile source {} is unavailable",
+                   configured_sources[slot]);
+            return;
+          }
+          desired.origins[slot] =
+              ProfileRosterSelectionOrigin{source->source.device_id,
+                                           source->source.id,
+                                           source->generation,
+                                           {}};
         }
-        desired.origins[slot] = ProfileRosterSelectionOrigin{
-            source->source.device_id, source->source.id, source->generation, {}};
       }
     }
   }
   const auto result = AdoptRoster(desired, expected);
-  if (result.error) { XELOGW("Initial local roster refused ({})", result.error.message()); }
+  if (result.error) {
+    XELOGW("Initial local roster refused ({})", result.error.message());
+  }
 }
 
-void ProfileManager::ReloadProfile(const uint64_t xuid) {
-  LoadAccount(xuid);
-}
+void ProfileManager::ReloadProfile(const uint64_t xuid) { LoadAccount(xuid); }
 
 struct ProfileManager::ProfileDiscovery {
   std::map<uint64_t, std::vector<ContentSourceState>> candidates;
@@ -759,10 +755,17 @@ bool ProfileManager::LoadAccountInternal(
   auto snapshot = CaptureDurableAccount(xuid, error);
   if (diagnostic.Refused(Reason::kLoadDurableSnapshot, !snapshot, &error) ||
       diagnostic.Refused(Reason::kLoadCachePublication,
-          !PublishAccountCache(std::move(snapshot), error, discovery_revision), &error)) {
+          !PublishAccountCache(snapshot, error, discovery_revision), &error)) {
     XELOGW("Profile {:016X}: durable Account load refused ({})", xuid,
            error.message());
     return false;
+  }
+  // The cached Account and mount retain the exact source generation. An
+  // unsupported or busy sidecar is independently recoverable and does not
+  // erase a valid Account or report a false profile-discovery failure.
+  if (const auto repair = content_manager_.RepairLooseProfileHeader(*snapshot)) {
+    XELOGD("Profile {:016X}: loose metadata repair deferred ({})", xuid,
+           repair.message());
   }
   return true;
 }
@@ -1038,7 +1041,11 @@ bool ProfileManager::MountProfileInternal(uint64_t xuid, std::string mount_path,
   if (!account_observed) { return diagnostic.Fail(Reason::kMountAccountSnapshot, &error); }
   // The actual namespace claim is common to VFS and direct base/content IO,
   // remains valid after CAS changes the inode, and refuses all old raw aliases.
-  auto reserved = view->ReserveSnapshotFile(account_observed, error);
+  // Account edits use the managed snapshot publisher. The signed-in fence
+  // blocks other Account opens and mutations, while a signed CON may still
+  // observe the committed layout of this exact profile directory.
+  auto reserved = view->ReserveSnapshotFile(account_observed, error,
+      filesystem::HostStorageRoot::SnapshotLayoutVisibility::kCommittedMetadata);
   if (diagnostic.Refused(Reason::kMountSnapshotReservation, !reserved, &error) ||
       diagnostic.Refused(Reason::kMountInstallReservation, !device->InstallSnapshotReservation(reserved))) { return false; }
   view = std::move(reserved);
@@ -1521,9 +1528,10 @@ std::shared_ptr<const ProfileSettingsReadBatch> ProfileManager::CaptureProfileSe
     }
     const auto selected_account = CaptureRosterAccount(xuid);
     {
+      // This inventory check reads PM metadata only. The actual mount owns
+      // namespace admission and can wait there without the PM lock.
       std::unique_lock lock(profile_mount_mutex_, std::try_to_lock);
-      auto global = xe::global_critical_region::TryAcquire();
-      if (!lock.owns_lock() || !global.owns_lock()) {
+      if (!lock.owns_lock()) {
         error = std::make_error_code(std::errc::device_or_resource_busy); return {};
       }
       // The explicit local inventory contains only authenticated Accounts.

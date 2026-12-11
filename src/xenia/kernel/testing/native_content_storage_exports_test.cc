@@ -92,6 +92,9 @@ namespace xe::kernel {
 namespace test {
 class NativeContentStorageDriverTestAccess {
  public:
+  static std::shared_ptr<void> StageOpaquePortableName(
+      KernelState*, std::string_view root, X_HANDLE& handle, uint32_t& body,
+      X_STATUS& result);
   static std::shared_ptr<NativeContentStorageDriver> HostOnlyOwner(
       KernelState*,std::shared_ptr<void>);
   static uint32_t AllocateHostPath(
@@ -214,6 +217,71 @@ TEST_CASE("Uninstalled storage host resources retire before an escaped owner out
   CHECK(KernelState::shared()==replacement->kernel_state());
   replacement.reset();
 }
+TEST_CASE("Opaque named USB bodies keep exact name and reference rundown",
+          "[kernel][native_storage_exports][portable_name][lifetime]") {
+  IsolatedKernelRuntimeSettings settings;
+  StorageLifetimeRoot root;
+  for (const auto* leaf : {"content", "cache"}) {
+    REQUIRE(std::filesystem::create_directory(root.path / leaf));
+  }
+  auto emulator = std::make_unique<Emulator>("", root.path, root.path / "content",
+                                             root.path / "cache");
+  REQUIRE(emulator->Setup(nullptr, nullptr, false, {}, {}, {}) == X_STATUS_SUCCESS);
+  auto* kernel = emulator->kernel_state();
+  auto* table = kernel->object_table();
+  constexpr std::string_view name = R"(\Device\Mass0)";
+
+  X_HANDLE old_handle = X_INVALID_HANDLE_VALUE;
+  uint32_t old_body = 0;
+  X_STATUS status = X_STATUS_UNSUCCESSFUL;
+  auto original = NativeContentStorageDriverTestAccess::StageOpaquePortableName(
+      kernel, name, old_handle, old_body, status);
+  REQUIRE(original);
+  CHECK(status == X_STATUS_SUCCESS);
+  CHECK(table->IsNameMappedTo(name, old_handle));
+  CHECK(XObject::is_handle_host_object(old_handle));
+
+  X_HANDLE found = X_INVALID_HANDLE_VALUE;
+  CHECK(table->GetObjectByName(name, &found) == X_STATUS_OBJECT_NAME_NOT_FOUND);
+  CHECK(found == X_INVALID_HANDLE_VALUE);
+  PPCContext host_context{};
+  const auto refused = NativeContentStorageDriver::QueryPortableVolumeControl(
+      *kernel, old_body, host_context);
+  REQUIRE(refused);
+  CHECK(*refused == X_STATUS_INVALID_DEVICE_REQUEST);
+  CHECK_FALSE(NativeContentStorageDriver::QueryPortableVolumeControl(
+      *kernel, 0, host_context));
+
+  X_HANDLE unused_handle = X_INVALID_HANDLE_VALUE;
+  uint32_t unused_body = 0;
+  CHECK_FALSE(NativeContentStorageDriverTestAccess::StageOpaquePortableName(
+      kernel, name, unused_handle, unused_body, status));
+  CHECK(status == X_STATUS_OBJECT_NAME_COLLISION);
+  CHECK(table->IsNameMappedTo(name, old_handle));
+
+  // This is an actual ordinary counted reference, outside the private
+  // native call path. It proves owner retirement and final reference release.
+  REQUIRE(table->RetainHandle(old_handle) == X_STATUS_SUCCESS);
+  original.reset();
+  CHECK_FALSE(table->IsNameMappedTo(name, old_handle));
+  REQUIRE(table->LookupAllocatedBody(old_body));
+
+  X_HANDLE next_handle = X_INVALID_HANDLE_VALUE;
+  uint32_t next_body = 0;
+  auto replacement = NativeContentStorageDriverTestAccess::StageOpaquePortableName(
+      kernel, name, next_handle, next_body, status);
+  REQUIRE(replacement);
+  REQUIRE(next_handle != old_handle);
+  REQUIRE(next_body != old_body);
+  CHECK(table->IsNameMappedTo(name, next_handle));
+  REQUIRE(table->ReleaseHandle(old_handle) == X_STATUS_SUCCESS);
+  CHECK_FALSE(table->LookupAllocatedBody(old_body));
+  CHECK(table->IsNameMappedTo(name, next_handle));
+  replacement.reset();
+  CHECK_FALSE(table->LookupAllocatedBody(next_body));
+  CHECK_FALSE(table->IsNameMappedTo(name, next_handle));
+}
+
 TEST_CASE("Native optical metadata follows the actual registered mount control block and live title generation without pinning backing",
           "[kernel][native_storage_exports][optical][generation][lifetime]") {
   // Real VFS/Kernel/Memory-backed folder fixture for the typed optical role.

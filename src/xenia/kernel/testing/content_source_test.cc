@@ -11,9 +11,11 @@
 #include <limits>
 #include "third_party/mbedtls/include/mbedtls/sha256.h"
 #include "xenia/base/host_storage.h"
+#include "xenia/base/managed_media_copy_owner.h"
 #include "xenia/base/managed_volume_authority.h"
 #include "xenia/base/media_reference_store.h"
 #include "xenia/base/media_selection.h"
+#include "xenia/base/string.h"
 #include "xenia/base/testing/cache_storage_fixture.h"
 #include "xenia/kernel/native_content_storage_source.h"
 #include "xenia/vfs/devices/cache_metadata_device.h"
@@ -827,10 +829,10 @@ TEST_CASE("Media reference persistence restarts exact identities and preserves m
   REQUIRE(std::filesystem::file_size(scratch.root/"input/preserved-original")==8);
   REQUIRE(std::filesystem::file_size(scratch.root/"input/song")==11);
 }
-TEST_CASE("Media reference CAS preserves future bytes cancellation malformed records and real space refusal",
+TEST_CASE("Media reference CAS preserves future bytes cancellation and malformed records",
           "[content][storage][selected_media][persistence]") {
-  Scratch scratch;for(const auto name:{"input","metadata","full"})std::filesystem::create_directory(scratch.root/name);
-  for(const auto name:{"metadata","full"})std::filesystem::permissions(scratch.root/name,std::filesystem::perms::owner_all,std::filesystem::perm_options::replace);
+  Scratch scratch;for(const auto name:{"input","metadata"})std::filesystem::create_directory(scratch.root/name);
+  std::filesystem::permissions(scratch.root/"metadata",std::filesystem::perms::owner_all,std::filesystem::perm_options::replace);
   std::ofstream(scratch.root/"input/image")<<"image bytes";
   std::error_code error;auto parent=filesystem::HostStorageRoot::Open(scratch.root,false,error,0);REQUIRE(parent);
   auto recovery=filesystem::SnapshotRecoveryOwner::Open(parent);REQUIRE(recovery);REQUIRE_FALSE(recovery->error());
@@ -877,13 +879,47 @@ TEST_CASE("Media reference CAS preserves future bytes cancellation malformed rec
   REQUIRE(refused.error==std::errc::invalid_argument);REQUIRE_FALSE(refused.published);
   auto preserved=metadata->CaptureSnapshot(leaf,filesystem::MediaReferenceStore::kMaximumWireBytes,error,true);REQUIRE(preserved);
   REQUIRE(std::ranges::equal(preserved->bytes(),corrupt));
-  const auto geometry=std::filesystem::space(scratch.root);
-  REQUIRE(geometry.capacity<UINT64_MAX-filesystem::kHostStorageReserve);
-  auto no_space_raw=filesystem::HostStorageRoot::Open(scratch.root/"full",false,error,geometry.capacity+filesystem::kHostStorageReserve);REQUIRE(no_space_raw);
-  auto no_space=no_space_raw->ProtectFlat(error);REQUIRE(no_space);
-  const auto full=filesystem::MediaReferenceStore::Save(*no_space,*recovery,"pictures",8,"Pictures",R"(\Device\Mass8)",*selection);
-  REQUIRE(full.error==std::errc::no_space_on_device);REQUIRE_FALSE(full.published);
   REQUIRE(std::filesystem::file_size(scratch.root/"input/image")==11);
+}
+
+// Run this case directly with [.media_reference_native_space]. The native
+// space owner raises the reserve for the whole filesystem within the process.
+TEST_CASE("Media reference publication refuses insufficient real space",
+          "[.media_reference_native_space][content][storage][selected_media]") {
+  Scratch scratch;
+  REQUIRE(std::filesystem::create_directory(scratch.root / "input"));
+  const auto metadata_path = scratch.root / "metadata";
+  REQUIRE(std::filesystem::create_directory(metadata_path));
+  std::filesystem::permissions(metadata_path, std::filesystem::perms::owner_all,
+                               std::filesystem::perm_options::replace);
+  std::ofstream(scratch.root / "input/image") << "image bytes";
+  std::error_code error;
+  auto parent = filesystem::HostStorageRoot::Open(scratch.root, false, error, 0);
+  REQUIRE(parent);
+  auto recovery = filesystem::SnapshotRecoveryOwner::Open(parent);
+  REQUIRE(recovery);
+  REQUIRE_FALSE(recovery->error());
+  auto input = filesystem::HostStorageRoot::Open(scratch.root / "input", true,
+                                                  error, 0);
+  REQUIRE(input);
+  auto selection = filesystem::MediaSelection::CaptureFiles(
+      {{"image.jpg", input, "image"}}, error);
+  REQUIRE(selection);
+  const auto geometry = std::filesystem::space(scratch.root);
+  REQUIRE(geometry.capacity < UINT64_MAX - filesystem::kHostStorageReserve);
+  auto raw = filesystem::HostStorageRoot::Open(
+      metadata_path, false, error,
+      geometry.capacity + filesystem::kHostStorageReserve);
+  REQUIRE(raw);
+  auto metadata = raw->ProtectFlat(error);
+  REQUIRE(metadata);
+  const auto result = filesystem::MediaReferenceStore::Save(
+      *metadata, *recovery, "pictures", 8, "Pictures", R"(\Device\Mass8)",
+      *selection);
+  CHECK(result.error == std::errc::no_space_on_device);
+  CHECK_FALSE(result.published);
+  CHECK(std::filesystem::is_empty(metadata_path));
+  CHECK(std::filesystem::file_size(scratch.root / "input/image") == 11);
 }
 TEST_CASE("Media reference writes never grant publication to other private roles or raw paths",
           "[content][storage][selected_media][persistence]") {
@@ -2142,3 +2178,245 @@ TEST_CASE("Source generation admission joins real registry withdrawal and bound 
   REQUIRE(fs.UnregisterSymbolicLink(*fresh_alias));REQUIRE(fs.UnregisterDevice(source.guest_volume_root));
 }
 }  // namespace xe::kernel::xam::test
+
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+namespace xe::kernel::xam::test {
+TEST_CASE("A copied Ready media tree mounts read-only and drains exact readers",
+          "[kernel][storage][selected_media][managed_media_registry]") {
+  constexpr std::string_view kId = "abcdef0123456789abcdef0123456789";
+  constexpr std::string_view kCopied = "native copied bytes";
+  constexpr uint64_t kGeneration = 17;
+  Scratch scratch;
+  const auto data_path = scratch.root / "data";
+  const auto ordinary = scratch.root / "original";
+  const auto relative = std::filesystem::path("Pictures/Trips/frame.jpg");
+  REQUIRE(std::filesystem::create_directory(data_path));
+  REQUIRE(
+      std::filesystem::create_directories((ordinary / relative).parent_path()));
+  std::ofstream(ordinary / relative, std::ios::binary) << kCopied;
+  std::ofstream(ordinary / "untouched", std::ios::binary)
+      << "untouched original";
+
+  std::error_code error;
+  auto data = filesystem::HostStorageRoot::Open(data_path, false, error);
+  REQUIRE(data);
+  auto catalog = filesystem::MediaReferenceStore::OpenMetadata(data);
+  INFO(catalog->error().message());
+  REQUIRE_FALSE(catalog->error());
+  REQUIRE(catalog->root());
+  std::shared_ptr<const filesystem::SnapshotRecoveryOwner> recovery =
+      filesystem::SnapshotRecoveryOwner::Open(data);
+  INFO(recovery->error().message());
+  REQUIRE_FALSE(recovery->error());
+  auto owner =
+      filesystem::ManagedMediaCopyOwner::Open(data, catalog, recovery, error);
+  INFO(error.message());
+  REQUIRE(owner);
+  auto registration = owner->RetainRegistration();
+  REQUIRE(registration);
+  const auto original =
+      filesystem::HostStorageRoot::Open(ordinary, true, error);
+  REQUIRE(original);
+  auto original_selection =
+      filesystem::MediaSelection::CaptureFolder(original, error);
+  REQUIRE(original_selection);
+  auto reader = filesystem::MediaCopySource::Capture(original_selection, error);
+  REQUIRE(reader);
+  const filesystem::ManagedMediaCopyOwner::ImportRequest request{
+      std::string(kId), "Copied pictures", 7, 4,
+      filesystem::managed_media_copy::InputKind::kFolder};
+  const auto copied = owner->Import(request, *reader);
+  INFO(copied.error.message());
+  REQUIRE_FALSE(copied.error);
+  REQUIRE(copied.ready);
+  REQUIRE(copied.payload_published);
+  reader.reset();
+  original_selection.reset();
+  std::ofstream(ordinary / relative, std::ios::binary | std::ios::trunc)
+      << "later original data";
+
+  const auto leaf = filesystem::MediaReferenceStore::Leaf(kId);
+  const auto load = [&]() {
+    return catalog->root()->CaptureSnapshot(
+        leaf, filesystem::managed_media_copy::kMaximumWireBytes, error, true);
+  };
+  const auto read_row = [&](const filesystem::HostStorageSnapshotToken& token) {
+    return filesystem::MediaReferenceStore::DecodeCatalogRecord(leaf,
+                                                                token.bytes());
+  };
+  const auto snapshot = load();
+  REQUIRE(snapshot);
+  REQUIRE(snapshot->exists());
+  const auto row = read_row(*snapshot);
+  REQUIRE(row);
+  const auto* ready =
+      std::get_if<filesystem::managed_media_copy::Record>(&*row);
+  REQUIRE(ready);
+  REQUIRE(ready->phase == filesystem::managed_media_copy::Phase::kReady);
+  auto selected = owner->OpenReadySelection(*ready, error);
+  INFO(error.message());
+  REQUIRE(selected);
+  auto selected_root = selected->CaptureFolderRoot(error);
+  REQUIRE(selected_root);
+  CHECK(selected_root->read_only());
+  const auto payload = selected_root->path();
+  selected_root.reset();
+  owner.reset();
+
+  const ContentSource source{
+      .id = ready->id,
+      .device_id = ready->device_id,
+      .device_type = DeviceType::USBMASS,
+      .kind = ContentSourceKind::kSelectedMedia,
+      .name = xe::to_utf16(ready->name),
+      .read_only = true,
+      .guest_volume_root = "\\Device\\Mass" + std::to_string(ready->mass_slot)};
+  vfs::VirtualFileSystem fs;
+  ContentSourceRegistry registry;
+  std::shared_ptr<const SelectedMediaPublication> publication;
+  REQUIRE(registry.RegisterSelectedMedia(source, selected, kGeneration, fs,
+                                         &publication));
+  REQUIRE(publication);
+  CHECK(registry.SelectedMediaAvailable(source.id, publication));
+  auto before = registry.Source(source.id);
+  REQUIRE(before);
+  REQUIRE(before->available);
+  CHECK(registry.OwnsSelectedMedia(*before, publication));
+  CHECK(before->source.kind == ContentSourceKind::kSelectedMedia);
+  CHECK(before->source.device_id == 7);
+  CHECK(before->source.guest_volume_root == R"(\Device\Mass4)");
+  CHECK(before->source.root == payload);
+  CHECK_FALSE(before->profile_writable);
+  CHECK_FALSE(before->format_eligible);
+  CHECK_FALSE(before->managed_format_proof);
+  CHECK(before->free_bytes == 0);
+  CHECK_FALSE(registry.WritableSource(source.device_id));
+  CHECK_FALSE(registry.Resolve(*before, "Pictures/Trips/frame.jpg", false));
+  auto actual_device = fs.AcquireDevice(source.guest_volume_root);
+  REQUIRE(actual_device);
+  CHECK(actual_device->is_read_only());
+  const auto volume = actual_device->storage_volume();
+  REQUIRE(volume);
+  CHECK(volume == registry.CaptureStorageVolume(*before));
+  CHECK(volume->source_id() == source.id);
+  CHECK(volume->generation() == kGeneration);
+  CHECK(volume->type() == DeviceType::USBMASS);
+  CHECK(volume->device_id() == source.device_id);
+  CHECK(volume->origin() ==
+        filesystem::ConsoleStorageVolume::Origin::kRegisteredSource);
+  CHECK_FALSE(fs.AcquireDevice(R"(\Device\Mass7)"));
+
+  const auto guest_file =
+      source.guest_volume_root + R"(\Pictures\Trips\frame.jpg)";
+  const auto destroy = [](vfs::File* file) {
+    if (file) {
+      file->Destroy();
+    }
+  };
+  vfs::FileAction action{};
+  vfs::File* raw_reader = nullptr;
+  const auto read_status = fs.OpenFile(
+      nullptr, guest_file, vfs::FileDisposition::kOpen,
+      vfs::FileAccess::kFileReadData, false, true, &raw_reader, &action);
+  std::unique_ptr<vfs::File, decltype(destroy)> tracked(raw_reader, destroy);
+  REQUIRE(read_status == X_STATUS_SUCCESS);
+  REQUIRE(tracked);
+  std::array<uint8_t, kCopied.size()> copied_bytes{};
+  size_t count = 0;
+  REQUIRE(tracked->ReadSync(copied_bytes, 0, &count) == X_STATUS_SUCCESS);
+  REQUIRE(count == kCopied.size());
+  CHECK(std::string(copied_bytes.begin(), copied_bytes.end()) == kCopied);
+  const std::array<uint8_t, 3> replacement{'b', 'a', 'd'};
+  REQUIRE(tracked->WriteSync(replacement, 0, &count) == X_STATUS_ACCESS_DENIED);
+  CHECK(count == 0);
+  vfs::File* raw_writer = nullptr;
+  const auto write_status = fs.OpenFile(
+      nullptr, guest_file, vfs::FileDisposition::kOpen,
+      vfs::FileAccess::kGenericWrite, false, true, &raw_writer, &action);
+  const std::unique_ptr<vfs::File, decltype(destroy)> writer(raw_writer,
+                                                             destroy);
+  CHECK(write_status == X_STATUS_ACCESS_DENIED);
+  REQUIRE_FALSE(writer);
+  CHECK_FALSE(fs.ResolvePath(source.guest_volume_root + R"(\..\owner.v1)"));
+
+  std::shared_ptr<SelectedMediaUse> native_use;
+  bool file_only = false;
+  SECTION(
+      "an exact selected-source use blocks forgetting without any VFS File") {
+    tracked.reset();
+    REQUIRE_FALSE(actual_device->has_open_files());
+    native_use = registry.CaptureSelectedMediaUse(*before);
+    REQUIRE(native_use);
+    CHECK(native_use->current());
+  }
+  SECTION(
+      "an actual VFS File blocks forgetting without any selected-source use") {
+    file_only = true;
+    REQUIRE_FALSE(native_use);
+    REQUIRE(actual_device->has_open_files());
+  }
+  REQUIRE(registry.WithdrawSelectedMedia(source.id, kGeneration, publication));
+  CHECK_FALSE(volume->available_cached());
+  CHECK_FALSE(registry.SelectedMediaAvailable(source.id, publication));
+  CHECK_FALSE(registry.CaptureSelectedMediaUse(*before));
+  if (native_use) {
+    CHECK_FALSE(native_use->current());
+  }
+  REQUIRE_FALSE(
+      registry.ForgetSelectedMedia(source.id, kGeneration, fs, publication));
+  CHECK(actual_device->namespace_closing_cached() == file_only);
+  CHECK(fs.AcquireDevice(source.guest_volume_root) == actual_device);
+  CHECK_FALSE(fs.ResolvePath(guest_file));
+  before.reset();
+  selected.reset();
+
+  owner =
+      filesystem::ManagedMediaCopyOwner::Open(data, catalog, recovery, error);
+  INFO(error.message());
+  REQUIRE(owner);
+  const auto blocked = owner->Remove(source.id);
+  CHECK(blocked.error == std::errc::device_or_resource_busy);
+  CHECK_FALSE(blocked.payload_removed);
+  REQUIRE(std::filesystem::exists(payload / relative));
+  std::ifstream retained(payload / relative, std::ios::binary);
+  const std::string retained_bytes((std::istreambuf_iterator<char>(retained)),
+                                   {});
+  CHECK(retained_bytes == kCopied);
+  retained.close();
+  const auto pending_snapshot = load();
+  REQUIRE(pending_snapshot);
+  REQUIRE(pending_snapshot->exists());
+  const auto pending_row = read_row(*pending_snapshot);
+  REQUIRE(pending_row);
+  const auto* pending =
+      std::get_if<filesystem::managed_media_copy::Record>(&*pending_row);
+  REQUIRE(pending);
+  CHECK(pending->phase ==
+        filesystem::managed_media_copy::Phase::kRemovalPending);
+  CHECK(pending->tree_inode == ready->tree_inode);
+  CHECK_FALSE(owner->OpenReadySelection(*ready, error));
+  CHECK(error == std::errc::state_not_recoverable);
+
+  native_use.reset();
+  tracked.reset();
+  REQUIRE(
+      registry.ForgetSelectedMedia(source.id, kGeneration, fs, publication));
+  CHECK_FALSE(registry.Source(source.id));
+  CHECK_FALSE(fs.AcquireDevice(source.guest_volume_root));
+  actual_device.reset();
+  const auto removed = owner->Recover(source.id);
+  INFO(removed.error.message());
+  REQUIRE_FALSE(removed.error);
+  CHECK(removed.payload_removed);
+  CHECK_FALSE(std::filesystem::exists(payload));
+  const auto absent = load();
+  REQUIRE(absent);
+  CHECK_FALSE(absent->exists());
+  std::ifstream preserved(ordinary / relative, std::ios::binary);
+  const std::string preserved_bytes((std::istreambuf_iterator<char>(preserved)),
+                                    {});
+  CHECK(preserved_bytes == "later original data");
+  CHECK(std::filesystem::file_size(ordinary / "untouched") == 18);
+}
+}  // namespace xe::kernel::xam::test
+#endif

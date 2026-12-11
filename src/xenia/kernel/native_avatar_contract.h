@@ -117,6 +117,7 @@ struct NativeAvatarRequestEntry {
   std::shared_ptr<Request> request;
   uint64_t request_serial = 0, invocation = 0;
   Kind kind{};
+  bool rejected_before_body = false;
   bool Matches(Kind actual) const noexcept {
     return request && request_serial && invocation && actual != Kind{} &&
         kind == actual && request->serial == request_serial;
@@ -174,6 +175,33 @@ std::optional<NativeAvatarAnimationBuffers> CaptureNativeAvatarAnimationBuffers(
 enum class NativeAvatarAnimationEdge { kWorkerJob, kJobCore, kCoreWriter };
 bool MatchesNativeAvatarAnimationEdge(NativeAvatarAnimationEdge,uint32_t parent_sp,
                                      uint32_t child_sp,uint32_t child_lr) noexcept;
+
+// 17559 5F3/5F5 use a writable big-endian in/out byte count and a
+// caller-owned buffer. Both native workers consume the same wire packet.
+struct NativeAvatarAssetReadProfile {
+  NativeSystemUiPublicCall call;
+  uint32_t descriptor;
+  uint32_t worker;
+};
+const NativeAvatarAssetReadProfile* NativeAvatarAssetRead(
+    NativeSystemUiPublicCall call) noexcept;
+
+struct NativeAvatarAssetReadBuffers {
+  uint32_t size_address;
+  uint32_t capacity;
+  uint32_t data_address;
+};
+std::optional<NativeAvatarAssetReadBuffers> CaptureNativeAvatarAssetReadBuffers(
+    uint32_t size_address, uint32_t capacity, uint32_t data_address) noexcept;
+bool MatchesNativeAvatarAssetReadPacket(
+    std::span<const uint8_t> packet, std::span<const uint8_t, 16> asset_id,
+    uint32_t flags, const NativeAvatarAssetReadBuffers& buffers) noexcept;
+
+enum class NativeAvatarAssetReadEdge { kQueued, kInline };
+bool MatchesNativeAvatarAssetReadWorkerEdge(NativeAvatarAssetReadEdge edge,
+                                            uint32_t parent_sp,
+                                            uint32_t worker_sp,
+                                            uint32_t worker_lr) noexcept;
 
 enum class NativeAvatarPlanFamily { kAbsent, kComplete, kInvalid };
 NativeAvatarPlanFamily CheckNativeAvatarPlanFamily(

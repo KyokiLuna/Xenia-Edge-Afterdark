@@ -1647,8 +1647,17 @@ std::shared_ptr<SelectedMediaUse> ContentSourceRegistry::CaptureSelectedMediaUse
 }
 
 std::shared_ptr<SelectedMediaUse> ContentSourceRegistry::CaptureSelectedMediaUse(
-    const std::shared_ptr<const SelectedMediaSourceProof>& proof,std::error_code& error) const {
+    const std::shared_ptr<const SelectedMediaSourceProof>& proof,
+    std::error_code& error, vfs::FileOpenContext* open_context) const {
   error.clear();
+  if (open_context && global_critical_region::is_held_by_current_thread()) {
+    error = std::make_error_code(std::errc::operation_would_block);
+    return {};
+  }
+  if (open_context && open_context->managed_authority) {
+    error = std::make_error_code(std::errc::permission_denied);
+    return {};
+  }
   if(!proof || !proof->SourceCurrentCached()) {
     error=std::make_error_code(std::errc::no_such_device);return {};
   }
@@ -1656,6 +1665,8 @@ std::shared_ptr<SelectedMediaUse> ContentSourceRegistry::CaptureSelectedMediaUse
   // owns no count; admitted token destruction decrements the same atom only.
   auto result=std::shared_ptr<SelectedMediaUse>(new SelectedMediaUse(
       std::make_unique<SelectedMediaUse::Impl>()));
+  // A refusal can release this reference only outside the registry lock.
+  std::shared_ptr<vfs::Device> device;
   {
     std::unique_lock lock(state_->mutex,std::try_to_lock);
     if(!lock.owns_lock()) {error=std::make_error_code(std::errc::operation_would_block);return {};}
@@ -1670,8 +1681,33 @@ std::shared_ptr<SelectedMediaUse> ContentSourceRegistry::CaptureSelectedMediaUse
         cap->second.media_uses->load()==SIZE_MAX || !proof->SourceCurrentCached()) {
       error=std::make_error_code(std::errc::no_such_device);return {};
     }
+    if (open_context) {
+      device = cap->second.media_device.lock();
+      if (!device || proof->device_.owner_before(device) ||
+          device.owner_before(proof->device_) ||
+          device->mount_path() != proof->guest_volume_root_ ||
+          !device->is_read_only() || !device->requires_strict_read_only_open()) {
+        error = std::make_error_code(std::errc::no_such_device);
+        return {};
+      }
+      const auto& prior = open_context->expected_device;
+      if (prior && (prior != device || prior.owner_before(device) ||
+                    device.owner_before(prior))) {
+        error = std::make_error_code(std::errc::permission_denied);
+        return {};
+      }
+    }
     cap->second.media_uses->fetch_add(1,std::memory_order_acq_rel);
     result->impl_->uses=cap->second.media_uses;result->impl_->accepting=cap->second.media_accepting;
+  }
+  if (open_context) {
+    if (!result->current() || device->namespace_retiring()) {
+      error = std::make_error_code(std::errc::no_such_device);
+      return {};
+    }
+    // Actual OpenFile rechecks the exact registered device and current
+    // namespace inside its lock, including withdrawal after this capture.
+    open_context->expected_device = std::move(device);
   }
   return result;
 }

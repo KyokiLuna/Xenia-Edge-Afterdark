@@ -95,6 +95,19 @@ std::string TitleResourceMetadata::Name(uint32_t language) const {
   return found == names.end() ? std::string() : found->second;
 }
 
+bool IsTitleIconPng(std::span<const uint8_t> icon) {
+  constexpr uint8_t kPng[] = {137, 80, 78, 71, 13, 10, 26, 10};
+  if (icon.size() < 33 || icon.size() > 4 * 1024 * 1024 ||
+      !std::equal(std::begin(kPng), std::end(kPng), icon.begin())) {
+    return false;
+  }
+  const auto u32 = XdbfTableView::U32;
+  const uint32_t width = u32(icon.data() + 16);
+  const uint32_t height = u32(icon.data() + 20);
+  return u32(icon.data() + 12) == 0x49484452 && width && width <= 1024 &&
+         height && height <= 1024;
+}
+
 std::optional<TitleResourceMetadata> ExtractTitleResourceMetadata(
     std::span<const uint8_t> xdbf) {
   using namespace kernel::xam;
@@ -161,15 +174,9 @@ std::optional<TitleResourceMetadata> ExtractTitleResourceMetadata(
     }
   }
   if (const auto icon =
-          table->Find(uint16_t(SpaSection::kImage), kXdbfIdTitle)) {
-    constexpr uint8_t kPng[] = {137, 80, 78, 71, 13, 10, 26, 10};
-    if (icon->size() <= 4 * 1024 * 1024 && icon->size() >= 33 &&
-        std::equal(std::begin(kPng), std::end(kPng), icon->begin()) &&
-        u32(icon->data() + 12) == 0x49484452 && u32(icon->data() + 16) > 0 &&
-        u32(icon->data() + 16) <= 1024 && u32(icon->data() + 20) > 0 &&
-        u32(icon->data() + 20) <= 1024) {
-      result.icon_png.assign(icon->begin(), icon->end());
-    }
+          table->Find(uint16_t(SpaSection::kImage), kXdbfIdTitle);
+      icon && IsTitleIconPng(*icon)) {
+    result.icon_png.assign(icon->begin(), icon->end());
   }
   return result;
 }

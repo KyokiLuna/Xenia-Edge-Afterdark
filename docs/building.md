@@ -136,7 +136,7 @@ You will also need some development libraries. To get them on an Ubuntu system:
 
 ```sh
 sudo apt-get install build-essential mesa-vulkan-drivers libc++-dev libc++abi-dev liblz4-dev libvulkan-dev libx11-xcb-dev clang-21 llvm-21 ninja-build libfontconfig1-dev \
-  libasound2-dev libpulse-dev libudev-dev libdbus-1-dev \
+  libasound2-dev libpulse-dev libudev-dev libdbus-1-dev libcurl4-openssl-dev \
   libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxss-dev libxkbcommon-dev libxfixes-dev
 ```
 
@@ -219,3 +219,9 @@ Output lands in `build-arm64/` or `build-x64/` respectively while host native en
 ## Running
 
 To make life easier you can set the program startup arguments in your IDE to something like `--log_file=stdout /path/to/Default.xex` to log to console rather than a file and start up the emulator right away.
+
+On Linux and macOS, **Tools → Download Console Updates** offers the Optional
+Media Update, XNA Launcher 4.0 Update and XNA Creators Club TU2. These on-demand
+downloads use pinned Digiex archives and pass the verified package through
+the same managed HDD import as **Install Content**. Close the running title
+before downloading an update or installing a local package.

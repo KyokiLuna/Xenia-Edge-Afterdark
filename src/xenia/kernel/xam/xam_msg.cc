@@ -134,6 +134,10 @@ DECLARE_XAM_EXPORT1(XMsgStartIORequest, kNone, kImplemented);
 
 dword_result_t XMsgCancelIORequest_entry(
     pointer_t<XAM_OVERLAPPED> overlapped_ptr, dword_t wait) {
+  if constexpr (NativeXmsgProvenance::kDashTitleReadOwnsRetirement) {
+    NativeMediaService::CheckFallbackCancel(kernel_state(),
+                                            overlapped_ptr.guest_address());
+  }
   if (const auto managed = NativeManagedFormatFrontdoor::TryCancel(
           kernel_state(),
           std::array<uint64_t, 2>{overlapped_ptr.guest_address(), wait})) {

@@ -124,6 +124,8 @@ class NativeStorageProcessingProtocol {
       uint32_t path_pointer, uint32_t transition, uint32_t type,
       uint32_t native_id, std::string_view current_path);
   std::optional<NativeStorageProcessingFrame> Pending(uint32_t thread) const;
+  uint64_t PendingUsbInsertion(uint32_t thread, uint32_t pcr,
+                               std::string_view path) const;
   void Stop();
   // Native removal uses a prefix match. Broad overlap refusal is intentional.
   static bool PathsOverlap(std::string_view, std::string_view);

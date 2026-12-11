@@ -49,6 +49,8 @@ superiority.
 
 Each finished gate still requires a fresh upstream review and a final recorded
 snapshot under the [gate release policy](17559-gate-releases.md).
+The [December 3 HDD gate review](17559-upstream-review-20261203.md) records the
+latest interim decisions on storage metadata, Live, and CPU/GPU changes.
 
 ## Media: restore the console's player
 

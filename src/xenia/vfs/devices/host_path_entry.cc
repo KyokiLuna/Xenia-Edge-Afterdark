@@ -8,6 +8,9 @@
  */
 
 #include "xenia/vfs/devices/host_path_entry.h"
+#include "xenia/base/retained_file_metadata.h"
+#include "xenia/vfs/file.h"
+#include <limits>
 
 #include <algorithm>
 #include <utility>
@@ -23,6 +26,10 @@
 #include "xenia/vfs/devices/host_path_file.h"
 #include "xenia/vfs/host_storage_errors.h"
 #include "xenia/vfs/managed_file_service.h"
+
+#if XE_PLATFORM_WIN32
+#include "xenia/base/platform_win.h"
+#endif
 
 namespace xe {
 namespace vfs {
@@ -43,6 +50,16 @@ HostPathEntry::HostPathEntry(Device* device, Entry* parent,
                              const std::filesystem::path& host_path)
     : Entry(device, parent, path), host_path_(host_path) {}
 
+std::shared_ptr<const HostPathEntry::CheckpointCoordinate>
+HostPathEntry::RetainCheckpointCoordinate() {
+  auto lock = global_critical_region::AcquireDirect();
+  if (!checkpoint_coordinate_) {
+    checkpoint_coordinate_ = std::make_shared<CheckpointCoordinate>(
+        CheckpointCoordinate{host_path_});
+  }
+  return checkpoint_coordinate_;
+}
+
 HostPathEntry::~HostPathEntry() {
   if (overwrite_handle_ && !overwrite_opened_) {
     AbortOverwrite();
@@ -58,9 +75,23 @@ bool HostPathEntry::has_open_files() const {
          });
 }
 
+bool HostPathEntry::IsDetachedCanonicalEntry() const {
+  if (!canonical_view_) return false;
+  const auto* device = static_cast<const HostPathDevice*>(device_);
+  if (device->canonical_namespace_->retired.empty()) return false;
+  const Entry* root = this;
+  while (root->parent()) root = root->parent();
+  return root != device->root_entry_.get();
+}
+
 void HostPathEntry::ReleaseFile() {
+  std::unique_ptr<Entry> retired_tree;
   auto global_lock = global_critical_region_.Acquire();
   if (open_files_.fetch_sub(1) != 1) {
+    return;
+  }
+  if (canonical_view_) {
+    retired_tree = static_cast<HostPathDevice*>(device_)->ReleaseClosedCanonicalTree(*this);
     return;
   }
   if (delete_on_close() && parent()) {
@@ -90,7 +121,8 @@ bool HostPathEntry::Overwrite() {
 }
 InPlaceOverwriteResult HostPathEntry::OverwriteInPlace() {
   auto global_lock = global_critical_region_.Acquire();
-  if (is_read_only() || device_->ProtectsManagedFile(host_path_)) {
+  if (is_read_only() || static_cast<HostPathDevice*>(device_)->canonical_metadata_mount() ||
+      device_->ProtectsManagedFile(host_path_)) {
     return {true, X_STATUS_ACCESS_DENIED};
   }
   if (attributes_ & kFileAttributeDirectory) {
@@ -201,7 +233,8 @@ std::error_code HostPathEntry::ReconcileOverwriteEof(
   }
   return overwrite_metadata_error_;
 }
-std::error_code HostPathEntry::CompleteOverwrite(filesystem::FileHandle& file) {
+std::error_code HostPathEntry::CompleteOverwrite(filesystem::FileHandle &file,
+                                                 bool *mutation_entered) {
   if (!overwrite_opened_ || !overwrite_lease_ ||
       file.storage_lease() != overwrite_lease_) {
     return std::make_error_code(std::errc::operation_not_supported);
@@ -215,6 +248,9 @@ std::error_code HostPathEntry::CompleteOverwrite(filesystem::FileHandle& file) {
   std::error_code error;
   if (overwrite_tail_retained_) {
     const size_t logical_length = size_;
+    if (mutation_entered) {
+      *mutation_entered = true;
+    }
     const auto result = file.FlushLengthResult(logical_length);
     if (result.published_length &&
         *result.published_length == logical_length) {
@@ -229,6 +265,9 @@ std::error_code HostPathEntry::CompleteOverwrite(filesystem::FileHandle& file) {
   } else {
     // Physical EOF already follows the owned logical EOF. Retry durability
     // without trimming to any prior committed length.
+    if (mutation_entered) {
+      *mutation_entered = true;
+    }
     error = file.FlushResult();
   }
   overwrite_durability_pending_ = bool(error);
@@ -306,7 +345,7 @@ HostPathEntry* HostPathEntry::Create(Device* device, Entry* parent,
 X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
   if (device_->ProtectsManagedFile(host_path_)) { return X_STATUS_ACCESS_DENIED; }
   auto global_lock = global_critical_region_.Acquire();
-  if (device_->namespace_retiring()) {
+  if (device_->namespace_retiring() || IsDetachedCanonicalEntry()) {
     // An already-open writer may finish while ordinary close is busy. A new
     // direct Entry open cannot bypass the same namespace closure, or consume
     // that writer's retained overwrite reservation as a refusal side effect.
@@ -316,6 +355,9 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
     AbortOverwrite();
     return X_STATUS_INVALID_PARAMETER;
   }
+  if(static_cast<HostPathDevice*>(device_)->canonical_metadata_mount() &&
+      (desired_access&(FileAccess::kGenericWrite|FileAccess::kGenericAll|
+          FileAccess::kFileWriteData|FileAccess::kFileAppendData)))return X_STATUS_ACCESS_DENIED;
   if (is_read_only() && (desired_access & (FileAccess::kFileWriteData |
                                            FileAccess::kFileAppendData))) {
     XELOGE("Attempting to open file for write access on read-only device");
@@ -324,7 +366,8 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
   }
   // FATX sets times through any handle, even one opened only to read.
   uint32_t host_access = desired_access & ~FileAccess::kFileWriteAttributes;
-  if (!is_read_only()) {
+  if (!is_read_only() &&
+      !static_cast<HostPathDevice*>(device_)->canonical_metadata_mount()) {
     host_access |= FileAccess::kFileWriteAttributes;
   }
   std::error_code error;
@@ -348,8 +391,12 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
     file_handle = std::move(overwrite_handle_);
     overwrite_opened_ = true;
   } else {
-    file_handle = storage->OpenFile(
-        RelativeStoragePath(host_path_, storage->path()), host_access, error);
+    const auto relative = RelativeStoragePath(host_path_, storage->path());
+    if (canonical_view_ && !(attributes_ & kFileAttributeDirectory)) {
+      file_handle = storage->OpenRetainedSnapshotReader(relative, host_access, error);
+    } else {
+      file_handle = storage->OpenFile(relative, host_access, error);
+    }
   }
 #endif
   if (!file_handle) {
@@ -363,7 +410,7 @@ X_STATUS HostPathEntry::Open(uint32_t desired_access, File** out_file) {
 std::unique_ptr<MappedMemory> HostPathEntry::OpenMapped(MappedMemory::Mode mode,
                                                         size_t offset,
                                                         size_t length) {
-  if (device_->ProtectsManagedFile(host_path_)) { return nullptr; }
+  if (!can_map() || device_->ProtectsManagedFile(host_path_)) { return nullptr; }
   if (mode != MappedMemory::Mode::kRead && is_read_only()) {
     return nullptr;
   }
@@ -385,6 +432,7 @@ std::unique_ptr<MappedMemory> HostPathEntry::OpenMapped(MappedMemory::Mode mode,
 
 std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(
     const std::string_view name, uint32_t attributes) {
+  if(!allows_namespace_mutation())return {};
   auto full_path = host_path_ / xe::to_path(name);
   // Direct Entry creation has no Account transaction authority, even when
   // this mounted device owns the underlying namespace reservation.
@@ -419,6 +467,7 @@ std::unique_ptr<Entry> HostPathEntry::CreateEntryInternal(
 }
 
 bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
+  if(!allows_namespace_mutation())return false;
   auto full_path = host_path_ / xe::to_path(entry->name());
   if (device_->ProtectsManagedFile(full_path, true)) { return false; }
 #if !XE_PLATFORM_WIN32
@@ -451,8 +500,11 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
 }
 
 X_STATUS HostPathEntry::RenameEntryInternal(
-    Entry* new_parent, const std::string_view name,
-    std::shared_ptr<const filesystem::HostStorageFileLease> permitted) {
+    Entry *new_parent, const std::string_view name, bool replace_existing,
+    std::shared_ptr<const filesystem::HostStorageFileLease> permitted,
+    bool *mutation_entered) {
+  if(!allows_namespace_mutation() || !new_parent || !new_parent->allows_namespace_mutation())
+    return X_STATUS_ACCESS_DENIED;
   const std::filesystem::path new_host_path =
       static_cast<HostPathEntry*>(new_parent)->host_path_ / xe::to_path(name);
   if (device_->ProtectsManagedFile(host_path_, true) ||
@@ -481,18 +533,41 @@ X_STATUS HostPathEntry::RenameEntryInternal(
   if (!prepare(prepare, this)) {
     return X_STATUS_INVALID_PARAMETER;
   }
+  // Allocate/copy every retained coordinate BEFORE the actual host rename.
+  // The post-effect metadata publication below is nonthrowing path swaps.
+  std::vector<std::filesystem::path> checkpoint_paths;
+  checkpoint_paths.reserve(host_paths.size());
+  for (const auto& [entry, path] : host_paths) {
+    checkpoint_paths.push_back(
+        entry->checkpoint_coordinate_ ? path : std::filesystem::path{});
+  }
 
   std::error_code ec;
 #if XE_PLATFORM_WIN32
   if (is_read_only() || new_parent->is_read_only()) {
     return X_STATUS_ACCESS_DENIED;
   }
-  std::filesystem::rename(host_path_, new_host_path, ec);
+  if (mutation_entered) {
+    *mutation_entered = true;
+  }
+  const DWORD flags = replace_existing ? MOVEFILE_REPLACE_EXISTING : 0;
+  if (!MoveFileExW(host_path_.c_str(), new_host_path.c_str(), flags)) {
+    const DWORD native_error = GetLastError();
+    if (!replace_existing &&
+        (native_error == ERROR_ALREADY_EXISTS || native_error == ERROR_FILE_EXISTS)) {
+      if (mutation_entered) { *mutation_entered = false; }
+      ec = std::make_error_code(std::errc::file_exists);
+    } else {
+      ec = {static_cast<int>(native_error), std::system_category()};
+    }
+  }
 #else
   const auto& storage = static_cast<HostPathDevice*>(device_)->storage();
   ec = storage->Rename(host_path_.lexically_relative(storage->path()),
-                       new_host_path.lexically_relative(storage->path()), true,
-                       std::move(permitted));
+                       new_host_path.lexically_relative(storage->path()),
+                       replace_existing, std::move(permitted), mutation_entered,
+                       filesystem::HostStorageRoot::RenameDestinationPolicy::
+                           kGuestAsciiFolded);
 #endif
   if (ec) {
     XELOGE("RenameEntryInternal: Failed to rename '{}' to '{}': {}",
@@ -500,13 +575,36 @@ X_STATUS HostPathEntry::RenameEntryInternal(
            xe::strip_pii(xe::path_to_utf8(new_host_path)), ec.message());
     return HostStorageError(ec);
   }
-  for (auto& [entry, path] : host_paths) {
+  for (size_t i = 0; i < host_paths.size(); ++i) {
+    auto& [entry, path] = host_paths[i];
     entry->host_path_.swap(path);
+    if (entry->checkpoint_coordinate_) {
+      entry->checkpoint_coordinate_->path.swap(checkpoint_paths[i]);
+    }
   }
   return X_STATUS_SUCCESS;
 }
 
-void HostPathEntry::RefreshNamespaceMetadata() { ApplyManagedNamespaceView(); }
+bool HostPathEntry::can_map() const {
+  return !static_cast<const HostPathDevice*>(device_)->canonical_metadata_mount();
+}
+bool HostPathEntry::allows_namespace_mutation() const {
+  return !static_cast<const HostPathDevice*>(device_)->canonical_metadata_mount();
+}
+void HostPathEntry::ApplyCanonicalInformation(std::shared_ptr<const StfsCanonicalMetadataView> view,
+    const File::Information& information) noexcept {
+  canonical_view_=std::move(view);canonical_information_=information;
+  attributes_=information.attributes;size_=size_t(information.end_of_file);
+  allocation_size_=size_t(information.allocation_size);
+  create_timestamp_=information.create_timestamp;access_timestamp_=information.access_timestamp;
+  write_timestamp_=information.write_timestamp;
+}
+void HostPathEntry::RefreshNamespaceMetadata() {
+  if(managed_namespace_view_){ApplyManagedNamespaceView();return;}
+  // Commit already decoded/installed these immutable facts in the SAME tree
+  // interval. No stat, time conversion, full census or payload hash occurs.
+  if(canonical_view_)ApplyCanonicalInformation(canonical_view_,canonical_information_);
+}
 void HostPathEntry::ApplyManagedNamespaceView() {
   if (!managed_namespace_view_) return;
   const auto value=managed_namespace_view_->Snapshot();
@@ -518,8 +616,25 @@ void HostPathEntry::ApplyManagedNamespaceView() {
   create_timestamp_=value->create_timestamp;access_timestamp_=value->access_timestamp;
   write_timestamp_=value->write_timestamp;
 }
+X_STATUS HostPathEntry::PublishRetainedFileMetadata(const filesystem::RetainedFileMetadata& actual) {
+  if(actual.size>std::numeric_limits<size_t>::max())return X_STATUS(0xC0000095);
+  uint64_t allocation=0;
+  const auto status=RoundFileAllocationSize(actual.allocated_bytes,
+      uint64_t(sectors_per_allocation_unit())*device()->bytes_per_sector(),&allocation);
+  if(XFAILED(status))return status;
+  if(allocation>std::numeric_limits<size_t>::max())return X_STATUS(0xC0000095);
+  auto global_lock=global_critical_region_.Acquire();
+  access_timestamp_=actual.access_timestamp;write_timestamp_=actual.write_timestamp;
+  // This exact retained Entry, its logical overwrite and fixed-package view
+  // survive rename/open lifetime. Never stat its possibly replaced pathname.
+  if(!(attributes_&kFileAttributeDirectory) && !reported_size_fixed_ && !overwritten_) {
+    size_=size_t(actual.size);allocation_size_=size_t(allocation);
+  }
+  return X_STATUS_SUCCESS;
+}
 void HostPathEntry::update() {
   if (managed_namespace_view_) { ApplyManagedNamespaceView(); return; }
+  if(canonical_view_){RefreshNamespaceMetadata();return;}
   if (device_->ProtectsManagedFile(host_path_)) { return; }
   auto file_info = xe::filesystem::GetInfo(host_path_);
   if (!file_info) {
@@ -543,6 +658,7 @@ bool HostPathEntry::SetTimes(xe::filesystem::FileHandle& file_handle,
                              uint64_t create_timestamp,
                              uint64_t access_timestamp,
                              uint64_t write_timestamp) {
+  if (static_cast<HostPathDevice*>(device_)->canonical_metadata_mount())return false;
   if (device_->is_read_only()) {
     XELOGW("{}: Tried to set the times of read-only file {}", __func__, name_);
     return false;

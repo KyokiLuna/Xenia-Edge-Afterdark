@@ -15,14 +15,16 @@ namespace xe::kernel::internal {
 // guest work, changes mappings/watches, or grants object/allocation authority.
 // Caller-visible bytes may differ until a real provider synchronizes them.
 // This is not an atomic snapshot across concurrent guest writers.
-// Failure preserves output. At most256 bytes; complete metadata admission
-// precedes any source read. Native callers may already hold recursive GCRC.
+// Failure preserves output. Complete range admission precedes any source
+// read. The default is for small wait records. Larger native records must
+// supply their ABI size explicitly. Callers may already hold recursive GCRC.
+template <uint32_t MaxBytes = 256>
 inline bool ReadNativeWaitSnapshot(Memory& memory, uint32_t address,
                                    std::span<uint8_t> output) {
   if (output.empty()) {
     return true;
   }
-  if (!address || output.size() > 256 ||
+  if (!address || output.size() > MaxBytes ||
       uint64_t(address) + output.size() > UINT64_C(0x100000000)) {
     return false;
   }
@@ -48,7 +50,7 @@ inline bool ReadNativeWaitSnapshot(Memory& memory, uint32_t address,
       return false;
     }
   }
-  std::array<uint8_t, 256> owned;
+  std::array<uint8_t, MaxBytes> owned;
   std::memcpy(owned.data(), memory.TranslateForRead(address), output.size());
   std::memcpy(output.data(), owned.data(), output.size());
   return true;

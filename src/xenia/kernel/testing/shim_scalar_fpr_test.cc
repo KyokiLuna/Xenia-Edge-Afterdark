@@ -17,8 +17,38 @@
 #include "xenia/apu/audio_ducker_policy.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_strings.h"
 
 namespace xe::kernel::shim::test {
+
+TEST_CASE("Guest printf keeps the complete unsigned 64-bit argument",
+          "[kernel][shim][guest_integer_format]") {
+  struct Sample {
+    const char* format;
+    uint64_t value;
+    std::string_view expected;
+  };
+  constexpr Sample samples[] = {
+      {"%016I64X", 0xE0000123456789ABull, "E0000123456789AB"},
+      {"%I64x", UINT64_MAX, "ffffffffffffffff"},
+      {"%I64u", UINT64_MAX, "18446744073709551615"},
+      {"%I64o", 0x8000000000000000ull, "1000000000000000000000"},
+      {"%I64d", 0x8000000000000000ull, "-9223372036854775808"},
+      {"%08X", 0xFFFFFFFFCAFEBABEull, "CAFEBABE"},
+  };
+  for (const auto& sample : samples) {
+    CAPTURE(sample.format, sample.value);
+    PPCContext context{};
+    context.r[6] = sample.value;
+    xboxkrnl::StackArgList args(&context, 3);
+    xboxkrnl::StringFormatData data(
+        reinterpret_cast<const uint8_t*>(sample.format));
+    CHECK(xboxkrnl::format_core(&context, data, args, false) ==
+          int32_t(sample.expected.size()));
+    CHECK(data.str() == sample.expected);
+  }
+}
+
 namespace {
 
 // Exercise the actual production export generator and its registered

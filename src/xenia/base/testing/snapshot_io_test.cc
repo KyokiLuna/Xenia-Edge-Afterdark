@@ -80,5 +80,34 @@ TEST_CASE("Snapshot transfer cancellation preserves real completed prefix",
   stage.reset();
   REQUIRE(f.Bytes("stage.tmp") == std::vector<uint8_t>{4, 5});
 }
+
+TEST_CASE("Snapshot stage verification preserves the explicit access time",
+          "[snapshot_publication][snapshot_transfer][metadata]") {
+  SnapshotFixture fixture;
+  bool created = false;
+  std::error_code error;
+  auto stage = fixture.profile->CreateSnapshotStage("stage.tmp", created, error);
+  REQUIRE(stage);
+  REQUIRE(created);
+
+  const std::array<uint8_t, 3> payload{4, 5, 6};
+  const auto write = stage->WriteAllResult(0, payload);
+  REQUIRE_FALSE(write.error);
+  REQUIRE(write.bytes == payload.size());
+  constexpr uint64_t access_time = 132537600040000000ull;
+  REQUIRE_FALSE(stage->SetTimesResult(access_time, 0));
+
+  std::array<uint8_t, payload.size()> observed{};
+  const auto read = stage->ReadResult(0, observed);
+  REQUIRE_FALSE(read.error);
+  REQUIRE(read.bytes == payload.size());
+  CHECK(observed == payload);
+  REQUIRE_FALSE(stage->FlushResult());
+
+  const auto metadata = stage->QueryMetadata(error);
+  REQUIRE(metadata);
+  REQUIRE_FALSE(error);
+  CHECK(metadata->access_timestamp == access_time);
+}
 }  // namespace xe::filesystem::test
 #endif

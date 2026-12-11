@@ -24,6 +24,10 @@
 #include "xenia/memory.h"
 #include "xenia/kernel/testing/isolated_kernel_runtime_settings.h"
 #include "xenia/kernel/xam/xam_module.h"
+#include "xenia/kernel/xam/system_manifest.h"
+#include "xenia/kernel/xmodule.h"
+#include "xenia/kernel/xthread.h"
+#include <cstdlib>
 #include "xenia/vfs/virtual_file_system.h"
 #include "xenia/vfs/file.h"
 #include "third_party/catch/include/catch.hpp"
@@ -46,6 +50,16 @@ class NativeMediaDirectTestAccess {
   static auto Borrow(Memory& memory,uint32_t message,uint32_t payload,
                      std::span<const uint32_t> words) {
     return NativeMediaService::BorrowDirectBacking(memory,message,payload,words);
+  }
+  static auto BorrowTitleRead(Memory& memory,
+                             const NativeMediaTitleReadRequest& request) {
+    return NativeMediaService::BorrowTitleReadBacking(memory, request);
+  }
+  static auto BorrowQueryInit(Memory& memory,uint32_t message,uint32_t payload,
+                              std::span<const uint32_t> words) {
+    const auto binding=NativeMediaQueryForMessage(message);
+    REQUIRE(binding);
+    return NativeMediaService::BorrowQueryInitBacking(memory,*binding,payload,words);
   }
 };
 class NativeMediaDeniedAliasTestAccess {
@@ -89,8 +103,9 @@ namespace xe::kernel::xam::test {
 class SelectedMediaNativeAdmissionAccess {
  public:
   static auto Capture(ContentSourceRegistry& registry,
-      const std::shared_ptr<const SelectedMediaSourceProof>& proof,std::error_code& error) {
-    return registry.CaptureSelectedMediaUse(proof,error);
+      const std::shared_ptr<const SelectedMediaSourceProof>& proof,
+      std::error_code& error, vfs::FileOpenContext* open_context = nullptr) {
+    return registry.CaptureSelectedMediaUse(proof, error, open_context);
   }
 };
 namespace {
@@ -109,14 +124,18 @@ ContentSource Source(std::string id="selected",uint32_t device=7) {
   return {std::move(id),device,DeviceType::USBMASS,ContentSourceKind::kSelectedMedia,
       {},"",u"Media",true,0,"\\Device\\Mass"+std::to_string(device)};
 }
-std::shared_ptr<const SelectedMediaSourceProof> Proof(ContentSourceRegistry& registry) {
+std::shared_ptr<const SelectedMediaSourceProof> Proof(
+    ContentSourceRegistry& registry, std::string_view id = "selected") {
   auto connection=registry.storage_notifications()->Connect([](auto){});
   REQUIRE(connection);
-  REQUIRE(connection->initial.devices.size()==1);
-  const auto& device=connection->initial.devices[0];
-  REQUIRE(device.available);REQUIRE(device.type==DeviceType::USBMASS);
-  REQUIRE_FALSE(device.managed_format_proof);
-  auto proof=device.selected_media_proof;REQUIRE(proof);
+  const auto& devices = connection->initial.devices;
+  const auto selected = std::find_if(devices.begin(), devices.end(), [&](const auto& row) {
+    return row.selected_media_proof && row.selected_media_proof->source_id() == id;
+  });
+  REQUIRE(selected != devices.end());
+  REQUIRE(selected->available);REQUIRE(selected->type==DeviceType::USBMASS);
+  REQUIRE_FALSE(selected->managed_format_proof);
+  auto proof = selected->selected_media_proof;
   connection->subscription->BeginStop();REQUIRE(connection->subscription->Drain());
   return proof;
 }
@@ -131,6 +150,123 @@ struct Selection {
   }
 };
 }
+
+// Use the installed codec modules and a real SYSTEM caller. The 17559
+// console's xam__gen_codecs corpus is the reference for the public results.
+TEST_CASE("Installed AV codecs publish and release references to the original module",
+          "[.installed_codec_loader][kernel][native_media_owner][installed_system]") {
+  xe::kernel::test::IsolatedKernelRuntimeSettings settings;
+  const char* installed_system = std::getenv("XENIA_TEST_SYSTEM_SOURCE_ROOT");
+  REQUIRE(installed_system);
+  REQUIRE(std::filesystem::is_directory(installed_system));
+  cvars::system_readonly_source_root = installed_system;
+  cvars::cpu = "any";
+
+  MediaScratch scratch;
+  REQUIRE(std::filesystem::create_directory(scratch.path / "content"));
+  REQUIRE(std::filesystem::create_directory(scratch.path / "cache"));
+  auto emulator = std::make_unique<Emulator>(
+      "", scratch.path, scratch.path / "content", scratch.path / "cache");
+  REQUIRE(emulator->Setup(nullptr, nullptr, true, {}, {}, {}) == X_STATUS_SUCCESS);
+  KernelState* kernel = emulator->kernel_state();
+
+  REQUIRE(emulator->RefreshInstalledSystemSource());
+
+  const uint16_t load_ordinal = GENERATE(0x7DC, 0x7E3);
+  const uint16_t unload_ordinal = load_ordinal + 1;
+  const std::string_view codec = load_ordinal == 0x7DC
+      ? "dash.ExtraAVCodecs.xex" : "dash.ExtraAVCodecs2.xex";
+  const auto path = FindSystemExtFile(codec);
+  REQUIRE_FALSE(path.empty());
+  REQUIRE(kernel->file_system()->ResolvePath(path));
+  REQUIRE_FALSE(kernel->GetModule(path, true));
+
+  const auto* load = emulator->export_resolver()->GetExportByOrdinal("xam.xex", load_ordinal);
+  const auto* unload = emulator->export_resolver()->GetExportByOrdinal("xam.xex", unload_ordinal);
+  REQUIRE(load);
+  REQUIRE(load->function_data.trampoline);
+  REQUIRE(unload);
+  REQUIRE(unload->function_data.trampoline);
+
+  auto& memory = *emulator->memory();
+  const uint32_t output = memory.SystemHeapAlloc(sizeof(uint32_t));
+  REQUIRE(output);
+  struct ReleaseOutput {
+    Memory& memory;
+    uint32_t address;
+    ~ReleaseOutput() { memory.SystemHeapFree(address); }
+  } output_owner{memory, output};
+
+  struct LoadObservation {
+    uint32_t status = 0;
+    uint32_t output = 0;
+    uint32_t export_address = 0;
+    uint32_t handle = 0;
+    uint32_t references = 0;
+  } first, second, after_one_unload, reloaded;
+  uint32_t null_output = 0;
+  bool gone = false;
+  bool finally_gone = false;
+  auto caller = object_ref<XHostThread>(new XHostThread(kernel, 128 * 1024, 0, [&] {
+    auto* context = XThread::GetCurrentThread()->thread_state()->context();
+    auto* export_ptr = memory.TranslateVirtual<xe::be<uint32_t>*>(output);
+    auto observe = [&] {
+      LoadObservation result;
+      if (const auto module = kernel->GetModule(path, true)) {
+        result.handle = module->hmodule_ptr();
+        result.export_address = module->GetProcAddressByOrdinal(1);
+        const auto* entry = memory.TranslateVirtual<X_LDR_DATA_TABLE_ENTRY*>(result.handle);
+        result.references = entry->load_count;
+      }
+      return result;
+    };
+    auto invoke_load = [&] {
+      *export_ptr = 0xA77AA77A;
+      context->r[3] = output;
+      load->function_data.trampoline(context);
+      auto result = observe();
+      result.status = static_cast<uint32_t>(context->r[3]);
+      result.output = *export_ptr;
+      return result;
+    };
+
+    context->r[3] = 0;
+    load->function_data.trampoline(context);
+    null_output = static_cast<uint32_t>(context->r[3]);
+    first = invoke_load();
+    second = invoke_load();
+    unload->function_data.trampoline(context);
+    after_one_unload = observe();
+    unload->function_data.trampoline(context);
+    gone = !kernel->GetModule(path, true);
+    unload->function_data.trampoline(context);
+    reloaded = invoke_load();
+    unload->function_data.trampoline(context);
+    finally_gone = !kernel->GetModule(path, true);
+    return 0;
+  }, kernel->GetSystemProcess()));
+  REQUIRE(caller->Create() == X_STATUS_SUCCESS);
+  REQUIRE(threading::Wait(caller->thread(), false) == threading::WaitResult::kSuccess);
+
+  CHECK(null_output == 0x80004003);
+  CHECK(first.status == 0x10000000);
+  REQUIRE(first.export_address);
+  CHECK(first.output == first.export_address);
+  CHECK(first.references == 1);
+  CHECK(second.status == X_ERROR_SUCCESS);
+  CHECK(second.output == first.output);
+  CHECK(second.handle == first.handle);
+  CHECK(second.references == 2);
+  CHECK(after_one_unload.handle == first.handle);
+  CHECK(after_one_unload.references == 1);
+  CHECK(gone);
+  CHECK(reloaded.status == 0x10000000);
+  REQUIRE(reloaded.export_address);
+  CHECK(reloaded.output == reloaded.export_address);
+  CHECK(reloaded.references == 1);
+  CHECK(finally_gone);
+}
+
 TEST_CASE("Native media factory selects the exact real ABI and leaves other app enums alone",
           "[kernel][native_media_owner][abi]") {
   const std::array<uint32_t,8> original{0,kNativeMediaApp,kNativeMediaQueryRead,
@@ -158,6 +294,48 @@ TEST_CASE("Native media factory selects the exact real ABI and leaves other app 
   const auto* ctor=NativeMediaCode(0x81703410);REQUIRE(ctor);REQUIRE(ctor->bytes==328);
   const auto* wrapper=NativeMediaCode(0x81706738);REQUIRE(wrapper);REQUIRE(wrapper->bytes==120);
 }
+TEST_CASE("Native query families keep authentic body shape, identity, and phase",
+          "[kernel][native_media_owner][query_family][abi]") {
+  const auto create=[](uint32_t read,uint32_t close,uint32_t bytes) {
+    return std::array<uint32_t,8>{0xFFFFFFFF,kNativeMediaApp,read,close,bytes,
+                                 13,0x20000001,0x40001000};
+  };
+  const auto* folder=NativeMediaQueryForCreate(create(0x7001D,0x7001E,0x14E0));
+  const auto* picture=NativeMediaQueryForCreate(create(0x70020,0x70021,0x14D8));
+  REQUIRE(folder);
+  REQUIRE(picture);
+  CHECK(folder->body_bytes()==0x14F8);
+  CHECK(picture->body_bytes()==0x14F0);
+  CHECK_FALSE(NativeMediaQueryForCreate(create(0x7001D,0x70021,0x14E0)));
+  CHECK_FALSE(NativeMediaQueryForCreate(create(0x70020,0x70021,0x14E0)));
+
+  const auto folder_init=NativeMediaQueryForMessage(folder->init);
+  const auto picture_init=NativeMediaQueryForMessage(picture->init);
+  const auto picture_read=NativeMediaQueryForMessage(picture->read);
+  const auto folder_read=NativeMediaQueryForMessage(folder->read);
+  const auto picture_close=NativeMediaQueryForMessage(picture->close);
+  REQUIRE(folder_init);
+  REQUIRE(picture_init);
+  REQUIRE(folder_read);
+  REQUIRE(picture_read);
+  REQUIRE(picture_close);
+
+  const std::array<uint32_t,8> words{0,0,0x40002000,0x800,1,0,0x40003000,0x40004000};
+  const auto picture_words=std::span(words).first(7);
+  CHECK(folder_init->Workspace(0,words)==0x40004000);
+  CHECK(picture_init->Workspace(0,picture_words)==0x40003000);
+  CHECK(picture_init->Workspace(0,words)==0);
+  CHECK(picture_init->InitDescriptorBytes(picture_words)==0x23C);
+  CHECK_FALSE(picture_init->Matches(*folder));
+  CHECK(picture_read->Workspace(0,words)==0x40002000);
+  CHECK(folder_read->ReadRowExtent(2)==0x668);
+  CHECK(picture_read->ReadRowExtent(2)==0x660);
+  CHECK_FALSE(picture_read->ReadRowExtent(UINT32_MAX));
+  CHECK(picture_close->Workspace(0x40003000,{})==0x40003000);
+  CHECK_FALSE(picture_close->Matches(*folder));
+  CHECK_FALSE(NativeMediaQueryForMessage(0x7002A));
+}
+
 #if !XE_PLATFORM_WIN32
 TEST_CASE("Native media operation uses require the exact live issuer and retain no path authority",
           "[kernel][native_media_owner][selected_media]") {
@@ -177,6 +355,10 @@ TEST_CASE("Native media operation uses require the exact live issuer and retain 
     auto global=global_critical_region::AcquireDirect();
     use=SelectedMediaNativeAdmissionAccess::Capture(registry,proof,error);
     REQUIRE(use);REQUIRE_FALSE(error);REQUIRE(use->current());
+    vfs::FileOpenContext forbidden;
+    REQUIRE_FALSE(SelectedMediaNativeAdmissionAccess::Capture(registry, proof, error, &forbidden));
+    REQUIRE(error == std::errc::operation_would_block);
+    REQUIRE_FALSE(forbidden.expected_device);
   } // No filesystem observation or root capability was substituted under GCRC.
   Selection separate(scratch.path);ContentSourceRegistry other;vfs::VirtualFileSystem other_fs;
   REQUIRE(other.RegisterSelectedMedia(Source(),separate.media,1,other_fs));
@@ -185,6 +367,13 @@ TEST_CASE("Native media operation uses require the exact live issuer and retain 
   REQUIRE(error==std::errc::no_such_device);
   REQUIRE_FALSE(SelectedMediaNativeAdmissionAccess::Capture(registry,other_proof,error));
   REQUIRE(error==std::errc::no_such_device);
+  vfs::FileOpenContext conflict;
+  conflict.expected_device = other_fs.AcquireDevice(Source().guest_volume_root);
+  REQUIRE(conflict.expected_device);
+  const auto foreign = conflict.expected_device;
+  REQUIRE_FALSE(SelectedMediaNativeAdmissionAccess::Capture(registry, proof, error, &conflict));
+  REQUIRE(error == std::errc::permission_denied);
+  REQUIRE(conflict.expected_device == foreign);
   REQUIRE(use->current());REQUIRE(registry.Source("selected")->available);
   other_fs.Clear();fs.Clear();
 }
@@ -195,12 +384,21 @@ TEST_CASE("Controlled media withdrawal retains the actual backend until the exac
   REQUIRE(registry.RegisterSelectedMedia(Source(),selected.media,1,fs));
   const auto proof=Proof(registry);const auto old_device=fs.AcquireDevice(Source().guest_volume_root);
   REQUIRE(old_device);std::error_code error;
-  auto use=SelectedMediaNativeAdmissionAccess::Capture(registry,proof,error);REQUIRE(use);REQUIRE_FALSE(error);
+  vfs::FileOpenContext old_open;
+  auto use=SelectedMediaNativeAdmissionAccess::Capture(registry,proof,error,&old_open);
+  REQUIRE(use);REQUIRE_FALSE(error);REQUIRE(old_open.expected_device == old_device);
+  const auto guest_path = Source().guest_volume_root + R"(\Music\song.mp3)";
+  vfs::File* refused = nullptr;
+  vfs::FileAction action{};
   REQUIRE(selected.root->open_file_count()==1);
   REQUIRE(registry.WithdrawSelectedMedia("selected",1));
   REQUIRE_FALSE(use->current());REQUIRE_FALSE(registry.Source("selected")->available);
-  REQUIRE_FALSE(SelectedMediaNativeAdmissionAccess::Capture(registry,proof,error));
-  REQUIRE(error==std::errc::no_such_device);
+  vfs::FileOpenContext denied;
+  REQUIRE_FALSE(SelectedMediaNativeAdmissionAccess::Capture(registry,proof,error,&denied));
+  REQUIRE(error==std::errc::no_such_device);REQUIRE_FALSE(denied.expected_device);
+  REQUIRE(XFAILED(fs.OpenFile(nullptr, guest_path, vfs::FileDisposition::kOpen,
+      0x80100000u, false, true, &refused, &action, old_open)));
+  REQUIRE_FALSE(refused);
   // A use is not native Close proof. It only retains the genuine old physical
   // attachment during controlled drainage; new operations are already shut.
   REQUIRE(selected.root->open_file_count()==1);
@@ -220,6 +418,9 @@ TEST_CASE("Controlled media withdrawal retains the actual backend until the exac
   auto current=SelectedMediaNativeAdmissionAccess::Capture(registry,fresh,error);REQUIRE(current);REQUIRE_FALSE(error);
   REQUIRE_FALSE(registry.WithdrawSelectedMedia("selected",1));
   REQUIRE(current->current());REQUIRE(fs.AcquireDevice(Source().guest_volume_root)!=old_device);
+  REQUIRE(XFAILED(fs.OpenFile(nullptr, guest_path, vfs::FileDisposition::kOpen,
+      0x80100000u, false, true, &refused, &action, old_open)));
+  REQUIRE_FALSE(refused);
   fs.Clear();
 }
 TEST_CASE("Actual selected Device retirement closes only its exact cached operation admission",
@@ -254,14 +455,21 @@ TEST_CASE("Missing native media owner refuses its exact HLE factory without publ
   const auto entry=emulator->export_resolver()->GetExportByOrdinal("xam.xex",0x24E);
   REQUIRE(entry);REQUIRE(entry->function_data.trampoline);
   PPCContext context{};context.virtual_membase=memory.virtual_membase();context.r[1]=page+0x800;
-  const std::array<uint32_t,8> args{0,kNativeMediaApp,kNativeMediaQueryRead,kNativeMediaQueryClose,
-      kNativeMediaQueryBytes,1,0,page};
-  for(size_t n=0;n<args.size();++n)context.r[n+3]=args[n];
+  const std::array families{
+      std::array<uint32_t,3>{kNativeMediaQueryRead,kNativeMediaQueryClose,kNativeMediaQueryBytes},
+      std::array<uint32_t,3>{kNativeMediaPictureQueryRead,kNativeMediaPictureQueryClose,kNativeMediaPictureQueryBytes}};
   const auto before=emulator->kernel_state()->object_table()->GetObjectsByType<XObject>(XObject::Type::Undefined).size();
-  entry->function_data.trampoline(&context);
-  REQUIRE(uint32_t(context.r[3])==0x8007139F);
-  REQUIRE(*memory.TranslateVirtual<xe::be<uint32_t>*>(page)==0xA7A7A7A7);
-  REQUIRE(emulator->kernel_state()->object_table()->GetObjectsByType<XObject>(XObject::Type::Undefined).size()==before);
+  const auto create_args=[page](const auto& family) {
+    return std::array<uint32_t,8>{0,kNativeMediaApp,family[0],family[1],family[2],1,0,page};
+  };
+  for(const auto& family:families) {
+    const auto args=create_args(family);
+    for(size_t n=0;n<args.size();++n)context.r[n+3]=args[n];
+    entry->function_data.trampoline(&context);
+    REQUIRE(uint32_t(context.r[3])==0x8007139F);
+    REQUIRE(*memory.TranslateVirtual<xe::be<uint32_t>*>(page)==0xA7A7A7A7);
+    REQUIRE(emulator->kernel_state()->object_table()->GetObjectsByType<XObject>(XObject::Type::Undefined).size()==before);
+  }
   // Final typed admission is reached only after actual provider waits. A
   // missing/revoked owner never publishes its formal4-byte API output.
   auto denied_scope=xe::kernel::test::NativeMediaDeniedAliasTestAccess::DeniedPublication(memory);
@@ -293,7 +501,7 @@ TEST_CASE("Missing native media owner refuses its exact HLE factory without publ
       [](uint8_t byte){return byte==0x5B;}));
   memory.UnregisterPhysicalMemoryReadCallback(token);
 #endif
-  auto unrelated=args;unrelated[1]=0xFB;
+  auto unrelated=create_args(families.front());unrelated[1]=0xFB;
   REQUIRE_FALSE(NativeMediaService::TryEnumerationOnOriginalCaller(emulator->kernel_state(),0x24E,unrelated));
   REQUIRE_FALSE(NativeMediaService::TryEnumerationOnOriginalCaller(emulator->kernel_state(),0x24F,std::array<uint32_t,2>{0x1234,page}));
   // Actual ObjectTable aliasing stays ordinary until denial metadata closes
@@ -575,6 +783,381 @@ TEST_CASE("Direct native source metadata and stream requests preserve their dist
   descriptor[6]=descriptor[7]=0;REQUIRE(NativeMediaFileIdentityValid(identity));
   descriptor[kNativeMediaFileNameBytes]=3;CHECK_FALSE(NativeMediaFileIdentityValid(identity));
 }
+namespace {
+std::array<uint32_t, 8> TitleMediaFactoryArguments(
+    const NativeMediaQueryFamily& family, uint32_t client, uint32_t rows) {
+  return {client, kNativeMediaApp, family.read, family.close,
+          family.workspace_bytes, rows, 0x20000001, 0x40000100};
+}
+}  // namespace
+
+TEST_CASE("Stock Portable Device reads retain the factory client through mode 2",
+          "[kernel][native_media_owner][title_mode2][portable_client]") {
+  const auto binding = NativeMediaQueryForMessage(kNativeMediaQueryRead);
+  REQUIRE(binding);
+  const auto& family = *binding->family;
+  constexpr uint32_t client = UINT32_MAX;
+  constexpr uint32_t rows_requested = 0x9AE;
+  constexpr uint32_t body = 0x40010000;
+  constexpr uint32_t rows = 0x45610030;
+  constexpr uint32_t overlap = 0x4486E10C;
+  constexpr uint32_t capacity = 0x1F0158;
+  constexpr uint32_t ordinal_sp = 0x40003000;
+  constexpr uint32_t start_sp = ordinal_sp - 0xC0;
+  constexpr uint32_t envelope = 0x40004000;
+  const auto factory = TitleMediaFactoryArguments(family, client, rows_requested);
+  const std::array<uint32_t, 6> header{
+      kNativeMediaApp, family.read, family.close, client, rows_requested, 0x20000001};
+  const std::array<uint32_t, 6> enumerate{0x68, 0, rows, capacity, 0, overlap};
+  const auto request = NativeMediaTitleReadRequest::FromCountedBody(
+      family, body, header, factory, enumerate);
+  REQUIRE(request);
+  const std::array<uint32_t, 8> words{
+      client, 0x80000000, body + 0x18, rows, capacity, rows_requested, 0, overlap};
+  std::array<uint8_t, 0x20> packet{};
+  for (size_t i = 0; i < words.size(); ++i) {
+    xe::store_and_swap<uint32_t>(packet.data() + i * sizeof(uint32_t), words[i]);
+  }
+  const std::array<uint32_t, 6> start{
+      kNativeMediaApp, family.read, overlap, start_sp + 0x60, 0x20, start_sp + 0x58};
+  const std::array<uint32_t, 2> options{0x00080002, 0};
+  CHECK(request->MatchesStart(ordinal_sp, 0x816F1188, start, options, packet));
+  CHECK(request->MatchesCopiedRequest(envelope, envelope + 0x1C, packet));
+
+  xe::store_and_swap<uint32_t>(packet.data(), 0);
+  CHECK_FALSE(request->MatchesStart(ordinal_sp, 0x816F1188, start, options, packet));
+  CHECK_FALSE(request->MatchesCopiedRequest(envelope, envelope + 0x1C, packet));
+  auto changed_header = header;
+  changed_header[3] = 0;
+  CHECK_FALSE(NativeMediaTitleReadRequest::FromCountedBody(
+      family, body, changed_header, factory, enumerate));
+  changed_header = header;
+  --changed_header[4];
+  CHECK_FALSE(NativeMediaTitleReadRequest::FromCountedBody(
+      family, body, changed_header, factory, enumerate));
+}
+
+TEST_CASE("Flash title media reads match the original mode-2 request and result",
+          "[kernel][native_media_owner][title_mode2]") {
+  constexpr uint32_t body = 0x40010000;
+  constexpr uint32_t rows = 0x40020000;
+  constexpr uint32_t overlap = 0x4003025C;
+  constexpr uint32_t caller_sp = 0x40041000;
+  constexpr uint32_t sender_sp = caller_sp - 0xC0;
+  constexpr uint32_t envelope = 0x40050000;
+  for (const uint32_t message : {kNativeMediaQueryRead, kNativeMediaPictureQueryRead}) {
+    const auto read = NativeMediaQueryForMessage(message);
+    REQUIRE(read);
+    const auto& family = *read->family;
+    const uint32_t capacity = 2 * family.row_bytes;
+    const std::array<uint32_t, 6> header{
+        kNativeMediaApp, family.read, family.close, 0, 2, 0x20000001};
+    const auto factory = TitleMediaFactoryArguments(family, 0, 2);
+    const std::array<uint32_t, 6> enumerate{0x68, 0, rows, capacity, 0, overlap};
+    const auto request = NativeMediaTitleReadRequest::FromCountedBody(
+        family, body, header, factory, enumerate);
+    REQUIRE(request);
+    CHECK(request->body() == body);
+    CHECK(request->body_bytes() == family.body_bytes());
+
+    const std::array<uint32_t, 8> words{
+        0, 0x80000000, body + 0x18, rows, capacity, 2, 0, overlap};
+    alignas(uint32_t) std::array<uint8_t, 0x20> packet{};
+    for (size_t n = 0; n < words.size(); ++n) {
+      xe::store_and_swap<uint32_t>(packet.data() + n * sizeof(uint32_t), words[n]);
+    }
+    const std::array<uint32_t, 6> start{
+        kNativeMediaApp, message, overlap, sender_sp + 0x60, 0x20, sender_sp + 0x58};
+    const std::array<uint32_t, 2> options{0x00080002, 0};
+    REQUIRE(request->MatchesStart(caller_sp, 0x816F1188, start, options, packet));
+    CHECK_FALSE(request->MatchesStart(caller_sp, 0x816F1154, start, options, packet));
+    CHECK_FALSE(request->MatchesStart(caller_sp + 16, 0x816F1188, start, options, packet));
+    auto rewritten = start;
+    rewritten[2] += 4;
+    CHECK_FALSE(request->MatchesStart(caller_sp, 0x816F1188, rewritten, options, packet));
+    auto wrong_mode = options;
+    wrong_mode[0] = 4;
+    CHECK_FALSE(request->MatchesStart(caller_sp, 0x816F1188, start, wrong_mode, packet));
+    CHECK(request->MatchesCopiedRequest(envelope, envelope + 0x1C, packet));
+    CHECK_FALSE(request->MatchesCopiedRequest(envelope, envelope + 0x18, packet));
+    CHECK_FALSE(request->MatchesCopiedRequest(0xFFFFFFE0, 0xFFFFFFFC, packet));
+    CHECK_FALSE(request->MatchesCopiedRequest(envelope, envelope + 0x1C,
+                                              std::span(packet).first(0x1F)));
+    packet[0x17] ^= 1;
+    CHECK_FALSE(request->MatchesCopiedRequest(envelope, envelope + 0x1C, packet));
+
+    auto other_header = header;
+    other_header[2] = family.close == kNativeMediaQueryClose
+                          ? kNativeMediaPictureQueryClose
+                          : kNativeMediaQueryClose;
+    CHECK_FALSE(NativeMediaTitleReadRequest::FromCountedBody(
+        family, body, other_header, factory, enumerate));
+    other_header = header;
+    other_header[4] = UINT32_MAX;
+    CHECK_FALSE(NativeMediaTitleReadRequest::FromCountedBody(
+        family, body, other_header, factory, enumerate));
+    auto other_args = enumerate;
+    other_args[4] = rows + 4;
+    CHECK_FALSE(NativeMediaTitleReadRequest::FromCountedBody(
+        family, body, header, factory, other_args));
+    other_args = enumerate;
+    other_args[5] = 0;
+    CHECK_FALSE(NativeMediaTitleReadRequest::FromCountedBody(
+        family, body, header, factory, other_args));
+
+    // The browser can consume real rows from ERROR_NO_MORE_ITEMS.
+    constexpr uint32_t no_more_items = 0x80070103;
+    std::array<uint32_t, 7> published{0x65B, 1, 0, 0, 0, 0, no_more_items};
+    CHECK(request->MatchesPublishedResult(no_more_items, 1, no_more_items, published));
+    CHECK_FALSE(request->MatchesPublishedResult(no_more_items, 0, no_more_items, published));
+    CHECK_FALSE(request->MatchesPublishedResult(no_more_items, 1, 0, published));
+    published[0] = 997;
+    CHECK_FALSE(request->MatchesPublishedResult(no_more_items, 1, no_more_items, published));
+    published = {0, 2, 0, 0, 0, 0, 0};
+    CHECK(request->MatchesPublishedResult(0, 2, 0, published));
+    published[1] = 3;
+    CHECK_FALSE(request->MatchesPublishedResult(0, 3, 0, published));
+
+    // A short writable buffer remains an admissible shape. Only the original
+    // caller is permitted to report the native insufficient-buffer result.
+    other_args = enumerate;
+    other_args[3] = family.row_bytes - 1;
+    const auto short_read = NativeMediaTitleReadRequest::FromCountedBody(
+        family, body, header, factory, other_args);
+    REQUIRE(short_read);
+    constexpr uint32_t insufficient = 0x8007007A;
+    published = {0x65B, 0, 0, 0, 0, 0, insufficient};
+    CHECK(short_read->MatchesPublishedResult(insufficient, 0, insufficient, published));
+    published[1] = 1;
+    CHECK_FALSE(short_read->MatchesPublishedResult(insufficient, 1, insufficient, published));
+  }
+}
+
+TEST_CASE("Flash native media binds the wrapped 250 to its original browser record",
+          "[kernel][native_media_owner][title_mode2][title_read_admission]") {
+  using Owner = NativeXmsgProvenance;
+  using Record = NativeMediaDashReadRecord;
+  CHECK(Owner::IsDashImportThunk(Owner::kDashTitleReadThunk) ==
+        Owner::kDashTitleReadOwnsRetirement);
+  CHECK(Owner::IsDashImportThunk(Owner::kDashImportThunk));
+  CHECK(Owner::IsDashImportThunk(Owner::kDashQueryInitThunk));
+  CHECK(Owner::IsDashTitleReadLink(0x92293810, 0x92293A7C, 0x4857E0BD, 0x92811B38));
+  CHECK_FALSE(Owner::IsDashTitleReadLink(0x92293810, 0x92293A7C, 0x4857E0BC, 0x92811B38));
+  CHECK_FALSE(Owner::IsDashTitleReadLink(0x92293810, 0x92293A7C, 0x4857E0BD, 0x9293A19C));
+  CHECK_FALSE(Owner::IsDashImportLink(0x92293810, 0x92293A7C, 0x4857E0BD, 0x92811B38));
+  CHECK(Owner::IsDashTitleReadTail(0x92811B38, 0x92811B4C, 0x48128650, 0x9293A19C));
+  CHECK_FALSE(Owner::IsDashTitleReadTail(0x92811B38, 0x92811B4C, 0x48128651, 0x9293A19C));
+  CHECK_FALSE(Owner::IsDashTitleReadTail(0x92811B38, 0x92811B4C, 0x48128650, 0x9293A07C));
+
+  constexpr uint32_t deck = 0x40010000, record = deck + 2 * Record::kBytes;
+  constexpr uint32_t overlap = record + Record::kOverlap;
+  CHECK(Record::Matches(deck, 2, 0x568, record, overlap));
+  CHECK_FALSE(Record::Matches(deck, 2, 0x568, record, overlap + 4));
+  CHECK_FALSE(Record::Matches(deck, 2, 0x568, record, overlap + Record::kBytes));
+  CHECK_FALSE(Record::Matches(deck, 3, 0x568, record, overlap));
+  CHECK_FALSE(Record::Matches(0xFFFFFF00, 0, 0, 0xFFFFFF00, 0x15C));
+  CHECK_FALSE(Record::Matches(deck, UINT32_MAX, 0, deck, deck + Record::kOverlap));
+
+  std::array<uint32_t, 7> old_result{0x65B, 1, 0, 0, 0, 0, 0x80070103};
+  CHECK(Record::IdleEventless(old_result));
+  for (const size_t index : {2, 3, 4}) {
+    auto installed = old_result;
+    installed[index] = 0x40008000;
+    CHECK_FALSE(Record::IdleEventless(installed));
+  }
+  old_result[0] = 997;
+  CHECK_FALSE(Record::IdleEventless(old_result));
+
+  constexpr uint32_t parent = 0x40002000, init = parent - 0xE0;
+  CHECK(Record::MatchesInitializer(0x7001C, 0x92248198, init, 0x922939EC, parent));
+  CHECK(Record::MatchesInitializer(0x7001F, 0x922482E8, init, 0x92293A14, parent));
+  CHECK_FALSE(Record::MatchesInitializer(0x7001C, 0x922482E8, init, 0x922939EC, parent));
+  CHECK_FALSE(Record::MatchesInitializer(0x7001F, 0x922482E8, init, 0x922939EC, parent));
+  CHECK_FALSE(Record::MatchesInitializer(0x7001C, 0x92248198, init, 0x922939EC, parent + 16));
+  CHECK_FALSE(Record::MatchesInitializer(0x7002B, 0x922482E8, init, 0x92293A14, parent));
+}
+
+TEST_CASE("Flash title media retains the selected cursor through ordinal and cancel rundown",
+          "[kernel][native_media_owner][title_mode2][title_read_reservation]") {
+  using Owner = NativeXmsgProvenance;
+  using Ordinal = NativeMediaTitleReadOrdinal;
+  CHECK(Owner::IsDashTitleCancelCall(0x92293008, 0x92293058, 0x4857E011, 0x92811068));
+  CHECK_FALSE(Owner::IsDashTitleCancelCall(0x92293008, 0x92293058, 0x4857E010, 0x92811068));
+  CHECK_FALSE(Owner::IsDashTitleCancelCall(0x92293008, 0x92293058, 0x4857E011, 0x9293A07C));
+  CHECK(Owner::IsDashTitleCancelLink(0x92811068, 0x92811078, 0x48129005, 0x9293A07C));
+  CHECK_FALSE(Owner::IsDashTitleCancelLink(0x92811068, 0x92811078, 0x48129004, 0x9293A07C));
+  CHECK_FALSE(Owner::IsDashTitleCancelLink(0x92811068, 0x92811078, 0x48129005, 0x9293A19C));
+  using Record = NativeMediaDashReadRecord;
+  CHECK(Owner::HooksDashTitleCancelEntry(0x92811068) == Owner::kDashTitleReadOwnsRetirement);
+  CHECK_FALSE(Owner::HooksDashTitleCancelEntry(0x92811078));
+  CHECK(Owner::IsDashImportThunk(0x9293A07C) == Owner::kDashTitleReadOwnsRetirement);
+  constexpr uint32_t wrapper_sp = 0x40003100, overlap = 0x4000325C;
+  CHECK(Record::MatchesCancelFrame(wrapper_sp, wrapper_sp - 0x60, overlap, overlap));
+  CHECK_FALSE(Record::MatchesCancelFrame(wrapper_sp, wrapper_sp - 0x50, overlap, overlap));
+  CHECK_FALSE(Record::MatchesCancelFrame(wrapper_sp, wrapper_sp - 0x60, overlap, overlap + 4));
+  CHECK_FALSE(Record::MatchesCancelFrame(wrapper_sp, wrapper_sp - 0x60, 0, 0));
+
+  constexpr uint32_t entry = 0x40002100, sp = entry - 0xC0;
+  CHECK(Ordinal::MatchesReferenceOutput(entry, sp, sp + 0x50));
+  CHECK_FALSE(Ordinal::MatchesReferenceOutput(entry, sp, sp + 0x60));
+  CHECK_FALSE(Ordinal::MatchesReferenceOutput(entry, sp + 16, sp + 0x50));
+  CHECK(Ordinal::MatchesDedicatedWorker(Ordinal::kTaskStartFlags));
+  CHECK_FALSE(Ordinal::MatchesDedicatedWorker(kNativeMediaDashTitleQueueFlags));
+  CHECK_FALSE(Ordinal::MatchesDedicatedWorker(0x83));
+
+  Ordinal original;
+  CHECK(original.CanRetire(false, false, false));  // Never entered guest.
+  original.issued = true;
+  CHECK_FALSE(original.CanRetire(false, false, false));
+  original.entered = original.reference_returned = original.ordinal_returned = true;
+  CHECK_FALSE(original.CanRetire(false, false, false));
+  original.reference_entered = true;
+  CHECK(original.CanRetire(false, false, false));  // Original CountedRef refusal.
+  CHECK_FALSE(original.CanRetire(true, false, false));
+  original.reference_acquired = true;
+  CHECK_FALSE(original.CanRetire(true, true, false));  // Own CountedRef still outstanding.
+  original.reference_released = true;
+  CHECK_FALSE(original.CanRetire(true, true, false));  // Missing actual release entry.
+  original.release_entered = true;
+  CHECK_FALSE(original.CanRetire(true, false, false));  // Caller return alone.
+  CHECK_FALSE(original.CanRetire(false, true, false));
+  CHECK_FALSE(original.CanRetire(true, true, true));  // Concurrent native Cancel.
+  CHECK(original.CanRetire(true, true, false));
+  original.ordinal_returned = false;
+  CHECK_FALSE(original.CanRetire(true, true, false));  // Worker beat caller back.
+}
+
+TEST_CASE("Flash queued FA media results use the original private wrapper outputs",
+          "[kernel][native_media_owner][title_mode2][title_read_provider]") {
+  using Provider = NativeMediaTitleReadProvider;
+  constexpr uint32_t sp = 0x40002100;
+  CHECK(Provider::MatchesFrame(sp, 0x8170676C, sp + 0x50, sp + 0x54));
+  CHECK_FALSE(Provider::MatchesFrame(sp, 0x81706724, sp + 0x50, sp + 0x54));
+  CHECK_FALSE(Provider::MatchesFrame(sp, 0x8170676C, sp + 0x54, sp + 0x50));
+  CHECK_FALSE(Provider::MatchesFrame(0xFFFFFFF0, 0x8170676C, 0x40, 0x44));
+  CHECK(Provider::FamilyBranch(kNativeMediaQueryRead) == 0x18C);
+  CHECK(Provider::FamilyBranch(kNativeMediaPictureQueryRead) == 0x1CC);
+  CHECK_FALSE(Provider::FamilyBranch(kNativeMediaSourceMetadata));
+  CHECK(Provider::SourceLookupReturn(kNativeMediaQueryRead) == 0x81866A90);
+  CHECK(Provider::SourceLookupReturn(kNativeMediaPictureQueryRead) == 0x81866C10);
+  CHECK_FALSE(Provider::SourceLookupReturn(kNativeMediaSourceMetadata));
+
+  const auto read = NativeMediaQueryForMessage(kNativeMediaPictureQueryRead);
+  REQUIRE(read);
+  const std::array<uint32_t, 6> header{
+      kNativeMediaApp, read->family->read, read->family->close, 0, 4, 0x20000001};
+  const std::array<uint32_t, 6> args{0x68, 0, 0x40012000, 2 * read->family->row_bytes,
+                                     0, 0x40013000};
+  const auto request = NativeMediaTitleReadRequest::FromCountedBody(
+      *read->family, 0x40010000, header,
+      TitleMediaFactoryArguments(*read->family, 0, 4), args);
+  REQUIRE(request);
+  CHECK(request->MatchesProviderItems(2));
+  CHECK_FALSE(request->MatchesProviderItems(3));
+  // An original short result still carries native picture rows.
+  const Provider::Result short_result{0, 2, 0x80070103};
+  const std::array<uint32_t, 7> published{0, 2, 0, 0, 0, 0, 0x80070103};
+  CHECK(request->MatchesPublishedResult(short_result.status, short_result.items,
+                                        short_result.extended, published));
+}
+
+TEST_CASE("Flash title media borrows disjoint rows and the exact public overlap",
+          "[kernel][native_media_owner][title_mode2][memory]") {
+  Memory memory;
+  REQUIRE(memory.Initialize());
+  constexpr uint32_t body = 0x90010000;
+  constexpr uint32_t rows = 0x90014000;
+  constexpr uint32_t overlap_tail = 0x90019000;
+  constexpr uint32_t overlap_page = overlap_tail - 0x1000;
+  constexpr uint32_t overlap_bytes = sizeof(XAM_OVERLAPPED);
+  constexpr uint32_t rw = kMemoryProtectRead | kMemoryProtectWrite;
+  constexpr uint32_t commit = kMemoryAllocationReserve | kMemoryAllocationCommit;
+  auto* heap = memory.LookupHeap(body);
+  REQUIRE(heap->AllocFixed(body, 0x2000, 0x1000, commit, rw));
+  REQUIRE(heap->AllocFixed(rows, 0x2000, 0x1000, commit, rw));
+  REQUIRE(heap->AllocFixed(overlap_page, 0x2000, 0x1000, commit, rw));
+  REQUIRE(heap->Protect(overlap_tail, 0x1000, kMemoryProtectNoAccess));
+
+  const auto read = NativeMediaQueryForMessage(kNativeMediaQueryRead);
+  REQUIRE(read);
+  const std::array<uint32_t, 6> header{
+      kNativeMediaApp, read->family->read, read->family->close, 0, 5, 0x20000001};
+  using Access = xe::kernel::test::NativeMediaDirectTestAccess;
+  const auto borrow = [&](uint32_t destination, uint32_t size, uint32_t public_overlap) {
+    const std::array<uint32_t, 6> args{0x68, 0, destination, size, 0, public_overlap};
+    const auto request = NativeMediaTitleReadRequest::FromCountedBody(
+        *read->family, body, header,
+        TitleMediaFactoryArguments(*read->family, 0, 5), args);
+    REQUIRE(request);
+    return Access::BorrowTitleRead(memory, *request);
+  };
+
+  const uint32_t overlap = overlap_tail - overlap_bytes;
+  CHECK_FALSE(borrow(rows, 0x1004, overlap + 4));
+  CHECK_FALSE(borrow(body + 0x18, 0x100, overlap));
+  CHECK_FALSE(borrow(rows, 0x100, body + 0x18));
+  CHECK_FALSE(borrow(rows, 0x100, rows + 0x20));
+  REQUIRE(heap->Protect(rows + 0x1000, 0x1000, kMemoryProtectNoAccess));
+  CHECK_FALSE(borrow(rows, 0x1004, overlap));
+  REQUIRE(heap->Protect(rows + 0x1000, 0x1000, rw));
+
+  auto lease = borrow(rows, 0x1004, overlap);
+  REQUIRE(lease);
+  CHECK(lease->current());
+  CHECK_FALSE(heap->Protect(rows + 0x1000, 0x1000, kMemoryProtectNoAccess));
+  CHECK_FALSE(heap->Protect(overlap_page, 0x1000, kMemoryProtectNoAccess));
+  lease.reset();
+  CHECK(heap->Protect(rows + 0x1000, 0x1000, kMemoryProtectNoAccess));
+  CHECK(heap->Protect(overlap_page, 0x1000, kMemoryProtectNoAccess));
+  REQUIRE(heap->Release(overlap_page));
+  REQUIRE(heap->Release(rows));
+  REQUIRE(heap->Release(body));
+}
+
+TEST_CASE("Native query init borrows the full nested descriptor across pages",
+          "[kernel][native_media_owner][query_init][memory]") {
+  Memory memory;
+  REQUIRE(memory.Initialize());
+  constexpr uint32_t request=0x90010000, source=0x90014000, tail=source+0x1000;
+  constexpr uint32_t descriptor=tail-kNativeMediaSourceBytes;
+  constexpr uint32_t rw=kMemoryProtectRead|kMemoryProtectWrite;
+  auto* heap=memory.LookupHeap(request);
+  REQUIRE(heap->AllocFixed(request,0x1000,0x1000,
+      kMemoryAllocationReserve|kMemoryAllocationCommit,rw));
+  REQUIRE(heap->AllocFixed(source,0x2000,0x1000,
+      kMemoryAllocationReserve|kMemoryAllocationCommit,rw));
+  REQUIRE(heap->Protect(tail,0x1000,kMemoryProtectNoAccess));
+
+  using Access=xe::kernel::test::NativeMediaDirectTestAccess;
+  auto words=std::array<uint32_t,8>{};
+  words[1]=descriptor;
+  for(const auto message:{kNativeMediaQueryInit,kNativeMediaPictureQueryInit}) {
+    const auto binding=NativeMediaQueryForMessage(message);
+    REQUIRE(binding);
+    // The short family ends at the exact guest page boundary. Probing an
+    // eighth DWORD here would read an unrelated, unavailable page.
+    const auto input=std::span(words).first(binding->input_words());
+    const auto payload=request+0x1000-input.size_bytes();
+    auto primary=Access::BorrowQueryInit(memory,message,uint32_t(payload),input);
+    REQUIRE(primary);
+    primary.reset();
+
+    words[1]=0;
+    words[2]=descriptor;
+    CHECK_FALSE(Access::BorrowQueryInit(memory,message,uint32_t(payload),input));
+    REQUIRE(heap->Protect(tail,0x1000,rw));
+    auto nested=Access::BorrowQueryInit(memory,message,uint32_t(payload),input);
+    REQUIRE(nested);
+    CHECK_FALSE(heap->Protect(tail,0x1000,kMemoryProtectNoAccess));
+    nested.reset();
+    REQUIRE(heap->Protect(tail,0x1000,kMemoryProtectNoAccess));
+    words[1]=descriptor;
+    words[2]=0;
+  }
+  REQUIRE(heap->Release(source));
+  REQUIRE(heap->Release(request));
+}
+
 TEST_CASE("Direct media backing protects the actual nested outputs and cannot substitute aliases",
           "[kernel][native_media_owner][direct][memory]") {
   Memory memory;REQUIRE(memory.Initialize());
@@ -631,13 +1214,32 @@ TEST_CASE("Direct media source use transfers into a real XFile through final clo
   REQUIRE_FALSE(added.error);REQUIRE(added.persisted);REQUIRE(added.durable);REQUIRE(added.active);
   auto source=content->sources().Source(added.id);REQUIRE(source);
   const auto mount=source->source.guest_volume_root;
-  auto direct_use=content->sources().CaptureSelectedMediaUse(*source);REQUIRE(direct_use);
+  std::error_code error;
+  vfs::FileOpenContext open_context;
+  auto direct_use=SelectedMediaNativeAdmissionAccess::Capture(content->sources(),
+      Proof(content->sources(), added.id), error, &open_context);
+  REQUIRE(direct_use);REQUIRE_FALSE(error);
   auto device=fs->AcquireDevice(mount);REQUIRE(device);
+  REQUIRE(open_context.expected_device == device);
   vfs::File* raw=nullptr;vfs::FileAction action{};
-  REQUIRE(fs->OpenFile(nullptr,mount+(folder?R"(\song)":R"(\0\song)"),
-      vfs::FileDisposition::kOpen,vfs::FileAccess::kFileReadData,false,true,&raw,&action)==X_STATUS_SUCCESS);
+  const auto guest_path=mount+(folder?R"(\song)":R"(\0\song)");
+  REQUIRE(fs->OpenFile(nullptr,guest_path,vfs::FileDisposition::kOpen,
+      vfs::FileAccess::kGenericWrite,false,true,&raw,&action,open_context)==X_STATUS_ACCESS_DENIED);
+  REQUIRE_FALSE(raw);
+  // Stock XMF uses absolute guest path, read/SYNCHRONIZE and disposition OPEN.
+  REQUIRE(fs->OpenFile(nullptr,guest_path,vfs::FileDisposition::kOpen,
+      0x80100000u,false,true,&raw,&action,open_context)==X_STATUS_SUCCESS);
   REQUIRE(raw);REQUIRE(raw->retained_device()==device);
-  auto file=object_ref<XFile>(new XFile(kernel,raw,false,false,true));
+  auto file=object_ref<XFile>(new XFile(kernel,raw,true,false,true));
+  open_context.expected_device.reset();
+  std::array<uint8_t,5> bytes_read{};
+  size_t transferred = 0;
+  REQUIRE(raw->ReadSync(bytes_read, 4, &transferred)==X_STATUS_SUCCESS);
+  CHECK(transferred == 4);
+  CHECK(std::string_view(reinterpret_cast<const char*>(bytes_read.data()),transferred)=="inal");
+  REQUIRE(raw->ReadSync(bytes_read, 1, &transferred)==X_STATUS_SUCCESS);
+  CHECK(transferred == 5);
+  CHECK(std::string_view(reinterpret_cast<const char*>(bytes_read.data()),transferred)=="rigin");
   const uint32_t primary=file->handle();uint32_t alias=0;
   REQUIRE(table->DuplicateHandle(primary,&alias)==X_STATUS_SUCCESS);
   auto in_flight=table->LookupObject<XFile>(primary);REQUIRE(in_flight.get()==file.get());
@@ -658,7 +1260,6 @@ TEST_CASE("Direct media source use transfers into a real XFile through final clo
   REQUIRE(actual_close(primary)==X_STATUS_SUCCESS);
   REQUIRE(table->LookupObject<XFile>(alias).get()==in_flight.get());
   REQUIRE(actual_close(alias)==X_STATUS_SUCCESS);REQUIRE(in_flight->handles().empty());
-  std::error_code error;
   REQUIRE(content->RestoreMediaReferences(*fs,error).empty());REQUIRE_FALSE(error);
   REQUIRE(fs->AcquireDevice(mount)==device);REQUIRE(device->has_open_files());
   in_flight.reset();REQUIRE_FALSE(device->has_open_files());
@@ -710,7 +1311,52 @@ class NativeXmsgProvenanceTestAccess final {
     Owner::Capture capture(record);CHECK(Owner::FactsAvailable(capture));
     CHECK_FALSE(Owner::CurrentDispatch(&context,capture));
   }
+  static void JitImportWitnessRequiresEmittedReturn() {
+    constexpr auto caller=Owner::kDashImportCaller, at=Owner::kDashImportInstruction,
+                   word=Owner::kDashImportInstructionWord, target=Owner::kDashImportThunk;
+    CHECK(Owner::IsDashImportLink(caller,at,word,target));
+    CHECK_FALSE(Owner::IsDashImportLink(caller+4,at,word,target));
+    CHECK_FALSE(Owner::IsDashImportLink(caller,at+4,word,target));
+    CHECK_FALSE(Owner::IsDashImportLink(caller,at,word&~1u,target));
+    CHECK_FALSE(Owner::IsDashImportLink(caller,at,word,target+4));
+    constexpr uint64_t base=0x10ABC0000ull;
+    CHECK(Owner::MatchesDashHostCallReturn(base,0x200,0x84,base+0x84));
+    CHECK_FALSE(Owner::MatchesDashHostCallReturn(base,0x200,0,base));
+    CHECK_FALSE(Owner::MatchesDashHostCallReturn(base,0x200,0x200,base+0x200));
+    CHECK_FALSE(Owner::MatchesDashHostCallReturn(base,0x200,0x84,base+0x85));
+    CHECK_FALSE(Owner::MatchesDashHostCallReturn(base+0x400,0x200,0x84,base+0x84));
+    CHECK_FALSE(Owner::MatchesDashHostCallReturn(base,0x200,0x84,at+4));
+    CHECK_FALSE(Owner::MatchesDashHostCallReturn(UINT64_MAX-1,0x200,0x84,0x82));
+  }
+  static void ImportedWrapperTransfer() {
+    auto state=std::make_shared<State>(kRoot);const auto record=Request(state);
+    cpu::ppc::PPCContext context{}, other_context{};
+    const uint32_t thread=1, other_thread=2;
+    const Frame hle{9,0x90104000,0x90103000,0x922497EC,0x922497B0};
+    Frame started{hle.thread,hle.pcr,hle.sp-0xB0,0xBCBCBCBC,0x816A2F80};
+    record->producer_thread=&thread;
+    record->producer.form=Owner::ProducerForm::kImportedStart;
+    CHECK_FALSE(state->ImportedWrapperFrame(*record,context,started,&thread));
+    record->imported_start=Record::ImportedStart{&context,context.thread_state,{2,3},4,hle};
+    REQUIRE(state->ImportedWrapperFrame(*record,context,started,&thread));
+    CHECK_FALSE(state->ImportedWrapperFrame(*record,other_context,started,&thread));
+    CHECK_FALSE(state->ImportedWrapperFrame(*record,context,started,&other_thread));
+    auto wrong=started;wrong.lr=hle.lr;
+    CHECK_FALSE(state->ImportedWrapperFrame(*record,context,wrong,&thread));
+    wrong=started;wrong.sp=hle.sp;
+    CHECK_FALSE(state->ImportedWrapperFrame(*record,context,wrong,&thread));
+    wrong=started;++wrong.pcr;
+    CHECK_FALSE(state->ImportedWrapperFrame(*record,context,wrong,&thread));
+    wrong=started;wrong.function=0x816A2CF0;
+    CHECK_FALSE(state->ImportedWrapperFrame(*record,context,wrong,&thread));
+    record->wrapper_entered=true;
+    CHECK_FALSE(state->ImportedWrapperFrame(*record,context,started,&thread));
+    State::TerminalNotices notices;
+    record->wrapper_entered=false;state->Invalidate(*record, notices);
+    CHECK_FALSE(state->ImportedWrapperFrame(*record,context,started,&thread));
+  }
   static void CopyFreeAndReuse() {
+    State::TerminalNotices notices;
     auto state=std::make_shared<State>(kRoot);const auto old=Request(state);
     const std::array<uint8_t,4> input{0x31,0,0x72,0xA4};
     Memory memory;REQUIRE(memory.Initialize());constexpr uint32_t page=0x90200000;
@@ -718,43 +1364,44 @@ class NativeXmsgProvenanceTestAccess final {
         kMemoryAllocationReserve|kMemoryAllocationCommit,kMemoryProtectRead|kMemoryProtectWrite));
     std::memcpy(memory.TranslateVirtual(page+0x1C),input.data(),input.size());
     const auto owned=State::ReadCopiedPayload(memory,page+0x1C,4);REQUIRE(owned);
-    REQUIRE(state->BindCopiedPayload(*old,0,true,true,page,page+0x1C,owned));
+    REQUIRE(state->BindCopiedPayload(*old,0,true,true,page,page+0x1C,owned, notices));
     const auto old_copy=old->copy_serial;REQUIRE(old_copy);
     CHECK((old->copied_bytes && std::equal(input.begin(),input.end(),old->copied_bytes->begin())));
     std::memset(memory.TranslateVirtual(page+0x1C),0xCC,input.size());
     REQUIRE(memory.LookupHeap(page)->Release(page));
     CHECK(std::equal(input.begin(),input.end(),old->copied_bytes->begin()));
     CHECK_FALSE(State::ReadCopiedPayload(memory,page+0x1C,4));
-    CHECK_FALSE(state->BindCopiedPayload(*old,old->version,true,true,0x90300000,0x9030001C,owned));
+    CHECK_FALSE(state->BindCopiedPayload(*old,old->version,true,true,0x90300000,0x9030001C,owned, notices));
     Owner::Capture retained(old);
-    state->Revoke(0);state->Revoke(0x99990000);CHECK(state->Live(*old));
+    state->Revoke(0, notices);state->Revoke(0x99990000, notices);CHECK(state->Live(*old));
     REQUIRE(Owner::FactsAvailable(retained));
     const auto before=Owner::Observe(retained);REQUIRE(before);
     CHECK_FALSE(before->authority_revoked);CHECK_FALSE(before->kernel_stopped);
-    state->Revoke(0x90200000);CHECK_FALSE(state->Live(*old));CHECK(old->revoked);
+    state->Revoke(0x90200000, notices);CHECK_FALSE(state->Live(*old));CHECK(old->revoked);
     CHECK_FALSE(Owner::FactsAvailable(retained));
     const auto revoked=Owner::Observe(retained);REQUIRE(revoked);
     CHECK(revoked->authority_revoked);CHECK_FALSE(revoked->released);
     CHECK_FALSE(revoked->kernel_stopped); // Free ENTRY is no completed free/stop.
     const auto fresh=Request(state,2);
-    REQUIRE(state->BindCopiedPayload(*fresh,0,true,true,0x90200000,0x9020001C,owned));
+    REQUIRE(state->BindCopiedPayload(*fresh,0,true,true,0x90200000,0x9020001C,owned, notices));
     REQUIRE(fresh->copy_serial!=old_copy);CHECK(fresh->envelope==old->envelope);
     CHECK(Owner::FactsAvailable(Owner::Capture(fresh)));
     CHECK_FALSE(Owner::FactsAvailable(retained));
-    const auto selected=state->Unique([](const auto& r){return r.envelope==0x90200000;});
+    const auto selected=state->Unique(notices, [](const auto& r){return r.envelope==0x90200000;});
     CHECK(selected==fresh);CHECK_FALSE(state->Live(*old));
     auto canceled=Request(state,3);Owner::Capture cancellation(canceled);Owner::Release(cancellation);
-    CHECK_FALSE(state->BindCopiedPayload(*canceled,canceled->version,true,true,0x90400000,0x9040001C,owned));
+    CHECK_FALSE(state->BindCopiedPayload(*canceled,canceled->version,true,true,0x90400000,0x9040001C,owned, notices));
     auto wrong=Request(state,4);
-    CHECK_FALSE(state->BindCopiedPayload(*wrong,0,true,true,0x90500000,0xDEAD0000,owned));
+    CHECK_FALSE(state->BindCopiedPayload(*wrong,0,true,true,0x90500000,0xDEAD0000,owned, notices));
     CHECK(wrong->unavailable);CHECK(wrong->envelope==0);CHECK(wrong->copy_serial==0);
     auto failed=Request(state,5);
-    REQUIRE(state->BindCopiedPayload(*failed,0,false,true,0,0,{}));
+    REQUIRE(state->BindCopiedPayload(*failed,0,false,true,0,0,{}, notices));
     CHECK(failed->copy_returned);CHECK(failed->envelope==0);CHECK(failed->copy_serial==0);
     auto no_entry=Request(state,6);no_entry->copy_entered=false;
-    CHECK_FALSE(state->BindCopiedPayload(*no_entry,0,true,true,0x90600000,0x9060001C,owned));
+    CHECK_FALSE(state->BindCopiedPayload(*no_entry,0,true,true,0x90600000,0x9060001C,owned, notices));
   }
   static void MetadataOnlyCopyIsolation() {
+    State::TerminalNotices notices;
     auto state=std::make_shared<State>(kRoot);uint64_t capture=1;
     const auto metadata=[&] {
       auto record=Request(state,capture++);record->producer.app=0xFC;
@@ -763,7 +1410,7 @@ class NativeXmsgProvenanceTestAccess final {
     };
     constexpr uint32_t envelope=0x90200000,argument=envelope+0x1C;
     const auto old=metadata();
-    REQUIRE(state->BindCopiedPayload(*old,0,true,true,envelope,argument,{}));
+    REQUIRE(state->BindCopiedPayload(*old,0,true,true,envelope,argument,{}, notices));
     const auto old_copy=old->copy_serial;REQUIRE(old_copy);
     CHECK(old->copy_returned);CHECK(old->envelope==envelope);
     CHECK(old->copied_argument==argument);CHECK_FALSE(old->copied_bytes);
@@ -772,38 +1419,38 @@ class NativeXmsgProvenanceTestAccess final {
     CHECK(state->providers.empty());Owner::Capture retained(old);
     REQUIRE(Owner::FactsAvailable(retained));
     CHECK_FALSE(Owner::CurrentDispatch(nullptr,retained));
-    state->Revoke(envelope);CHECK_FALSE(state->Live(*old));
+    state->Revoke(envelope, notices);CHECK_FALSE(state->Live(*old));
     CHECK_FALSE(Owner::FactsAvailable(retained));
     const auto fresh=metadata();
-    REQUIRE(state->BindCopiedPayload(*fresh,0,true,true,envelope,argument,{}));
+    REQUIRE(state->BindCopiedPayload(*fresh,0,true,true,envelope,argument,{}, notices));
     CHECK(fresh->copy_serial!=old_copy);CHECK_FALSE(fresh->copied_bytes);
-    CHECK(state->Unique([&](const auto& r){return r.envelope==envelope;})==fresh);
+    CHECK(state->Unique(notices, [&](const auto& r){return r.envelope==envelope;})==fresh);
     CHECK_FALSE(Owner::FactsAvailable(retained));
     CHECK(fresh->identity_service.expired());CHECK_FALSE(fresh->callback_entered);
     CHECK_FALSE(Owner::CurrentDispatch(nullptr,Owner::Capture(fresh)));
     CHECK_FALSE(state->BindCopiedPayload(*fresh,fresh->version,true,true,
-                                        0x90300000,0x9030001C,{}));
+                                        0x90300000,0x9030001C,{}, notices));
     const auto payload=std::make_shared<const std::vector<uint8_t>>(0x568,0xA5);
     // Equal extent does not let ordinary data requests omit their owned copy.
     const auto ordinary=Request(state,capture++);ordinary->producer.argument_bytes=0x568;
-    CHECK_FALSE(state->BindCopiedPayload(*ordinary,0,true,true,0x90400000,0x9040001C,{}));
+    CHECK_FALSE(state->BindCopiedPayload(*ordinary,0,true,true,0x90400000,0x9040001C,{}, notices));
     CHECK(ordinary->unavailable);CHECK_FALSE(Owner::FactsAvailable(Owner::Capture(ordinary)));
     const auto data=Request(state,capture++);data->producer.argument_bytes=0x568;
-    REQUIRE(state->BindCopiedPayload(*data,0,true,true,0x90400000,0x9040001C,payload));
+    REQUIRE(state->BindCopiedPayload(*data,0,true,true,0x90400000,0x9040001C,payload, notices));
     CHECK(data->copied_bytes==payload);CHECK_FALSE(data->identity_service_metadata_only);
     const auto wrong_size=metadata();wrong_size->producer.argument_bytes=0x564;
-    CHECK_FALSE(state->BindCopiedPayload(*wrong_size,0,true,true,0x90500000,0x9050001C,{}));
+    CHECK_FALSE(state->BindCopiedPayload(*wrong_size,0,true,true,0x90500000,0x9050001C,{}, notices));
     const auto supplied_payload=metadata();
-    CHECK_FALSE(state->BindCopiedPayload(*supplied_payload,0,true,true,0x90600000,0x9060001C,payload));
+    CHECK_FALSE(state->BindCopiedPayload(*supplied_payload,0,true,true,0x90600000,0x9060001C,payload, notices));
     const auto wrong_argument=metadata();
-    CHECK_FALSE(state->BindCopiedPayload(*wrong_argument,0,true,true,0x90700000,0x90700020,{}));
+    CHECK_FALSE(state->BindCopiedPayload(*wrong_argument,0,true,true,0x90700000,0x90700020,{}, notices));
     for(const auto& rejected:{wrong_size,supplied_payload,wrong_argument}) {
       CHECK(rejected->unavailable);CHECK(rejected->envelope==0);
       CHECK(rejected->copy_serial==0);CHECK_FALSE(rejected->copied_bytes);
       CHECK_FALSE(Owner::FactsAvailable(Owner::Capture(rejected)));
     }
     const auto failed=metadata();
-    REQUIRE(state->BindCopiedPayload(*failed,0,false,true,0,0,{}));
+    REQUIRE(state->BindCopiedPayload(*failed,0,false,true,0,0,{}, notices));
     CHECK(failed->copy_returned);CHECK(failed->envelope==0);
     CHECK(failed->copy_serial==0);CHECK_FALSE(failed->copied_bytes);
     CHECK(failed->identity_service.expired());CHECK(state->providers.empty());
@@ -817,10 +1464,11 @@ class NativeXmsgProvenanceTestAccess final {
     Frame acceptance{6,0x90004000,0x70818000,0x818CDD2C,0x818CD588};
     explicit AcceptedEnvelopeFixture(std::shared_ptr<State> existing={},uint64_t capture=1)
         :state(existing?std::move(existing):std::make_shared<State>(kRoot)),record(Request(state,capture)){
+      State::TerminalNotices notices;
       record->producer.app=0xFC;record->producer.message=0x58001;record->producer.overlap=0;
       record->producer.argument_bytes=0x568;record->identity_service_metadata_only=true;
       record->start={3,0x90001000,0x708AFA00,0x818309A0,0x816A2CF0};record->start_entered=true;
-      REQUIRE(state->BindCopiedPayload(*record,record->version,true,true,0x90200000,0x9020001C,{}));
+      REQUIRE(state->BindCopiedPayload(*record,record->version,true,true,0x90200000,0x9020001C,{}, notices));
       record->callback={acceptance.thread,acceptance.pcr,0x70820000,0x816B8B64,0x816A2C80};record->callback_entered=true;
       record->task=0x90400000;record->birth_generation=1000+capture;record->birth_origin=1;
       record->native_overlap=record->start.sp-0x70;
@@ -834,12 +1482,14 @@ class NativeXmsgProvenanceTestAccess final {
     }
   };
   static void AcceptedEnvelopeOutlivesDispatchTask(){
+    State::TerminalNotices notices;
     AcceptedEnvelopeFixture f;CHECK(f.record->identity_envelope_available.load());
+    CHECK_FALSE(Owner::SubscribeToTerminal(Owner::Capture(f.record), [] {}));
     CHECK_FALSE(f.state->AcceptedIdentityServiceEnvelope(*f.record));
     REQUIRE(f.Transfer());const auto expected=f.Expected();
-    f.record->callback_returned=true;f.state->Revoke(f.record->task);
+    f.record->callback_returned=true;f.state->Revoke(f.record->task, notices);
     CHECK(f.record->revoked);CHECK_FALSE(f.state->Live(*f.record));CHECK_FALSE(Owner::FactsAvailable(Owner::Capture(f.record)));
-    CHECK_FALSE(f.state->Unique([&](const auto& r){return r.capture==expected.capture;}));
+    CHECK_FALSE(f.state->Unique(notices, [&](const auto& r){return r.capture==expected.capture;}));
     CHECK_FALSE(Owner::CurrentDispatch(nullptr,Owner::Capture(f.record)));
     const auto retained=f.state->AcceptedIdentityServiceEnvelope(*f.record);REQUIRE(retained);
     CHECK(retained->capture==expected.capture);CHECK(retained->copy==expected.copy);
@@ -847,11 +1497,12 @@ class NativeXmsgProvenanceTestAccess final {
     CHECK_FALSE(f.Transfer()); // A freed Task never reissues this handoff.
     auto owner=std::shared_ptr<Owner>(new Owner(f.state));owner->BeginStop();
     CHECK(f.state->AcceptedIdentityServiceEnvelope(*f.record));CHECK_FALSE(owner->Drained());
-    f.state->Revoke(f.record->envelope);CHECK_FALSE(f.record->identity_envelope_available.load());
+    f.state->Revoke(f.record->envelope, notices);CHECK_FALSE(f.record->identity_envelope_available.load());
     CHECK_FALSE(f.state->AcceptedIdentityServiceEnvelope(*f.record));CHECK_FALSE(f.Transfer());
     CHECK(f.record->accepted_identity_service); // Closing admission never fabricates completion or erases history.
   }
   static void AcceptedEnvelopeRequiresExactPositiveHandoff(){
+    State::TerminalNotices notices;
     for(unsigned fault=0;fault<16;++fault){AcceptedEnvelopeFixture f;
       auto expected=f.Expected();auto acceptance=f.acceptance;uint32_t request=expected.argument,overlap=expected.overlap;
       switch(fault){
@@ -865,7 +1516,7 @@ class NativeXmsgProvenanceTestAccess final {
       CHECK_FALSE(f.state->TransferIdentityServiceEnvelope(*f.record,expected,acceptance,request,overlap));
       CHECK_FALSE(f.state->AcceptedIdentityServiceEnvelope(*f.record));REQUIRE(f.Transfer());
     }
-    {AcceptedEnvelopeFixture f;f.state->Revoke(f.record->task);
+    {AcceptedEnvelopeFixture f;f.state->Revoke(f.record->task, notices);
       CHECK_FALSE(f.Transfer());CHECK_FALSE(f.state->AcceptedIdentityServiceEnvelope(*f.record));
     }
     {AcceptedEnvelopeFixture f;f.record->callback_returned=true;
@@ -877,10 +1528,11 @@ class NativeXmsgProvenanceTestAccess final {
     }
   }
   static void AcceptedEnvelopeClosureAndReuse(){
+    State::TerminalNotices notices;
     for(unsigned loss=0;loss<3;++loss){AcceptedEnvelopeFixture f;REQUIRE(f.Transfer());
-      if(loss==0)f.record->Invalidate();
+      if(loss==0)f.state->Invalidate(*f.record, notices);
       if(loss==1)Owner::Release(Owner::Capture(f.record));
-      if(loss==2){f.state->retired=true;f.record->CloseAvailability();} // Actual-stop metadata withdrawal, no native result.
+      if(loss==2){f.state->retired=true;f.state->CloseAvailability(*f.record, notices);} // Actual-stop metadata withdrawal, no native result.
       CHECK_FALSE(f.record->identity_envelope_available.load());CHECK_FALSE(Owner::FactsAvailable(Owner::Capture(f.record)));
       CHECK_FALSE(f.state->AcceptedIdentityServiceEnvelope(*f.record));CHECK_FALSE(f.Transfer());
     }
@@ -889,7 +1541,7 @@ class NativeXmsgProvenanceTestAccess final {
       CHECK(escaped->owner.expired());CHECK_FALSE(escaped->facts_available.load());CHECK_FALSE(escaped->identity_envelope_available.load());
     }
     AcceptedEnvelopeFixture old;REQUIRE(old.Transfer());const auto previous=old.Expected();
-    old.state->Revoke(old.record->task);old.state->Revoke(old.record->envelope);
+    old.state->Revoke(old.record->task, notices);old.state->Revoke(old.record->envelope, notices);
     AcceptedEnvelopeFixture fresh(old.state,2);const auto current=fresh.Expected();
     REQUIRE(current.copy!=previous.copy);REQUIRE(current.capture!=previous.capture);
     CHECK(current.envelope==previous.envelope);CHECK(current.task==previous.task);
@@ -921,15 +1573,309 @@ class NativeXmsgProvenanceTestAccess final {
     CHECK_FALSE(state->CurrentProvider(*record,body,&actual_thread));
     CHECK_FALSE(Owner::CurrentDispatch(nullptr,historical));
   }
+  static void DashPrivateRequestLifetime() {
+    {
+      CHECK_FALSE(Owner::HasActiveDashImport());
+      auto ordinary=std::make_shared<Record>();
+      ordinary->CountDashLifetime();
+      CHECK_FALSE(Owner::HasActiveDashImport());
+      auto title=std::make_shared<Record>();
+      title->imported_start=Record::ImportedStart{nullptr,nullptr,{},0,{}};
+      title->CountDashLifetime();
+      title->CountDashLifetime(); // repeated publication cannot issue another count
+      auto second=std::make_shared<Record>();
+      second->imported_start=Record::ImportedStart{nullptr,nullptr,{},0,{}};
+      second->CountDashLifetime();
+      CHECK(Owner::HasActiveDashImport());
+      auto callback=title;
+      title.reset();
+      second.reset();
+      CHECK(Owner::HasActiveDashImport());
+      callback.reset();
+      CHECK_FALSE(Owner::HasActiveDashImport());
+    }
+    Record::DashTerminal normal;
+    normal.event=0x200;
+    normal.create_seen=normal.event_result_known=true;
+    normal.start_restore=normal.hle_returned=normal.schedule_returned=true;
+    normal.wait_returned=normal.handle_closed=normal.published=normal.signalled=true;
+    CHECK_FALSE(normal.Joined(true,true,true,true));
+    normal.event_ref_released=normal.task_ref_closed=normal.packet_freed=true;
+    CHECK_FALSE(normal.Joined(true,true,true,true)); // event and actual free precede C80 return
+    normal.callback_returned=true;
+    CHECK(normal.Joined(true,true,true,true));
+    normal.hle_returned=false;
+    CHECK_FALSE(normal.Joined(true,true,true,true)); // C80 may finish before caller wakes
+    normal.hle_returned=true;
+    normal.handle_closed=false;
+    CHECK_FALSE(normal.Joined(true,true,true,true));
+    normal.handle_closed=true;
+    CHECK_FALSE(normal.Joined(true,true,true,false)); // pointer equality is not a birth
+
+    Record::DashTerminal refused;
+    refused.return_status=0x8007000E;
+    refused.start_restore=refused.hle_returned=true;
+    CHECK_FALSE(refused.Joined(false,false,false,false));
+    refused.no_packet=true;
+    CHECK(refused.Joined(false,false,false,false)); // actual pre-copy / copy failure cut
+    refused.no_packet=false;
+    refused.event=0x200;
+    refused.event_ref=0x90001234;
+    refused.create_seen=refused.event_result_known=true;
+    refused.handle_closed=refused.failure_refs_released=refused.packet_freed=true;
+    CHECK(refused.Joined(false,true,false,false)); // copied, no Task transfer
+    refused.schedule_returned=refused.schedule_failed=true;
+    CHECK_FALSE(refused.Joined(true,true,false,false)); // Missing birth cannot prove allocation refusal.
+    refused.schedule_refused_before_birth=true;
+    CHECK(refused.Joined(true,true,false,false)); // Exact original pre-birth allocation failure.
+    CHECK_FALSE(refused.Joined(true,true,false,true)); // Allocated then negatively queued.
+    refused.schedule_refused_before_birth=false;
+    CHECK_FALSE(refused.Joined(true,true,false,true));
+    refused.schedule_refused_before_birth=true;
+    refused.failure_refs_released=false;
+    CHECK_FALSE(refused.Joined(true,true,false,false));
+  }
+
+  static void PublicMediaRetirement() {
+    State::TerminalNotices notices;
+    using Media = Record::MediaTerminal;
+    using Exchange = Media::TaskExchange;
+    const auto state = std::make_shared<State>(kRoot);
+    const auto record = Request(state);
+    record->producer.app = kNativeMediaApp;
+    record->producer.message = kNativeMediaQueryRead;
+    record->producer.argument_bytes = 0x20;
+    record->media_terminal = std::make_unique<Media>();
+    auto& media = *record->media_terminal;
+    const Owner::Capture original(record);
+    const auto overlap = record->producer.overlap;
+
+    // A pre-copy refusal must be from the authenticated public caller.
+    media.submission = Media::Submission::kRefusedWithoutEnvelope;
+    media.start_returned = true;
+    CHECK_FALSE(Owner::OriginalTitleMediaRetired(original, overlap));
+    media.original_return = X_ERROR_NOT_ENOUGH_MEMORY;
+    CHECK(Owner::OriginalTitleMediaRetired(original, overlap));
+    CHECK_FALSE(Owner::OriginalTitleMediaRetired(original, overlap + 0x20));
+
+    // The later pre-birth branch owes both rollback stores and actual Free.
+    media.submission = Media::Submission::kRolledBackBeforeTaskBirth;
+    REQUIRE(state->BindCopiedPayload(*record, record->version, true, true,
+        0x40801000, 0x4080101C, std::make_shared<const std::vector<uint8_t>>(0x20), notices));
+    media.failed_context_restored = true;
+    media.failed_status_published = true;
+    CHECK_FALSE(Owner::OriginalTitleMediaRetired(original, overlap));
+    state->Revoke(record->envelope, notices);  // Revocation is the actual free ENTRY cut.
+    CHECK_FALSE(Owner::FactsAvailable(original));
+    CHECK_FALSE(Owner::OriginalTitleMediaRetired(original, overlap));
+    media.envelope_free_returned = true;
+    CHECK(Owner::OriginalTitleMediaRetired(original, overlap));
+    media.failed_status_published = false;
+    CHECK_FALSE(Owner::OriginalTitleMediaRetired(original, overlap));
+
+    // A second Capture may enter the same public address. Its terminal claims
+    // never replace the first Capture's native rollback or retirement.
+    media.failed_status_published = true;
+    const auto next = Request(state, 2);
+    next->producer.app = kNativeMediaApp;
+    next->producer.message = kNativeMediaPictureQueryRead;
+    next->producer.argument_bytes = 0x20;
+    next->media_terminal = std::make_unique<Media>();
+    const Owner::Capture successor(next);
+    CHECK(next->producer.overlap == overlap);
+    CHECK(Owner::OriginalTitleMediaRetired(original, overlap));
+    CHECK_FALSE(Owner::OriginalTitleMediaRetired(successor, overlap));
+    Owner::Release(original);
+    CHECK_FALSE(Owner::OriginalTitleMediaRetired(original, overlap));
+    CHECK(Owner::FactsAvailable(successor));
+
+    auto& queued = *next->media_terminal;
+    queued.submission = Media::Submission::kQueued;
+    queued.start_returned = true;
+    queued.envelope_free_returned = true;
+    queued.worker_callback_returned = true;
+    queued.completion = Media::Completion{true, Exchange::kOwnReference, true};
+    // The media worker may have completed before the public return.
+    CHECK_FALSE(queued.Joined(true, true, true));
+    queued.original_return = X_ERROR_IO_PENDING;
+    CHECK_FALSE(queued.Joined(true, true, false)); // Not the exact final Task close.
+    CHECK(queued.Joined(true, true, true));
+    CHECK_FALSE(Owner::OriginalTitleMediaRetired(successor, overlap));
+
+    // Completion may have taken the public ref first. A concurrently entered
+    // cancel still owes its own native Status wait and original return.
+    auto& cancel = queued.cancellation.emplace();
+    cancel.context = Media::CancelContext::kNoEnvelope;
+    CHECK_FALSE(queued.Joined(true, true, true));
+    cancel.original_returned = cancel.status_wait_returned = true;
+    CHECK(queued.Joined(true, true, true));
+
+    // If Cancel took the reference, it restores Context before its real
+    // cancel/Wait/Close chain. Completion must have observed an empty exchange.
+    cancel.context = Media::CancelContext::kClaimedEnvelope;
+    cancel.context_restored = true;
+    cancel.exchange = Exchange::kOwnReference;
+    cancel.cancel_returned = cancel.task_wait_returned = cancel.close_returned = true;
+    CHECK_FALSE(queued.Joined(true, true, true)); // Two claims for the same ref.
+    queued.completion = Media::Completion{true, Exchange::kEmpty, false};
+    CHECK(queued.Joined(true, true, true));
+    cancel.task_wait_returned = false;
+    CHECK_FALSE(queued.Joined(true, true, true));
+    cancel.task_wait_returned = true;
+    queued.worker_callback_returned = false;
+    CHECK_FALSE(queued.Joined(true, true, true));
+    queued.worker_callback_returned = true;
+    queued.submission = Media::Submission::kFailedWithTaskBirth;
+    queued.original_return = X_ERROR_NOT_ENOUGH_MEMORY;
+    CHECK_FALSE(queued.Joined(true, true, true)); // Separate native failure branch.
+  }
+
+  static void TerminalDispatchNotification() {
+    auto state = std::make_shared<State>(kRoot);
+    auto changed = Request(state);
+    const Owner::Capture selected(changed);
+    int notified = 0;
+    bool callback_saw_revocation = false;
+    bool callback_retained_hook = false;
+    REQUIRE(Owner::SubscribeToTerminal(selected, [&] {
+      // Observe takes the original State mutex again. It must work inside
+      // this callback and observe the already-committed native free cut.
+      const auto status = Owner::Observe(selected);
+      callback_saw_revocation =
+          status && status->authority_revoked && !status->released;
+      callback_retained_hook = state->hooks == 1;
+      ++notified;
+    }));
+    CHECK_FALSE(Owner::SubscribeToTerminal(selected, [&] { ++notified; }));
+    changed->envelope = 0x90200000;
+    auto media = Request(state, 8);
+    media->producer.app = kNativeMediaApp;
+    const Owner::Capture media_capture(media);
+    CHECK_FALSE(Owner::SubscribeToTerminal(media_capture, [] {}));
+    {
+      State::TerminalHookExit exit{*state, true};
+      {
+        std::lock_guard lock(state->mutex);
+        ++state->hooks;
+        state->Revoke(0x90300000, exit.notices);
+        CHECK(Owner::FactsAvailable(selected));
+        state->Revoke(changed->envelope, exit.notices);
+        CHECK_FALSE(Owner::FactsAvailable(selected));
+      }
+      Owner::Release(media_capture);
+      CHECK(notified == 0);  // Unrelated FA release cannot run the FB handoff.
+    }
+    CHECK(callback_saw_revocation);
+    CHECK(callback_retained_hook);
+    CHECK(notified == 1);
+    Owner::Release(selected);
+    CHECK(notified == 1);
+
+    auto late = Request(state, 2);
+    const Owner::Capture historical(late);
+    Owner::Release(historical);
+    REQUIRE(Owner::SubscribeToTerminal(historical, [&] { ++notified; }));
+    CHECK(notified == 2);
+    CHECK_FALSE(Owner::SubscribeToTerminal(historical, [&] { ++notified; }));
+
+    auto observation_lost = Request(state, 3);
+    const Owner::Capture unavailable(observation_lost);
+    REQUIRE(Owner::SubscribeToTerminal(unavailable, [&] { ++notified; }));
+    {
+      State::TerminalHookExit exit{*state, true};
+      std::lock_guard lock(state->mutex);
+      ++state->hooks;
+      CHECK_FALSE(state->BindCopiedPayload(*observation_lost, 0, true, false,
+                                         0x90400000, 0, {}, exit.notices));
+      CHECK(notified == 2);
+    }
+    CHECK(notified == 3);
+    CHECK_FALSE(Owner::FactsAvailable(unavailable));
+
+    auto retired = Request(state, 4);
+    const Owner::Capture shutdown(retired);
+    REQUIRE(Owner::SubscribeToTerminal(shutdown, [&] { ++notified; }));
+    auto owner = std::shared_ptr<Owner>(new Owner(state));
+    owner->BeginStop();
+    CHECK(notified == 3);
+    CHECK(Owner::FactsAvailable(shutdown));
+    REQUIRE(owner->RetireAfterActualKernelStop());
+    CHECK(notified == 4);
+    CHECK_FALSE(Owner::FactsAvailable(shutdown));
+
+    auto historical_state = std::make_shared<State>(kRoot);
+    auto historical_record = Request(historical_state);
+    const Owner::Capture destruction(historical_record);
+    REQUIRE(Owner::SubscribeToTerminal(destruction, [&] { ++notified; }));
+    historical_state.reset();
+    CHECK(notified == 5);
+    CHECK_FALSE(Owner::FactsAvailable(destruction));
+    CHECK_FALSE(Owner::SubscribeToTerminal(destruction, [&] { ++notified; }));
+  }
+
+  static void StartCopyFailureNotification() {
+    State::TerminalNotices notices;
+    auto state = std::make_shared<State>(kRoot);
+    auto failed = Request(state);
+    failed->start_entered = true;
+    const Owner::Capture refused(failed);
+    int notified = 0;
+    REQUIRE(Owner::SubscribeToTerminal(refused, [&] { ++notified; }));
+    {
+      State::TerminalHookExit exit{*state, true};
+      std::lock_guard lock(state->mutex);
+      ++state->hooks;
+      REQUIRE(state->BindCopiedPayload(*failed, 0, false, true, 0, 0, {},
+                                       exit.notices, 0x8007000Eu));
+      CHECK(Owner::FactsAvailable(refused));
+      state->ObserveStartReturn(*failed, 0x8007000Eu, exit.notices);
+      CHECK_FALSE(Owner::FactsAvailable(refused));
+      CHECK(notified == 0);
+    }
+    CHECK(notified == 1);
+
+    auto other = Request(state, 2);
+    other->start_entered = true;
+    const Owner::Capture different(other);
+    REQUIRE(Owner::SubscribeToTerminal(different, [&] { ++notified; }));
+    {
+      State::TerminalHookExit exit{*state, true};
+      std::lock_guard lock(state->mutex);
+      ++state->hooks;
+      REQUIRE(state->BindCopiedPayload(*other, 0, false, true, 0, 0, {},
+                                       exit.notices, 0x8007000Eu));
+      state->ObserveStartReturn(*other, 0x80070057u, exit.notices);
+      CHECK(Owner::FactsAvailable(different));
+    }
+    CHECK(notified == 1);
+    Owner::Release(different);
+    CHECK(notified == 2);
+
+    auto positive = Request(state, 3);
+    positive->start_entered = true;
+    const Owner::Capture scheduled(positive);
+    const auto bytes = std::make_shared<const std::vector<uint8_t>>(4, 0);
+    REQUIRE(state->BindCopiedPayload(*positive, 0, true, true, 0x90300000,
+                                    0x9030001C, bytes, notices));
+    state->ObserveStartReturn(*positive, 0x8007000Eu, notices);
+    CHECK(Owner::FactsAvailable(scheduled));
+  }
   static void SharedReleaseHasNoHandleWrite() {
     auto state=std::make_shared<State>(kRoot);const auto record=Request(state);Owner::Capture capture(record);
     const auto historical=record->capture;std::array<std::thread,2> workers;
+    std::atomic<unsigned> terminal_notices{0};
+    bool subscribed = false;
     struct Join {std::array<std::thread,2>& workers;~Join(){for(auto& worker:workers)if(worker.joinable())worker.join();}} join{workers};
     workers[0]=std::thread([&]{for(unsigned n=0;n<100;++n)Owner::Release(capture);});
-    workers[1]=std::thread([&]{for(unsigned n=0;n<100;++n){
-      (void)Owner::FactsAvailable(capture);(void)Owner::Observe(capture);Owner::Release(capture);
-    }});
+    workers[1]=std::thread([&]{
+      subscribed = Owner::SubscribeToTerminal(capture, [&] { ++terminal_notices; });
+      for(unsigned n=0;n<100;++n){
+        (void)Owner::FactsAvailable(capture);(void)Owner::Observe(capture);Owner::Release(capture);
+      }
+    });
     for(auto& worker:workers)worker.join();
+    CHECK(subscribed);
+    CHECK(terminal_notices.load() == 1);
     CHECK(capture);CHECK(record->released);CHECK(record->capture==historical);
     CHECK_FALSE(state->Live(*record));CHECK_FALSE(Owner::FactsAvailable(capture));
     const auto observed=Owner::Observe(capture);REQUIRE(observed);CHECK(observed->released);
@@ -948,6 +1894,12 @@ TEST_CASE("Accepted FC envelope loss release stop and reuse never revive dispatc
 TEST_CASE("Original XMsg request and direct Start producer forms retain their distinct ABI", "[kernel][xmsg_provenance][abi]") {
   NativeXmsgProvenanceTestAccess::DistinctProducerForms();
 }
+TEST_CASE("Flash Dash import witness requires the exact emitted host call return", "[kernel][xmsg_provenance][abi]") {
+  NativeXmsgProvenanceTestAccess::JitImportWitnessRequiresEmittedReturn();
+}
+TEST_CASE("Imported XMsg Start binds only its own pending reentry frame", "[kernel][xmsg_provenance][abi][lifetime]") {
+  NativeXmsgProvenanceTestAccess::ImportedWrapperTransfer();
+}
 TEST_CASE("Observed native XMsg copies revoke on real free and never retarget equal address reuse", "[kernel][xmsg_provenance][copy][lifetime]") {
   NativeXmsgProvenanceTestAccess::CopyFreeAndReuse();
 }
@@ -957,7 +1909,55 @@ TEST_CASE("Identity service metadata copies keep lifetime and data-provider auth
 TEST_CASE("Unadmitted nested XMsg providers and released historical captures cannot lend older facts", "[kernel][xmsg_provenance][provider][lifetime]") {
   NativeXmsgProvenanceTestAccess::ProviderShadowsAndHistoricalCapture();
 }
+TEST_CASE("Native source-list rows use actual packed return indices",
+          "[kernel][media][dash_xmsg_row]") {
+  constexpr uint32_t array=0x90001200;
+  constexpr uint32_t stride=kNativeMediaSourceMetadataBytes;
+  CHECK(NativeMediaSourceListRowMatches(array,10,7,4,array+4*stride));
+  CHECK(NativeMediaSourceListRowMatches(array,10,9,9,array+9*stride));
+  CHECK_FALSE(NativeMediaSourceListRowMatches(array,10,7,4,array+7*stride));
+  CHECK_FALSE(NativeMediaSourceListRowMatches(array,10,7,8,array+8*stride));
+  CHECK_FALSE(NativeMediaSourceListRowMatches(array,10,10,9,array+9*stride));
+  CHECK_FALSE(NativeMediaSourceListRowMatches(array,9,7,4,array+4*stride));
+  CHECK_FALSE(NativeMediaSourceListRowMatches(0,10,0,0,0));
+  CHECK_FALSE(NativeMediaSourceListRowMatches(0xFFFFFF00,10,0,0,0xFFFFFF00));
+}
+
+TEST_CASE("Dashboard private request retirement requires both real native paths",
+          "[kernel][xmsg_provenance][dash_xmsg_lifetime]") {
+  NativeXmsgProvenanceTestAccess::DashPrivateRequestLifetime();
+}
+TEST_CASE("Flash eventless media joins one public reference and native returns",
+          "[kernel][xmsg_provenance][public_media_lifetime]") {
+  NativeXmsgProvenanceTestAccess::PublicMediaRetirement();
+}
+TEST_CASE("XMsg terminal notification follows the exact one-shot dispatch withdrawal", "[kernel][xmsg_provenance][terminal][lifetime]") {
+  NativeXmsgProvenanceTestAccess::TerminalDispatchNotification();
+}
+TEST_CASE("XMsg Start only withdraws on the original matching copy refusal", "[kernel][xmsg_provenance][terminal][abi]") {
+  NativeXmsgProvenanceTestAccess::StartCopyFailureNotification();
+}
 TEST_CASE("Shared XMsg release changes only synchronized subscription metadata", "[kernel][xmsg_provenance][concurrency]") {
   NativeXmsgProvenanceTestAccess::SharedReleaseHasNoHandleWrite();
 }
+TEST_CASE("Flash query initializers require their original call and provider frame",
+          "[native_media_owner][title_query_init]") {
+  for (const auto& site : NativeXmsgProvenance::kDashQueryInitSites) {
+    REQUIRE(NativeXmsgProvenance::IsDashImportLink(site.function, site.instruction,
+        site.word, NativeXmsgProvenance::kDashQueryInitThunk));
+    REQUIRE_FALSE(NativeXmsgProvenance::IsDashImportLink(site.function, site.instruction,
+        site.word ^ 1, NativeXmsgProvenance::kDashQueryInitThunk));
+    REQUIRE_FALSE(NativeXmsgProvenance::IsDashImportLink(site.function, site.instruction,
+        site.word, NativeXmsgProvenance::kDashImportThunk));
+    REQUIRE(NativeMediaQueryForMessage(site.message)->operation == NativeMediaQueryOperation::kInit);
+  }
+  REQUIRE(NativeMediaDashInitPayloadMatches(0x1000, 0x1060));
+  REQUIRE_FALSE(NativeMediaDashInitPayloadMatches(0x1000, 0x105C));
+  REQUIRE_FALSE(NativeMediaDashInitPayloadMatches(0xFFFFFFB0, 0x10));
+  REQUIRE(NativeMediaDashInitProviderFrameMatches(0x1000, 0xD90, 0x81706724, 0xDE4, 0xDE0));
+  REQUIRE_FALSE(NativeMediaDashInitProviderFrameMatches(0x1000, 0xD90, 0x8170676C, 0xDE4, 0xDE0));
+  REQUIRE_FALSE(NativeMediaDashInitProviderFrameMatches(0x1000, 0xD90, 0x81706724, 0xDE0, 0xDE4));
+  REQUIRE_FALSE(NativeMediaDashInitProviderFrameMatches(0x1000, 0xDA0, 0x81706724, 0xDF4, 0xDF0));
+}
+
 }  // namespace xe::kernel::test

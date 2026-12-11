@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <iterator>
 #include <set>
+#include "xenia/base/memory.h"
 #include "xenia/kernel/guest_runtime_plan.h"
 #include "xenia/kernel/native_system_ui_public_calls.h"
 namespace xe::kernel {
@@ -28,6 +29,14 @@ constexpr NativeAvatarRequestStartProfile kRequestStarts[] = {
   {NativeSystemUiPublicCall::kAvatarGetMetadataSignedOutProfileCount,0x70,0x81675328,0x50,0,0xF3,0x600013,4,1},
   {NativeSystemUiPublicCall::kAvatarGetMetadataSignedOutProfile,0x70,0x8167539C,0x50,0,0xF3,0x600014,8,2},
   {NativeSystemUiPublicCall::kAvatarLoadAnimation,0xA0,0x81674DC0,0x50,0,0xF2,0x60000F,24,3},
+  {NativeSystemUiPublicCall::kAvatarGetAssetIcon, 0xC0, 0x81674C9C, 0x50, 0,
+   0xF2, 0x60000B, 28, 4},
+  {NativeSystemUiPublicCall::kAvatarGetAssetBinary, 0xC0, 0x81674BF4, 0x50, 0,
+   0xF2, 0x600008, 28, 4},
+};
+constexpr NativeAvatarAssetReadProfile kAssetReads[] = {
+    {NativeSystemUiPublicCall::kAvatarGetAssetIcon, 0x81632D88, 0x81964DD0},
+    {NativeSystemUiPublicCall::kAvatarGetAssetBinary, 0x81632D80, 0x81964D80},
 };
 constexpr NativeSystemUiPublicCall kPublic[] = {
   NativeSystemUiPublicCall::kAvatarInitialize,
@@ -143,6 +152,49 @@ bool MatchesNativeAvatarAnimationEdge(NativeAvatarAnimationEdge edge,
   return parent_sp && !(parent_sp&15) && parent_sp>=bytes && child_sp &&
       child_sp==parent_sp-bytes && child_lr==lr;
 }
+const NativeAvatarAssetReadProfile* NativeAvatarAssetRead(
+    NativeSystemUiPublicCall call) noexcept {
+  for (const auto& profile : kAssetReads) {
+    if (profile.call == call) return &profile;
+  }
+  return nullptr;
+}
+
+std::optional<NativeAvatarAssetReadBuffers> CaptureNativeAvatarAssetReadBuffers(
+    uint32_t size_address, uint32_t capacity, uint32_t data_address) noexcept {
+  // Native 8196AB10 constructs data+capacity as a DWORD exclusive end.
+  if (!size_address || size_address > UINT32_MAX - 3 ||
+      (capacity && !data_address) || capacity > UINT32_MAX - data_address) {
+    return std::nullopt;
+  }
+  return NativeAvatarAssetReadBuffers{size_address, capacity, data_address};
+}
+
+bool MatchesNativeAvatarAssetReadPacket(
+    std::span<const uint8_t> packet, std::span<const uint8_t, 16> asset_id,
+    uint32_t flags, const NativeAvatarAssetReadBuffers& buffers) noexcept {
+  return packet.size() == 28 &&
+         std::equal(asset_id.begin(), asset_id.end(), packet.begin()) &&
+         xe::load_and_swap<uint32_t>(packet.data() + 16) == flags &&
+         xe::load_and_swap<uint32_t>(packet.data() + 20) == buffers.size_address &&
+         xe::load_and_swap<uint32_t>(packet.data() + 24) == buffers.data_address;
+}
+
+bool MatchesNativeAvatarAssetReadWorkerEdge(NativeAvatarAssetReadEdge edge,
+                                            uint32_t parent_sp,
+                                            uint32_t worker_sp,
+                                            uint32_t worker_lr) noexcept {
+  // Queued F2 worker reserves A0. The inline request Task reserves
+  // 80 (CoreDispatch) + 70 (setup) + 60 (poll) + 70 (JobState).
+  if (edge != NativeAvatarAssetReadEdge::kQueued &&
+      edge != NativeAvatarAssetReadEdge::kInline) return false;
+  const bool queued = edge == NativeAvatarAssetReadEdge::kQueued;
+  const uint32_t stack_bytes = queued ? 0xA0 : 0x1C0;
+  return parent_sp > stack_bytes && !(parent_sp & 15) &&
+         worker_sp == parent_sp - stack_bytes &&
+         worker_lr == (queued ? 0x819651DCu : 0x8196575Cu);
+}
+
 NativeAvatarPlanFamily CheckNativeAvatarPlanFamily(
     const ValidatedGuestRuntimePlan& plan, std::string* error) {
   bool present = false;
@@ -201,6 +253,17 @@ NativeAvatarPlanFamily CheckNativeAvatarPlanFamily(
   if(plan.catalog.contains(std::string(animation->identity)) ||
      plan.contracts.contains(std::string(animation->identity)))
     public_calls.push_back(animation->call);
+  // An old plan may omit the pair. A partial extension cannot enable either
+  // operation, since they share the same native queue and provider.
+  if (std::any_of(std::begin(kAssetReads), std::end(kAssetReads),
+                  [&](const auto& asset) {
+                    const auto identity = std::string(
+                        NativeSystemUiPublicProfile(asset.call)->identity);
+                    return plan.catalog.contains(identity) ||
+                           plan.contracts.contains(identity);
+                  })) {
+    for (const auto& asset : kAssetReads) public_calls.push_back(asset.call);
+  }
   for (const auto call : public_calls) {
     const auto* p = NativeSystemUiPublicProfile(call);
     const auto f = plan.catalog.find(std::string(p->identity));

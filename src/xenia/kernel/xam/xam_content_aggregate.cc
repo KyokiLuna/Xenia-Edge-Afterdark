@@ -100,6 +100,14 @@ dword_result_t XamContentAggregateCreateEnumerator_entry(qword_t xuid,
       library_games && hdd && hdd->available &&
       (!device_id || device_id == static_cast<uint32_t>(DummyDeviceId::HDD));
 
+  const auto library_catalog =
+      library_visible
+          ? content_manager->ListLibraryContent(
+                content_type == 0xFFFFFFFF
+                    ? std::nullopt
+                    : std::make_optional(static_cast<XContentType>(content_type.value())))
+          : ContentManager::LibraryContentProjection{};
+
   auto append_device = [&](uint32_t device_index, uint64_t device_xuid) {
     std::vector<uint32_t> title_ids;
     if (title_id) {
@@ -131,9 +139,8 @@ dword_result_t XamContentAggregateCreateEnumerator_entry(qword_t xuid,
                 : content_manager->ListContent(device_index, device_xuid,
                                                item_title_id, type);
         for (const auto& content_data : content_datas) {
-          if (library_visible &&
-              content_manager->LibraryContainsPhysicalContent(device_xuid,
-                                                              content_data)) {
+          if (content_manager->LibraryReplacesPhysicalContent(
+                  device_xuid, content_data, library_catalog)) {
             continue;
           }
           e->AppendItem(content_data, other_title);
@@ -158,14 +165,9 @@ dword_result_t XamContentAggregateCreateEnumerator_entry(qword_t xuid,
     for (const uint64_t hdd_xuid : xuids) {
       append_device(device.device_id, hdd_xuid);
     }
-    if (library_games &&
-        device.device_id == static_cast<uint32_t>(DummyDeviceId::HDD)) {
-      for (const auto& content_data : content_manager->ListLibraryContent()) {
-        if (content_type == 0xFFFFFFFF ||
-            static_cast<uint32_t>(content_data.content_type.get()) ==
-                content_type) {
-          e->AppendItem(content_data, !legacy);
-        }
+    if (device.device_id == static_cast<uint32_t>(DummyDeviceId::HDD)) {
+      for (const auto& row : library_catalog.rows) {
+        e->AppendItem(row, !legacy);
       }
     }
   }

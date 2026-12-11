@@ -11,6 +11,12 @@
 
 #include "xenia/kernel/util/crypto_utils.h"
 
+extern "C" {
+#include "third_party/mbedtls/include/mbedtls/constant_time.h"
+}
+#include "third_party/mbedtls/include/mbedtls/platform_util.h"
+#include "xenia/kernel/xboxkrnl/xecrypt_sha.h"
+
 namespace xe {
 namespace kernel {
 namespace util {
@@ -65,6 +71,47 @@ void RC4(const uint8_t* key, uint32_t key_size_in, const uint8_t* data,
     uint8_t b = sbox[(sbox[i] + sbox[j]) % sbox_size];
     out[idx] = (uint8_t)(a ^ b);
   }
+}
+
+bool DecodeAccount(std::span<const uint8_t, kAccountEnvelopeSize> input,
+                   std::span<uint8_t, kAccountPayloadSize> output,
+                   bool devkit) {
+  const auto* key = GetXeKey(0x19, devkit);
+  constexpr size_t kTagSize = 16;
+  std::array<uint8_t, 20> rc4_key{}, tag{};
+  std::array<uint8_t, kAccountEnvelopeSize - kTagSize> clear{};
+  xboxkrnl::XeCryptHmacSha(key, 16, input.data(), kTagSize, nullptr, 0,
+                          nullptr, 0, rc4_key.data(), rc4_key.size());
+  RC4(rc4_key.data(), 16, input.data() + kTagSize, clear.size(), clear.data(),
+      clear.size());
+  xboxkrnl::XeCryptHmacSha(key, 16, clear.data(), clear.size(), nullptr, 0,
+                          nullptr, 0, tag.data(), tag.size());
+  const bool verified = !mbedtls_ct_memcmp(input.data(), tag.data(), kTagSize);
+  if (verified) {
+    std::memcpy(output.data(), clear.data() + kAccountConfounderSize,
+                output.size());
+  }
+  mbedtls_platform_zeroize(clear.data(), clear.size());
+  mbedtls_platform_zeroize(rc4_key.data(), rc4_key.size());
+  return verified;
+}
+
+void EncodeAccount(std::span<const uint8_t, kAccountPayloadSize> input,
+                   std::span<uint8_t, kAccountEnvelopeSize> output,
+                   const AccountConfounder& confounder, bool devkit) {
+  const auto* key = GetXeKey(0x19, devkit);
+  constexpr size_t kTagSize = 16;
+  const auto body = output.subspan<kTagSize>();
+  std::array<uint8_t, 20> rc4_key{}, tag{};
+  std::memcpy(body.data(), confounder.data(), confounder.size());
+  std::memcpy(body.data() + confounder.size(), input.data(), input.size());
+  xboxkrnl::XeCryptHmacSha(key, 16, body.data(), body.size(), nullptr, 0,
+                          nullptr, 0, tag.data(), tag.size());
+  xboxkrnl::XeCryptHmacSha(key, 16, tag.data(), kTagSize, nullptr, 0, nullptr,
+                          0, rc4_key.data(), rc4_key.size());
+  std::memcpy(output.data(), tag.data(), kTagSize);
+  RC4(rc4_key.data(), 16, body.data(), body.size(), body.data(), body.size());
+  mbedtls_platform_zeroize(rc4_key.data(), rc4_key.size());
 }
 
 }  // namespace util

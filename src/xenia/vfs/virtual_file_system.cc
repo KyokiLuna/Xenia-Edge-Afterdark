@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <optional>
 #include <utility>
+#include "devices/host_path_device.h"
 #include "devices/host_path_entry.h"
 #include "third_party/utfcpp/source/utf8.h"
 #include "xenia/base/literals.h"
@@ -58,6 +59,14 @@ bool ContainsManagedLeaf(const std::filesystem::path& parent,
   return !relative.empty() && !relative.is_absolute() &&
          *relative.begin() != "..";
 }
+std::filesystem::path ManagedRootRelative(
+    const std::filesystem::path& path,
+    const std::shared_ptr<const filesystem::HostStorageDirectoryIdentity>& root) {
+  // The retained directory identity represents its own root with an empty
+  // coordinate. Preserve all other path components for physical validation.
+  return root && path != root->path()
+      ? path.lexically_relative(root->path()) : std::filesystem::path{};
+}
 }  // namespace
 bool ManagedFileRegistry::Register(std::shared_ptr<ManagedFileService> service) {
   // An inner lock release cannot undo a caller's recursive GCRC ownership.
@@ -96,7 +105,7 @@ bool ManagedFileRegistry::Register(std::shared_ptr<ManagedFileService> service) 
 std::shared_ptr<ManagedFileService> ManagedFileRegistry::Find(
     const std::filesystem::path& path,
     std::shared_ptr<const filesystem::HostStorageDirectoryIdentity> root) const {
-  const auto relative=root ? path.lexically_relative(root->path()) : std::filesystem::path{};
+  const auto relative = ManagedRootRelative(path, root);
   auto lock = namespace_.Acquire();
   const Row* lexical_tombstone=nullptr;
   for (auto it=services_.rbegin();it!=services_.rend();++it) {
@@ -119,7 +128,7 @@ std::shared_ptr<ManagedFileService> ManagedFileRegistry::Find(
 bool ManagedFileRegistry::Protects(const std::filesystem::path& path,
     bool subtree,
     std::shared_ptr<const filesystem::HostStorageDirectoryIdentity> root) const {
-  const auto relative=root ? path.lexically_relative(root->path()) : std::filesystem::path{};
+  const auto relative = ManagedRootRelative(path, root);
   auto lock = namespace_.Acquire();
   for (const auto& service : services_) {
     if (SameManagedLeaf(service.path, path) ||
@@ -272,7 +281,7 @@ VirtualFileSystem::PrepareDeviceRegistration(std::unique_ptr<Device>& device,
     }
   };
   observation.At(7);
-  if (!device->AdmitGuestStorage(error, diagnostic, &preparation)) {
+  if (!device->AdmitPreparedGuestStorage(error, diagnostic, &preparation)) {
     classify_cancellation();
     observation.Capture(__LINE__); return {};
   }
@@ -616,32 +625,48 @@ namespace {
 bool MountPathMatches(std::string_view path, std::string_view mount_path);
 }
 
+const std::shared_ptr<Device>* VirtualFileSystem::MountedPathDevice(std::string_view path) const {
+  const std::shared_ptr<Device>* selected = nullptr;
+  for (const auto& device : devices_) {
+    if (MountPathMatches(path, device->mount_path()) &&
+        (!selected || device->mount_path().size() > (*selected)->mount_path().size())) {
+      selected = &device;
+    }
+  }
+  return selected;
+}
+
 bool VirtualFileSystem::SymbolicLinkCurrent(const SymbolicLink& link) const {
   if (!link.expected_device) { return true; }
   // Compare control-block identity without weak.lock(): the last strong
   // reference must never be destroyed in this namespace interval.
-  return std::ranges::any_of(devices_, [&](const auto& device) {
+  const auto is_expected = [&](const auto& device) {
     return device.get() == link.expected_device &&
            !link.device.owner_before(device) &&
            !device.owner_before(link.device) && !device->namespace_retiring();
-  });
+  };
+  if (!link.canonical_directory) return std::ranges::any_of(devices_, is_expected);
+
+  const auto* current = MountedPathDevice(link.target);
+  if (!current || !is_expected(*current)) return false;
+  const auto* host = static_cast<const HostPathDevice*>(current->get());
+  const auto relative = std::string_view(link.target).substr(
+      std::min(link.target.size(), host->mount_path().size()));
+  const auto* directory = host->ResolveCanonicalEntry(relative);
+  return directory && directory->MatchesCheckpointCoordinate(*link.canonical_directory);
 }
 
 bool VirtualFileSystem::SymbolicLinkAllowsPath(const SymbolicLink& link,
                                                std::string_view path) const {
   if (!link.expected_device) { return true; }
-  const Device* selected = nullptr;
-  for (const auto& device : devices_) {
-    if (MountPathMatches(path, device->mount_path()) &&
-        (!selected || device->mount_path().size() > selected->mount_path().size())) {
-      selected = device.get();
-    }
-  }
+  const auto* mounted = MountedPathDevice(path);
+  const Device* selected = mounted ? mounted->get() : nullptr;
   // A nested mount must be a real child of the selected source. A different
   // same-prefix device or a chained generic alias cannot borrow its authority.
   for (auto* node = selected; node; node = node->mount_parent().get()) {
     if (node == link.expected_device) {
-      return SymbolicLinkCurrent(link) && !selected->namespace_retiring();
+      // TranslateSymbolicPath already checked this link under the same lock.
+      return !selected->namespace_retiring();
     }
   }
   return false;
@@ -679,6 +704,38 @@ X_STATUS VirtualFileSystem::RegisterDeviceSymbolicLink(std::string_view path,
     issued = std::move(token);
     return X_STATUS_SUCCESS;
   } catch (...) { return X_STATUS_NO_MEMORY; }
+}
+
+std::optional<X_STATUS> VirtualFileSystem::RegisterCanonicalDirectorySymbolicLink(
+    std::string_view path, std::string_view target) {
+  try {
+    auto lock = global_critical_region_.Acquire();
+    std::string translated;
+    const auto disconnected = HostStorageError(std::make_error_code(std::errc::no_such_device));
+    const auto status = TranslateSymbolicPath(target, translated);
+    if (status == disconnected) return status;
+    if (XFAILED(status)) return std::nullopt;
+    const auto* selected = MountedPathDevice(translated);
+    const auto* host = selected ? dynamic_cast<const HostPathDevice*>(selected->get()) : nullptr;
+    if (!host || !host->canonical_metadata_mount()) return std::nullopt;
+    if (host->namespace_retiring()) return disconnected;
+
+    const auto relative = std::string_view(translated).substr(
+        std::min(translated.size(), host->mount_path().size()));
+    auto* directory = host->ResolveCanonicalEntry(relative);
+    if (!directory) return X_STATUS_OBJECT_NAME_NOT_FOUND;
+    if (!(directory->attributes() & kFileAttributeDirectory)) return X_STATUS_NOT_A_DIRECTORY;
+    auto coordinate = directory->RetainCheckpointCoordinate();
+    std::shared_ptr<const SymbolicLinkToken> token;
+    const auto registered = RegisterDeviceSymbolicLink(path, translated, *selected, token);
+    if (XSUCCEEDED(registered)) {
+      // Publication and directory binding share the same namespace interval.
+      symlinks_.find(token->alias_)->second.canonical_directory = std::move(coordinate);
+    }
+    return registered;
+  } catch (const std::bad_alloc&) {
+    return X_STATUS_NO_MEMORY;
+  }
 }
 
 bool VirtualFileSystem::UnregisterSymbolicLink(const SymbolicLinkToken& expected) {
@@ -847,24 +904,12 @@ bool MountPathMatches(const std::string_view path,
 }  // namespace
 
 std::shared_ptr<Device> VirtualFileSystem::AcquirePathDevice(std::string_view path) {
-  std::shared_ptr<Device> selected;
-  {
-    // GCRC is recursive; TranslateSymbolicPath takes its bounded link copy
-    // while this same transaction excludes alias/mount replacement.
-    auto lock = global_critical_region_.Acquire();
-    std::string translated;
-    if (XFAILED(TranslateSymbolicPath(path,translated))) { return {}; }
-    for (const auto& device : devices_) {
-      if (MountPathMatches(translated,device->mount_path()) &&
-          (!selected || device->mount_path().size()>selected->mount_path().size())) {
-        selected=device;
-      }
-    }
-    // A withdrawing most-specific mount is a denial, never permission to
-    // reopen its parent's stale cached subtree under the same path.
-    if(selected && selected->namespace_retiring())return {};
-  }
-  return selected;
+  auto lock = global_critical_region_.Acquire();
+  std::string translated;
+  if (XFAILED(TranslateSymbolicPath(path, translated))) return {};
+  const auto* selected = MountedPathDevice(translated);
+  // A withdrawing mount denies access before the caller can use its parent.
+  return selected && !(*selected)->namespace_retiring() ? *selected : nullptr;
 }
 
 Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
@@ -873,59 +918,41 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
   if (XFAILED(TranslateSymbolicPath(path, normalized_path))) {
     return nullptr;
   }
+  return ResolveTranslatedPath(normalized_path, path);
+}
 
+Entry* VirtualFileSystem::ResolveTranslatedPath(std::string_view path,
+                                                std::string_view requested_path) {
   // Find the device with the longest matching mount path. Devices nest, e.g.
   // \Device\Harddisk0\Partition1\Content lives inside \Device\Harddisk0, so the
   // most specific mount must win regardless of registration order.
-  Device* device = nullptr;
-  for (const auto& d : devices_) {
-    if (MountPathMatches(normalized_path, d->mount_path()) &&
-        (!device || d->mount_path().size() > device->mount_path().size())) {
-      device = d.get();
-    }
-  }
+  const auto* selected = MountedPathDevice(path);
+  auto* device = selected ? selected->get() : nullptr;
   if (device && device->namespace_retiring()) { return nullptr; }
   if (!device) {
     // Supress logging the error for ShaderDumpxe:\CompareBackEnds as this is
     // not an actual problem nor something we care about.
-    if (path != "ShaderDumpxe:\\CompareBackEnds") {
-      XELOGE("ResolvePath({}) failed - device not found", path);
+    if (requested_path != "ShaderDumpxe:\\CompareBackEnds") {
+      XELOGE("ResolvePath({}) failed - device not found", requested_path);
     }
     return nullptr;
   }
 
-  auto relative_path = normalized_path.substr(
-      std::min(normalized_path.size(), device->mount_path().size()));
+  const auto relative_path =
+      path.substr(std::min(path.size(), device->mount_path().size()));
   return device->ResolvePath(relative_path);
 }
 
-X_STATUS VirtualFileSystem::RenameEntry(Entry* entry,
-                                        const std::string_view target_path,
-                                        bool replace_existing,
-    std::shared_ptr<const filesystem::HostStorageFileLease> permitted) {
+X_STATUS VirtualFileSystem::RenameEntry(
+    Entry *entry, const std::string_view target_path, bool replace_existing,
+    std::shared_ptr<const filesystem::HostStorageFileLease> permitted,
+    bool *mutation_entered) {
   // One lock, so the new folder can't go away before the entry moves into it.
   auto global_lock = global_critical_region_.Acquire();
   return entry->Rename(ResolvePath(xe::utf8::find_base_guest_path(target_path)),
                        xe::utf8::find_name_from_guest_path(target_path),
-                       replace_existing, std::move(permitted));
-}
-
-Entry* VirtualFileSystem::ResolveMountRoot(const std::string_view path) {
-  auto global_lock = global_critical_region_.Acquire();
-  std::string normalized_path;
-  if (XFAILED(TranslateSymbolicPath(path, normalized_path))) {
-    return nullptr;
-  }
-  for (const auto& d : devices_) {
-    std::string_view mount_path = d->mount_path();
-    if (!mount_path.empty() && mount_path.back() == '\\') {
-      mount_path.remove_suffix(1);
-    }
-    if (xe::utf8::equal_case(normalized_path, mount_path)) {
-      return d->namespace_retiring() ? nullptr : d->ResolvePath("");
-    }
-  }
-  return nullptr;
+                       replace_existing, std::move(permitted),
+                       mutation_entered);
 }
 
 Entry* VirtualFileSystem::CreatePath(const std::string_view path,
@@ -991,29 +1018,43 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
   // TODO(gibbed): should 'is_directory' remain as a bool or should it be
   // flipped to a generic FileAttributeFlags?
 
-  if (root_entry && root_entry->device()->namespace_retiring()) {
-    return HostStorageError(std::make_error_code(std::errc::no_such_device));
+  if (root_entry) {
+    const auto* host_root = dynamic_cast<const HostPathEntry*>(root_entry);
+    if (root_entry->device()->namespace_retiring() ||
+        (host_root && host_root->IsDetachedCanonicalEntry())) {
+      return HostStorageError(std::make_error_code(std::errc::no_such_device));
+    }
   }
-  std::string redirected_path;
-  std::string_view path=requested_path;
-  if(root_entry && !path.empty()) {
+  std::string translated;
+  std::string_view path = requested_path;
+  if (root_entry && !path.empty()) {
     // RootDirectory is a retained Entry, but a relative path may cross a real
     // registered child mount. Resolve that same absolute guest path through
     // the common namespace instead of its parent's stale cached children.
     // Source constraints below still reject foreign or retiring descendants.
-    const auto absolute=xe::utf8::join_guest_paths(root_entry->absolute_path(),path);
-    std::string translated;
-    const auto translated_status=TranslateSymbolicPath(absolute,translated);
-    if(XFAILED(translated_status))return translated_status;
-    Device* selected=nullptr;
-    for(const auto& device:devices_)
-      if(MountPathMatches(translated,device->mount_path()) &&
-          (!selected || device->mount_path().size()>selected->mount_path().size()))selected=device.get();
-    if(selected && selected->namespace_retiring())
+    const auto absolute =
+        xe::utf8::join_guest_paths(root_entry->absolute_path(), path);
+    const auto status = TranslateSymbolicPath(absolute, translated);
+    if (XFAILED(status)) return status;
+    const auto* selected = MountedPathDevice(translated);
+    if (selected && (*selected)->namespace_retiring()) {
       return HostStorageError(std::make_error_code(std::errc::no_such_device));
-    if(selected && selected!=root_entry->device()) {
-      redirected_path=absolute;path=redirected_path;root_entry=nullptr;
     }
+    if (selected && selected->get() != root_entry->device()) {
+      root_entry = nullptr;
+    }
+  }
+  if (!root_entry) {
+    // Resolve the complete name before splitting parent and leaf. A SYSTEM
+    // alias to a subdirectory can itself be opened, including for enumeration.
+    if (translated.empty()) {
+      const auto status = TranslateSymbolicPath(path, translated);
+      if (XFAILED(status)) {
+        *out_action = FileAction::kDoesNotExist;
+        return status;
+      }
+    }
+    path = translated;
   }
 
   // Cleanup access.
@@ -1034,31 +1075,48 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
   // An exact folder-backed mount may have no parent in the guest tree, or
   // its parent may be a different backend (the HDD parent is a NullDevice).
   // Do not require that parent to contain a placeholder for the mounted root.
-  Entry* mount_root = !root_entry ? ResolveMountRoot(path) : nullptr;
-  const bool host_mount_root =
-      dynamic_cast<HostPathEntry*>(mount_root) != nullptr;
-  auto base_path = xe::utf8::find_base_guest_path(path);
-  if (!base_path.empty()) {
-    parent_entry = !root_entry ? ResolvePath(base_path)
-                               : root_entry->ResolvePath(base_path);
-    if (!parent_entry && !host_mount_root) {
+  Entry* mount_root = nullptr;
+  if (!root_entry) {
+    const auto* selected = MountedPathDevice(path);
+    if (selected) {
+      if ((*selected)->namespace_retiring()) {
+        *out_action = FileAction::kDoesNotExist;
+        return HostStorageError(std::make_error_code(std::errc::no_such_device));
+      }
+      std::string_view mount_path = (*selected)->mount_path();
+      if (mount_path.ends_with('\\')) mount_path.remove_suffix(1);
+      if (xe::utf8::equal_case(path, mount_path)) {
+        mount_root = (*selected)->ResolvePath("");
+      }
+    }
+  }
+  const auto base_path = xe::utf8::find_base_guest_path(path);
+  const auto file_name = xe::utf8::find_name_from_guest_path(path);
+  if (mount_root) {
+    entry = mount_root;
+  } else if (!base_path.empty()) {
+    parent_entry = root_entry ? root_entry->ResolvePath(base_path)
+                              : ResolveTranslatedPath(base_path, base_path);
+    if (!parent_entry) {
       *out_action = FileAction::kDoesNotExist;
       return X_STATUS_OBJECT_PATH_NOT_FOUND;
     }
-
-    auto file_name = xe::utf8::find_name_from_guest_path(path);
-    entry = parent_entry ? parent_entry->GetChild(file_name) : nullptr;
-    // An exact registered folder mount is authoritative, just as in
-    // ResolvePath, regardless of its parent's backend or cached children.
-    // A raw placeholder with no registered folder mount remains unchanged.
-    if (mount_root &&
-        (host_mount_root || dynamic_cast<HostPathEntry*>(parent_entry))) {
-      entry = mount_root;
+    entry = parent_entry->GetChild(file_name);
+  } else if (root_entry) {
+    if (path.empty()) {
+      entry = root_entry;
+    } else {
+      // A one-component RootDirectory lookup still has a parent even when
+      // the leaf does not exist. Keep it for source checks and leaf policy.
+      parent_entry = root_entry;
+      entry = parent_entry->GetChild(file_name);
     }
-  } else if (path.empty() && root_entry) {
-    entry = root_entry;
   } else {
-    entry = !root_entry ? ResolvePath(path) : root_entry->GetChild(path);
+    entry = ResolveTranslatedPath(path, requested_path);
+  }
+  if (parent_entry && !(parent_entry->attributes() & kFileAttributeDirectory)) {
+    *out_action = FileAction::kDoesNotExist;
+    return X_STATUS_NOT_A_DIRECTORY;
   }
 
   // Selected ordinary media never grants a weaker handle than requested.
@@ -1120,9 +1178,8 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
   } else if (!entry) {
     if (auto* host = dynamic_cast<HostPathEntry*>(parent_entry)) {
       managed_path = host->host_path() /
-          xe::to_path(xe::utf8::find_name_from_guest_path(path));
-      managed_guest_path = xe::utf8::join_guest_paths(host->path(),
-          xe::utf8::find_name_from_guest_path(path));
+          xe::to_path(file_name);
+      managed_guest_path = xe::utf8::join_guest_paths(host->path(), file_name);
       managed_device = host->device()->weak_from_this().lock();
     }
   }
@@ -1157,13 +1214,26 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
     return X_STATUS_ACCESS_DENIED;
   }
 
-  // A selected root cannot be replaced. Check alias roots too: a bare alias
-  // has no base path and therefore never enters the parent lookup above.
+  // A prepared cache workspace belongs to this exact member mount. The
+  // ordinary alias/source and managed-file checks above apply before it can
+  // open a private stage. Host stage I/O runs outside the namespace lock.
+  if (auto* host = dynamic_cast<HostPathDevice*>(managed_device.get())) {
+    if (auto workspace = host->WorkingAvatarCache(managed_guest_path)) {
+      if (caller_owns_namespace) {
+        return HostStorageError(std::make_error_code(std::errc::device_or_resource_busy));
+      }
+      const auto relative = xe::to_path(xe::utf8::fix_path_separators(
+          managed_guest_path, std::filesystem::path::preferred_separator));
+      lifetime_lock.unlock();
+      return workspace->Open(std::static_pointer_cast<HostPathDevice>(managed_device),
+                             relative, creation_disposition, desired_access,
+                             is_directory, is_non_directory, out_file, out_action);
+    }
+  }
+
+  // A selected mount or retained RootDirectory cannot be replaced.
   const bool protected_root =
-      entry && ((path.empty() && entry == root_entry) ||
-                (entry == mount_root &&
-                 (host_mount_root ||
-                  dynamic_cast<HostPathEntry*>(parent_entry))));
+      entry && (entry == mount_root || (path.empty() && entry == root_entry));
   if (protected_root &&
       (creation_disposition == FileDisposition::kSuperscede ||
        creation_disposition == FileDisposition::kOverwrite ||
@@ -1191,7 +1261,10 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
     if (parent_entry && entry->device() == parent_entry->device()) {
       const auto* host_path = dynamic_cast<const xe::vfs::HostPathEntry*>(entry);
 
-      if (host_path) {
+      // The signed namespace is authoritative until its successor is applied.
+      // A physical change ahead of publication cannot turn an existing member
+      // into a create candidate. Opening still checks the real host backing.
+      if (host_path && !host_path->HasCanonicalNamespaceMetadata()) {
         // A logical HDD child may retain an installed read-only source. The
         // primary parent's host path is not that child's physical backing.
         auto const& file_path = host_path->host_path();
@@ -1293,8 +1366,10 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry,
   }
   if (!entry) {
     // Create if needed (either new or as a replacement).
-    entry = CreatePath(
-        path, !is_directory ? kFileAttributeNormal : kFileAttributeDirectory);
+    const auto attributes =
+        is_directory ? kFileAttributeDirectory : kFileAttributeNormal;
+    entry = parent_entry ? parent_entry->CreateEntry(file_name, attributes)
+                         : CreatePath(path, attributes);
     if (!entry) {
       return X_STATUS_ACCESS_DENIED;
     }

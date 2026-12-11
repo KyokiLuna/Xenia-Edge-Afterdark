@@ -70,6 +70,8 @@ class ProfileStorageLease final {
 struct ProfileGpdModelStamp {
   uint64_t sign_in_generation = 0;
   uint64_t model_version = 0;
+  friend bool operator==(const ProfileGpdModelStamp&,
+                         const ProfileGpdModelStamp&) = default;
 };
 }  // namespace xe::kernel::xam
 #endif

@@ -21,6 +21,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
+#include "xenia/base/native_system_ui_trace.h"
 #include "xenia/base/profiling.h"
 #include "xenia/base/string.h"
 #include "xenia/cpu/cpu_flags.h"
@@ -31,9 +32,12 @@
 #include "xenia/cpu/ppc/ppc_opcode_info.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/xex_module.h"
+#include "xenia/kernel/native_avatar_service.h"
 #include "xenia/kernel/native_profile_identity_owner.h"
+#include "xenia/kernel/native_media_contract.h"
 #include "xenia/kernel/native_xmsg_provenance.h"
 #include "xenia/kernel/native_content_resolve.h"
+#include "xenia/kernel/native_media_service.h"
 DEFINE_bool(
     break_on_unimplemented_instructions, true,
     "Break to the host debugger (or crash if no debugger attached) if an "
@@ -239,6 +243,56 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
         ContextBarrier();CallExtern(builtins()->native_xmsg_instruction);break;
       }
     }
+    if (cvars::native_system_ui_trace) {
+      constexpr auto cache_sites = kernel::NativeAvatarService::kCacheInstructions;
+      for (size_t i = 0; i < cache_sites.size(); ++i) {
+        const auto& site = cache_sites[i];
+        if (start_address == site.function && address == site.address && code == site.word) {
+          ContextBarrier();
+          CallExtern(builtins()->native_avatar_cache[i]);
+          break;
+        }
+      }
+    }
+    const auto dash_terminal=kernel::NativeXmsgProvenance::DashTerminalSites();
+    for(size_t i=0;i<dash_terminal.size();++i){
+      if (i >= kernel::NativeXmsgProvenance::kDashPrivateTerminalSiteCount &&
+          !kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement) break;
+      const auto& site=dash_terminal[i];
+      if(start_address==site.function && address==site.address && code==site.word){
+        ContextBarrier();CallExtern(builtins()->native_xmsg_dash_terminal[i]);break;
+      }
+    }
+    if (kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
+        start_address == kernel::NativeMediaTitleReadOrdinal::kEntry) {
+      const auto& read = kernel::NativeMediaTitleReadOrdinal::kCuts;
+      for (size_t i = 0; i < std::size(read); ++i) {
+        if (address == read[i].address && code == read[i].word) {
+          ContextBarrier();
+          CallExtern(builtins()->native_media_dash_read[i]);
+          break;
+        }
+      }
+    }
+    using Media = kernel::NativeMediaService;
+    if constexpr (Media::kEnableStockDashVideoOpen) {
+      for (size_t i = 0; i < std::size(Media::kStockVideoSites); ++i) {
+        const auto& site = Media::kStockVideoSites[i];
+        if (start_address == site.function && address == site.address && code == site.word) {
+          ContextBarrier();
+          CallExtern(builtins()->native_media_stock_video[i]);
+          break;
+        }
+      }
+    }
+    // Genuine source-list caller resumes after its BL: the original
+    // instruction uses the row result to choose whether to publish its count.
+    if(start_address==0x81863130 && address==0x818631C4 && code==0x7C7B1B79){
+      ContextBarrier();CallExtern(builtins()->native_media_dash_return[0]);
+    }
+    if(start_address==0x81706738 && address==0x8170676C && code==0x817F0008){
+      ContextBarrier();CallExtern(builtins()->native_media_dash_return[1]);
+    }
     if(start_address==kernel::NativeContentResolve::kProducerFunction &&
        address==kernel::NativeContentResolve::kProducerInstruction &&
        code==kernel::NativeContentResolve::kProducerWord){
@@ -258,6 +312,38 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
       Comment("UNIMPLEMENTED!");
       if (cvars::break_on_unimplemented_instructions) {
         DebugBreak();
+      }
+    } else if (kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
+               (address == kernel::NativeXmsgProvenance::kDashTitleReadCall ||
+                address == kernel::NativeXmsgProvenance::kDashTitleCancelCall ||
+                address == kernel::NativeXmsgProvenance::kDashTitleCancelLink ||
+                address == kernel::NativeMediaDashVideoQuery::kPublicRead.instruction ||
+                address == kernel::NativeMediaDashVideoQuery::kPublicCancel.instruction)) {
+      auto* call = last_instr();
+      if (call->opcode == &OPCODE_CALL_info && !(call->flags & CALL_TAIL)) {
+        using Provenance = kernel::NativeXmsgProvenance;
+        const auto* target = call->src1.symbol;
+        const auto target_address = target->address();
+        const auto behavior = target->behavior();
+        const bool wrapper_link = behavior == Function::Behavior::kDefault &&
+            (Provenance::IsDashTitleReadLink(start_address, address, code, target_address) ||
+             Provenance::IsDashTitleCancelCall(start_address, address, code, target_address));
+        const bool cancel_import = behavior == Function::Behavior::kExtern &&
+            Provenance::IsDashTitleCancelLink(start_address, address, code, target_address);
+        if (wrapper_link || cancel_import) call->flags |= CALL_WITNESS_DASH_IMPORT;
+      }
+    } else if (address == kernel::NativeXmsgProvenance::kDashImportInstruction ||
+               address == kernel::NativeXmsgProvenance::kDashQueryInitSites[0].instruction ||
+               address == kernel::NativeXmsgProvenance::kDashQueryInitSites[1].instruction ||
+               (kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
+                (address == kernel::NativeMediaDashVideoQuery::kInitImport.instruction ||
+                 address == kernel::NativeMediaDashVideoStart::kCall))) {
+      auto* call = last_instr();
+      if (call->opcode == &OPCODE_CALL_info && !(call->flags & CALL_TAIL) &&
+          call->src1.symbol->behavior() == Function::Behavior::kExtern &&
+          kernel::NativeXmsgProvenance::IsDashImportLink(start_address, address, code,
+                                                        call->src1.symbol->address())) {
+        call->flags |= CALL_WITNESS_DASH_IMPORT;
       }
     }
   }

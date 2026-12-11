@@ -27,6 +27,7 @@
 #include "xenia/cpu/xex_module.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/console_signing_identity.h"
+#include "xenia/kernel/util/crypto_utils.h"
 #include "xenia/kernel/util/guest_io_buffer.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_crypt.h"
@@ -943,6 +944,71 @@ dword_result_t XeKeysGetConsoleID_entry(dword_t raw_bytes,dword_t text,
   return ConsoleSigningIdGuest(*kernel->memory(),*identity,raw_bytes,text);
 }
 DECLARE_XBOXKRNL_EXPORT1(XeKeysGetConsoleID,kNone,kImplemented);
+
+// 17559 XAM passes the Account family selector and fixed member sizes. In
+// 81686978 the length DWORD is an output, including on the first call where
+// that stack slot has no initialized capacity. Other selectors and payload
+// families need their own key and ABI evidence.
+dword_result_t XeKeysObfuscate_entry(dword_t selector, dword_t input_address,
+                                     dword_t input_size,
+                                     dword_t output_address,
+                                     dword_t size_address,
+                                     const ppc_context_t& context) {
+  if (selector != 1 || input_size != util::kAccountPayloadSize) {
+    return X_STATUS_NOT_SUPPORTED;
+  }
+  auto* kernel = context->kernel_state;
+  if (!kernel) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  auto& memory = *kernel->memory();
+  util::AccountPayload payload;
+  auto status = util::ReadGuestIoBuffer(memory, input_address, payload);
+  if (XSUCCEEDED(status)) {
+    util::AccountConfounder confounder;
+    status = X_STATUS_UNSUCCESSFUL;
+    if (XeCryptHostRandom(confounder)) {
+      util::AccountEnvelope wire;
+      util::EncodeAccount(payload, wire, confounder, false);
+      const xe::be<uint32_t> length = wire.size();
+      const util::GuestIoWrite writes[] = {
+          {output_address, wire},
+          {size_address, {reinterpret_cast<const uint8_t*>(&length), 4}}};
+      status = util::WriteGuestIoBuffers(memory, writes);
+    }
+  }
+  mbedtls_platform_zeroize(payload.data(), payload.size());
+  return status;
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysObfuscate, kNone, kSketchy);
+
+dword_result_t XeKeysUnObfuscate_entry(dword_t selector, dword_t input_address,
+                                       dword_t input_size,
+                                       dword_t output_address,
+                                       dword_t size_address,
+                                       const ppc_context_t& context) {
+  auto* kernel = context->kernel_state;
+  if (!kernel || selector != 1 || input_size != util::kAccountEnvelopeSize) {
+    return 0;
+  }
+  auto& memory = *kernel->memory();
+  util::AccountEnvelope wire;
+  if (XFAILED(util::ReadGuestIoBuffer(memory, input_address, wire))) {
+    return 0;
+  }
+  util::AccountPayload payload;
+  if (!util::DecodeAccount(wire, payload, false)) {
+    return 0;
+  }
+  const xe::be<uint32_t> length = payload.size();
+  const util::GuestIoWrite writes[] = {
+      {output_address, payload},
+      {size_address, {reinterpret_cast<const uint8_t*>(&length), 4}}};
+  const auto status = util::WriteGuestIoBuffers(memory, writes);
+  mbedtls_platform_zeroize(payload.data(), payload.size());
+  return XSUCCEEDED(status);
+}
+DECLARE_XBOXKRNL_EXPORT1(XeKeysUnObfuscate, kNone, kSketchy);
 
 dword_result_t XeKeysGetConsoleCertificate_entry(dword_t output,
                                                   const ppc_context_t& context) {

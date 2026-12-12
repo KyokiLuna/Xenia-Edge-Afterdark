@@ -110,6 +110,15 @@ struct ProfileRosterAuthority {
   struct Envelope {
     std::shared_ptr<const HostRoster> roster;
     std::array<Row, 4> rows;
+
+    struct NativeTitleSignIn {
+      uint32_t data;
+      uint64_t foreground_generation;
+    };
+    // Protected by the global region used to capture the selected roster.
+    // Each listener keeps a single pending entry per notification ID.
+    bool title_reads_ready = false;
+    std::optional<NativeTitleSignIn> pending_title_sign_in;
   };
   struct Operation;
   ProfileManager* owner = nullptr; // usable only under the existing PM gate
@@ -1103,6 +1112,7 @@ void ProfileManager::InitializeRosterAuthority() {
   a->owner = this; a->kernel = kernel_state_; a->gate = account_commit_gate_;
   a->current = std::make_shared<ProfileRosterAuthority::Envelope>();
   a->current->roster.reset(new HostRoster(std::make_shared<HostRoster::State>()));
+  a->current->title_reads_ready = true;
   a->selected.store(a->current.get(), std::memory_order_release);
   a->DiagnosticCurrent(a->current.get());a->DiagnosticSelected(a->current.get());
   roster_authority_ = std::move(a);
@@ -1239,6 +1249,32 @@ std::shared_ptr<const HostRoster> ProfileManager::CaptureCurrentUserMetadata()
   // is needed to copy the metadata shared pointer.
   return selected ? selected->roster : nullptr;
 }
+
+ProfileManager::NativeTitleSignInRoute ProfileManager::ObserveNativeTitleSignIn(
+    const std::shared_ptr<const HostRoster>& roster, uint32_t data,
+    uint64_t foreground_generation) {
+  auto global = xe::global_critical_region::AcquireDirect();
+  const auto& authority = roster_authority_;
+  if (!authority || !authority->open.load(std::memory_order_acquire) ||
+      !foreground_generation) {
+    return NativeTitleSignInRoute::kStale;
+  }
+  auto* selected = authority->selected.load(std::memory_order_acquire);
+  if (!selected || selected->roster != roster) {
+    return NativeTitleSignInRoute::kStale;
+  }
+  if (!selected->title_reads_ready ||
+      !authority->ordinary.load(std::memory_order_acquire)) {
+    selected->pending_title_sign_in =
+        ProfileRosterAuthority::Envelope::NativeTitleSignIn{
+            data, foreground_generation};
+    return NativeTitleSignInRoute::kDeferred;
+  }
+  kernel_state_->BroadcastNativeTitleNotification(
+      kXNotificationSystemSignInChanged, data, foreground_generation);
+  return NativeTitleSignInRoute::kReady;
+}
+
 std::optional<ProfileManager::CurrentUserIdentity>
 ProfileManager::CaptureCurrentUserIdentity(uint32_t slot) const {
   if (slot >= 4) return {};
@@ -2512,12 +2548,36 @@ ProfileRosterResult ProfileManager::SettleRoster(const std::shared_ptr<ProfileRo
     // pending commands remain with their real owner (the pre-map check above),
     // and any later conflicting pending mutation makes this exact Submit busy.
     std::error_code effect_error;
+    auto fail_title_effect = [&](uint32_t stage, uint8_t slot,
+                                 std::error_code error,
+                                 const ProfileGpdTransactionAttempt* attempt =
+                                     nullptr) {
+      if (effect_error) { return; }
+      effect_error = error;
+      if (!cvars::native_system_ui_trace) { return; }
+      static NativeSystemUiTraceLimiter trace;
+      trace.EmitTransition(
+          (uint64_t(stage) << 32) | uint32_t(error.value()), "profile",
+          "roster_title_effect_refused",
+          {{"operation", intent->state_->operation}, {"slot", slot},
+           {"stage", stage}, {"row_changed", changed[slot]},
+           {"error", uint32_t(error.value())},
+           {"category", error.category() == std::generic_category() ? 1u :
+               error.category() == std::system_category() ? 2u : 0u},
+           {"attempt_observed", attempt != nullptr},
+           {"attempt_state", attempt ? uint32_t(attempt->state) : 0u},
+           {"intent_durable", attempt && attempt->storage.intent_durable},
+           {"namespace_contended", attempt && attempt->namespace_contended}});
+    };
     for (uint8_t slot = 0; slot != 4; ++slot) {
       if (!selected->roster->slots()[slot].xuid) { continue; }
       if (!op->title_prepared[slot]) {
         std::error_code prepare_error;
         auto command = user_tracker_->CapturePlayedTitleMutation(prepare_error);
-        if (prepare_error) { if (!effect_error) { effect_error = prepare_error; } continue; }
+        if (prepare_error) {
+          fail_title_effect(1, slot, prepare_error);
+          continue;
+        }
         if (command) {
           const auto& row = selected->rows[slot];
           const auto volume = content_manager_.Volume(row.storage->source_id());
@@ -2525,12 +2585,13 @@ ProfileRosterResult ProfileManager::SettleRoster(const std::shared_ptr<ProfileRo
           const auto recovery = volume && volume->profile_writable() ? volume->recovery() : nullptr;
           if (!owner || owner->source() != row.storage->source() || !recovery ||
               row.model->storage() != row.storage || row.storage->retiring()) {
-            if (!effect_error) { effect_error = std::make_error_code(std::errc::no_such_device); }
+            fail_title_effect(2, slot,
+                              std::make_error_code(std::errc::no_such_device));
             continue;
           }
           command->request_id = row.model->AllocateRequestId(prepare_error);
           if (prepare_error || !command->request_id) {
-            if (!effect_error) { effect_error = prepare_error ? prepare_error : Busy(); }
+            fail_title_effect(3, slot, prepare_error ? prepare_error : Busy());
             continue;
           }
           op->title_writers[slot] = {row.model, owner, recovery, volume->mutations(),
@@ -2545,7 +2606,10 @@ ProfileRosterResult ProfileManager::SettleRoster(const std::shared_ptr<ProfileRo
         if (!attempt.error && (attempt.state == State::kCommitted ||
             attempt.state == State::kAlreadyCommitted || attempt.state == State::kAlreadyUnlocked)) {
           op->title_done[slot] = true;
-        } else if (!effect_error) { effect_error = attempt.error ? attempt.error : Busy(); }
+        } else {
+          fail_title_effect(4, slot, attempt.error ? attempt.error : Busy(),
+                            &attempt);
+        }
       }
     }
     if (effect_error) { auto result = intent->result(); result.error = effect_error; return result; }
@@ -2589,6 +2653,25 @@ ProfileRosterResult ProfileManager::SettleRoster(const std::shared_ptr<ProfileRo
     a->ordinary.store(true, std::memory_order_release);
     intent->state_->milestones.fetch_or(ProfileRosterIntent::State::kRead |
         ProfileRosterIntent::State::kWriters, std::memory_order_release);
+  }
+  {
+    // The explicit-XUID settings reader can now use the published profile map
+    // and acquire the mount lock. Let the existing TITLE listener observe the
+    // stock mask only after this lock-free handoff from roster settlement.
+    auto global = xe::global_critical_region::AcquireDirect();
+    op->before->pending_title_sign_in.reset();
+    if (a->open.load(std::memory_order_acquire) &&
+        a->ordinary.load(std::memory_order_acquire) &&
+        a->selected.load(std::memory_order_acquire) == selected.get()) {
+      selected->title_reads_ready = true;
+      const auto notification =
+          std::exchange(selected->pending_title_sign_in, std::nullopt);
+      if (notification) {
+        kernel_state_->BroadcastNativeTitleNotification(
+            kXNotificationSystemSignInChanged, notification->data,
+            notification->foreground_generation);
+      }
+    }
   }
   if (!handoff_data) { return intent->result(); }
   {

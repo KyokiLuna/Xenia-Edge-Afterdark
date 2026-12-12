@@ -1650,7 +1650,9 @@ struct ReadFixtureProfile {
   uint64_t xuid;
   std::filesystem::path path;
   std::vector<uint8_t> account, dashboard, title, appearance;
-  ReadFixtureProfile(ProfileAbiRuntime& runtime, uint64_t id, uint8_t seed)
+  ReadFixtureProfile(ProfileAbiRuntime& runtime, uint64_t id, uint8_t seed,
+                     uint32_t appearance_id = kReadAppearance,
+                     std::optional<int32_t> gamerscore = 0)
       : xuid(id), path(runtime.root.path / "content" /
                        ProfileStorageLease::ProfileRelative(id)),
         appearance(1000) {
@@ -1660,12 +1662,17 @@ struct ReadFixtureProfile {
       appearance[i] = uint8_t(seed + i * 37 + (i >> 3));
     }
     GpdInfoProfile dash;
-    UserSetting appearance_setting(static_cast<UserSettingId>(kReadAppearance),
+    UserSetting appearance_setting(static_cast<UserSettingId>(appearance_id),
                                     appearance);
     UserSetting dashboard_scalar(static_cast<UserSettingId>(kReadScalar),
                                   int32_t(seed));
     dash.UpsertSetting(&appearance_setting);
     dash.UpsertSetting(&dashboard_scalar);
+    if (gamerscore) {
+      const UserSetting score(UserSettingId::XPROFILE_GAMERCARD_CRED,
+                              *gamerscore);
+      REQUIRE_FALSE(dash.UpsertSettingPreserving(score));
+    }
     dashboard = ReadFixtureSerialize(dash);
     ReadFixtureUnknown(dashboard);
     GpdInfoTitle game(kReadTitle);
@@ -1711,7 +1718,7 @@ struct ReadExAbiFixture {
   uint32_t Call(std::span<const uint64_t> users,
                 std::span<const uint32_t> settings, uint32_t output,
                 uint32_t title = kReadTitle, uint32_t user_index = XUserIndexNone,
-                uint32_t options = 0xffffffff) {
+                uint32_t options = 0xffffffff, uint16_t ordinal = 0x22a) {
     for (size_t i = 0; i != users.size(); ++i) {
       xe::store_and_swap<uint64_t>(memory.TranslateVirtual(
           allocation + uint32_t(i * 8)), users[i]);
@@ -1723,12 +1730,15 @@ struct ReadExAbiFixture {
     context.r[3] = title; context.r[4] = user_index;
     context.r[5] = users.size(); context.r[6] = users.empty() ? 0 : allocation;
     context.r[7] = settings.size(); context.r[8] = allocation + 0x200;
-    context.r[9] = options; context.r[10] = Size();
+    const bool extended = ordinal == 0x22a;
+    context.r[9] = extended ? options : Size();
+    context.r[10] = extended ? Size() : output;
     xe::store_and_swap<uint32_t>(memory.TranslateVirtual(
-        util::get_arg_stack_ptr<uint32_t>(&context, 0)), output);
+        util::get_arg_stack_ptr<uint32_t>(&context, 0)), extended ? output : 0);
     xe::store_and_swap<uint32_t>(memory.TranslateVirtual(
         util::get_arg_stack_ptr<uint32_t>(&context, 1)), 0);
-    const auto* entry = emulator.export_resolver()->GetExportByOrdinal("xam.xex", 0x22a);
+    const auto* entry =
+        emulator.export_resolver()->GetExportByOrdinal("xam.xex", ordinal);
     REQUIRE(entry); REQUIRE(entry->function_data.trampoline);
     entry->function_data.trampoline(&context);
     return uint32_t(context.r[3]);
@@ -1788,6 +1798,57 @@ TEST_CASE("ReadEx observes signed-out canonical multi-XUID settings without defa
     CHECK_FALSE(runtime.emulator->kernel_state()->xam_state()->GetUserProfile(uint32_t(slot)));
   }
   a.Unchanged(); b.Unchanged();
+}
+
+TEST_CASE("Dashboard local avatar cache receives the six stock settings in order",
+          "[kernel][profile][read_provider][abi][dashboard_avatar_cache]") {
+  // 17559 dash.xex requests this ordered batch at 0x9225ADE4/0x9225AE28.
+  // It reads the appearance at fixed offsets in the fourth result row.
+  constexpr uint32_t appearance_id = 0x63E80044;
+  constexpr std::array<uint32_t, 6> settings{
+      0x10040006, 0x402C0011, 0x10040012,
+      appearance_id, 0x7008004F, 0x61180050};
+  constexpr uint32_t requested_size =
+      8 + settings.size() * sizeof(X_USER_PROFILE_SETTING) + 44 + 1000 + 280;
+  ProfileAbiRuntime runtime;
+  ReadFixtureProfile profile(runtime, 0xe0000000000000c1ull, 91, appearance_id,
+                             std::nullopt);
+  auto* profiles =
+      runtime.emulator->kernel_state()->xam_state()->profile_manager();
+  profiles->Login(profile.xuid, 0, false);
+  REQUIRE(profiles->CaptureProfile(uint8_t(0)));
+
+  ReadExAbiFixture fixture(*runtime.emulator);
+  const std::array<uint64_t, 1> users{profile.xuid};
+  fixture.Capacity(0);
+  REQUIRE(fixture.Call(users, settings, 0, kDashboardID, 0xff, 0, 0x219) ==
+          X_ERROR_INSUFFICIENT_BUFFER);
+  REQUIRE(fixture.Required() == requested_size);
+  REQUIRE(fixture.Call(users, settings, fixture.Output(), kDashboardID, 0xff,
+                       0, 0x219) == X_ERROR_SUCCESS);
+  REQUIRE(fixture.Required() == requested_size);
+  const auto* output = fixture.memory.TranslateVirtual(fixture.Output());
+  REQUIRE(xe::load_and_swap<uint32_t>(output) == settings.size());
+  const auto records = xe::load_and_swap<uint32_t>(output + 4);
+  REQUIRE(records == fixture.Output() + 8);
+  for (size_t i = 0; i < settings.size(); ++i) {
+    const auto row = fixture.Row(i);
+    CHECK(row.setting_id == settings[i]);
+    CHECK(row.xuid == profile.xuid);
+  }
+  const auto score = fixture.Row(0);
+  CHECK(score.source == X_USER_PROFILE_SETTING_SOURCE::TITLE);
+  CHECK(score.data.type == X_USER_DATA_TYPE::INT32);
+  CHECK(score.data.data.s32 == 0);
+  // Stock loads the size and pointer directly from the result table.
+  const auto* rows = fixture.memory.TranslateVirtual(records);
+  REQUIRE(xe::load_and_swap<uint32_t>(rows + 0x98) == profile.appearance.size());
+  const auto payload = xe::load_and_swap<uint32_t>(rows + 0x9c);
+  REQUIRE(payload >= records + settings.size() * sizeof(X_USER_PROFILE_SETTING));
+  REQUIRE(payload + profile.appearance.size() <= fixture.Output() + requested_size);
+  CHECK(std::memcmp(fixture.memory.TranslateVirtual(payload), profile.appearance.data(),
+                    profile.appearance.size()) == 0);
+  CHECK(output[requested_size] == 0xa7);
 }
 
 TEST_CASE("Profile read pins have independent normal references and exact retirement",
@@ -2005,6 +2066,69 @@ TEST_CASE("Signed-out read replays the actual incomplete GPD intent before obser
     CHECK_FALSE(runtime.emulator->kernel_state()->xam_state()->GetUserProfile(uint32_t(slot)));
   }
 }
+TEST_CASE("Signed-in settings read observes the committed GPD during a live intent",
+          "[kernel][profile][read_provider][signed_settings_snapshot]") {
+  ProfileAbiRuntime runtime;
+  ReadFixtureProfile profile(runtime, 0xe000000000000a18ull, 89);
+  auto* kernel = runtime.emulator->kernel_state();
+  auto* pm = kernel->xam_state()->profile_manager();
+  pm->Login(profile.xuid, 0, false);
+  REQUIRE(pm->CaptureProfile(uint8_t(0)));
+  std::error_code error;
+  const auto model = pm->AcquireProfileGpdModel(profile.xuid, error);
+  REQUIRE(model);
+  const auto storage = model->storage();
+  const auto volume = kernel->content_manager()->Volume(storage->source_id());
+  REQUIRE(volume);
+  const auto owner = volume->intents();
+  REQUIRE(owner);
+  const auto before = GpdSnapshotStore::Load(
+      {profile.xuid, storage->source_generation(), kDashboardID},
+      storage->view());
+  REQUIRE(before.readable());
+  GpdInfoProfile edited(profile.dashboard);
+  const std::vector<uint8_t> replacement(1000, 0x42);
+  UserSetting next(static_cast<UserSettingId>(kReadAppearance), replacement);
+  REQUIRE_FALSE(edited.UpsertSettingPreserving(next));
+  const auto intended = ReadFixtureSerialize(edited);
+  const GpdIntentBinding binding{
+      storage->source_id(), storage->device_id(), profile.xuid,
+      storage->source_generation(),
+      storage->view()->path().lexically_relative(storage->source()->path()),
+      {owner->managed_identity()->uuid(), owner->managed_identity()->content_epoch(),
+       owner->managed_identity()->directory_file_id()}};
+  std::filesystem::path journal;
+  auto pending = GpdDurableIntentStore::Prepare(
+      owner, volume->recovery(), binding,
+      {{GpdIntentAction::kReplace, before, intended}}, error, journal);
+  REQUIRE(pending);
+  REQUIRE_FALSE(error);
+  REQUIRE_FALSE(journal.empty());
+
+  const std::array<uint64_t, 1> ids{profile.xuid};
+  {
+    const auto batch = pm->CaptureProfileSettingsRead(ids, kDashboardID, error);
+    REQUIRE(batch);
+    REQUIRE_FALSE(error);
+    const auto setting =
+        batch->users().front().Setting(kDashboardID, kReadAppearance, error);
+    REQUIRE(setting);
+    CHECK(std::ranges::equal(setting->get_extended_data(), profile.appearance));
+    CHECK(ReadFixtureDisk(profile.path / "FFFE07D1.gpd") == profile.dashboard);
+  }
+  const auto published = pending->Advance();
+  REQUIRE_FALSE(published.error);
+  REQUIRE(published.done_durable);
+  pending.reset();
+  const auto batch = pm->CaptureProfileSettingsRead(ids, kDashboardID, error);
+  REQUIRE(batch);
+  REQUIRE_FALSE(error);
+  const auto setting =
+      batch->users().front().Setting(kDashboardID, kReadAppearance, error);
+  REQUIRE(setting);
+  CHECK(std::ranges::equal(setting->get_extended_data(), replacement));
+}
+
 TEST_CASE("Read provider uses the actual local slot identity and cancels it on signout",
           "[kernel][profile][read_provider][slot][lifetime]") {
   ProfileAbiRuntime runtime;
@@ -4389,6 +4513,52 @@ TEST_CASE("Empty native alignment requires actual unchanged row owners and proto
   REQUIRE(pm.CancelRoster(canceled).phase == ProfileRosterPhase::kCanceled);
   CHECK_FALSE(ProfileSettingsReadTestAccess::PublishedEmptyRows(canceled));
 }
+TEST_CASE("Native title sign-in follows its readable profile publication",
+          "[kernel][profile][roster][native][title_sign_in_publication]") {
+  ProfileAbiRuntime runtime;
+  ReadFixtureProfile profile(runtime, 0xe000000000000a17ull, 87);
+  auto& pm = *runtime.emulator->kernel_state()->xam_state()->profile_manager();
+  using Route = ProfileManager::NativeTitleSignInRoute;
+  std::error_code error;
+  const auto old = pm.CaptureRosterExpected(error);
+  REQUIRE(old.roster);
+  const auto binding = ProfileSettingsReadTestAccess::ClaimRoster(pm);
+  REQUIRE(binding);
+  auto intent = pm.PrepareRoster(RosterDesired({profile.xuid, 0, 0, 0}),
+                                 old, error);
+  REQUIRE(intent);
+  const auto cell =
+      ProfileSettingsReadTestAccess::EnterNative(pm, intent, binding, error);
+  REQUIRE(ProfileSettingsReadTestAccess::Publish(cell));
+  const auto selected = pm.CaptureCurrentUserMetadata();
+  REQUIRE(selected);
+  CHECK(selected == intent->published_roster());
+  CHECK(pm.ObserveNativeTitleSignIn(old.roster, 1, 1) == Route::kStale);
+  CHECK(pm.ObserveNativeTitleSignIn(selected, 1, 1) == Route::kDeferred);
+  CHECK_FALSE(pm.CaptureProfileSettingsRead(
+      std::span<const uint64_t>(&profile.xuid, 1), kReadTitle, error));
+  CHECK(error == std::errc::device_or_resource_busy);
+
+  const auto protocol = ProfileSettingsReadTestAccess::Protocol(intent, binding);
+  REQUIRE(protocol);
+  const auto maps =
+      ProfileSettingsReadTestAccess::CommitProtocol(pm, intent, *protocol);
+  REQUIRE_FALSE(maps.error);
+  REQUIRE(maps.writers_available);
+  CHECK(pm.ObserveNativeTitleSignIn(selected, 1, 1) == Route::kReady);
+  const auto read = pm.CaptureProfileSettingsRead(
+      std::span<const uint64_t>(&profile.xuid, 1), kReadTitle, error);
+  REQUIRE(read);
+  const auto appearance =
+      read->users().front().Setting(kReadTitle, kReadAppearance, error);
+  REQUIRE(appearance);
+  CHECK(std::ranges::equal(appearance->get_extended_data(), profile.appearance));
+
+  const auto joined = ProfileSettingsReadTestAccess::Joined(intent, binding);
+  REQUIRE(joined);
+  REQUIRE_FALSE(ProfileSettingsReadTestAccess::Finalize(pm, intent, *joined).error);
+}
+
 TEST_CASE("Published nonempty no-op and real signout never become empty initial alignment",
           "[kernel][profile][roster][native][empty_initial_frame][refusal]") {
   ProfileAbiRuntime runtime;

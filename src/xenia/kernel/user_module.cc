@@ -107,35 +107,76 @@ bool UserModule::is_multi_disc_title() const {
 }
 
 X_STATUS UserModule::LoadFromFile(const std::string_view path) {
-  X_STATUS result = X_STATUS_UNSUCCESSFUL;
-
-  // Resolve the file to open.
-  // TODO(benvanik): make this code shared?
   auto fs_entry = kernel_state()->file_system()->ResolvePath(path);
   if (!fs_entry) {
     XELOGE("File not found: {}", path);
     return X_STATUS_NO_SUCH_FILE;
   }
+  return LoadFromEntry(*fs_entry, false);
+}
 
-  path_ = fs_entry->absolute_path();
+X_STATUS UserModule::LoadFromEntry(vfs::Entry& entry, bool patch_only) {
+  X_STATUS result = X_STATUS_UNSUCCESSFUL;
+  path_ = entry.absolute_path();
   name_ = utf8::find_base_name_from_guest_path(path_);
+  const auto load = [&](const void* data, size_t size) -> X_STATUS {
+    if (patch_only) {
+      constexpr uint32_t kPatchFlags = XEX_MODULE_MODULE_PATCH |
+                                       XEX_MODULE_PATCH_DELTA |
+                                       XEX_MODULE_PATCH_FULL;
+      if (size < sizeof(xex2_header)) {
+        return X_STATUS_INVALID_IMAGE_FORMAT;
+      }
+      const auto* header = static_cast<const xex2_header*>(data);
+      const uint32_t header_size = header->header_size;
+      constexpr size_t kHeaderPrefix = offsetof(xex2_header, headers);
+      constexpr size_t kMinSecuritySize =
+          offsetof(xex1_security_info, page_descriptors);
+      if (!(header->module_flags & kPatchFlags) || header_size > size ||
+          header_size < sizeof(*header) ||
+          header->security_offset > header_size ||
+          header_size - header->security_offset < kMinSecuritySize ||
+          header->header_count >
+              (header_size - kHeaderPrefix) / sizeof(xex2_opt_header)) {
+        return X_STATUS_INVALID_IMAGE_FORMAT;
+      }
+      for (uint32_t i = 0; i < header->header_count; ++i) {
+        const auto& option = header->headers[i];
+        if (option.key != XEX_HEADER_DELTA_PATCH_DESCRIPTOR) {
+          continue;
+        }
+        const uint32_t offset = option.offset;
+        constexpr size_t kDeltaPrefix =
+            offsetof(xex2_opt_delta_patch_descriptor, info);
+        if (offset > header_size || header_size - offset < kDeltaPrefix) {
+          return X_STATUS_INVALID_IMAGE_FORMAT;
+        }
+        const uint32_t length = xe::load_and_swap<uint32_t>(
+            static_cast<const uint8_t*>(data) + offset);
+        if (length < kDeltaPrefix || length > header_size - offset) {
+          return X_STATUS_INVALID_IMAGE_FORMAT;
+        }
+      }
+    }
+    return LoadFromMemory(data, size);
+  };
 
   // If the FS supports mapping, map the file in and load from that.
-  if (fs_entry->can_map()) {
+  if (entry.can_map()) {
     // Map.
-    auto mmap = fs_entry->OpenMapped(MappedMemory::Mode::kRead);
+    auto mmap = entry.OpenMapped(MappedMemory::Mode::kRead);
     if (!mmap) {
       return result;
     }
 
     // Load the module.
-    result = LoadFromMemory(mmap->data(), mmap->size());
+    result = load(mmap->data(), mmap->size());
   } else {
-    std::vector<uint8_t> buffer(fs_entry->size());
+    std::vector<uint8_t> buffer(entry.size());
 
     // Open file for reading.
     vfs::File* file = nullptr;
-    result = fs_entry->Open(vfs::FileAccess::kGenericRead, &file);
+    result = entry.Open(vfs::FileAccess::kGenericRead, &file);
     if (XFAILED(result)) {
       return result;
     }
@@ -155,7 +196,7 @@ X_STATUS UserModule::LoadFromFile(const std::string_view path) {
     }
 
     // Load the module.
-    result = LoadFromMemory(buffer.data(), bytes_read);
+    result = load(buffer.data(), bytes_read);
 
     // owned_file closes before leaving this scope on every result.
   }

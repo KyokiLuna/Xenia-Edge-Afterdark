@@ -109,6 +109,15 @@ std::optional<LocalProfileInitialRecipe> BuildInitialLocalProfile(
     if ((error=NormalizeAvatarManifest(appearance,xuid))) { return {}; }
     GpdInfoProfile dashboard;
     dashboard.InitializeMissingLocalSyncData();
+    std::vector<UserSetting> gamercard;
+    if ((error = dashboard.AppendMissingGamerscore(gamercard))) {
+      return {};
+    }
+    for (const auto& setting : gamercard) {
+      if ((error = dashboard.UpsertSettingPreserving(setting))) {
+        return {};
+      }
+    }
     // Recovered native17559 missing-setting defaults, not current legacy Gold
     // fallback or a blanket persisted collection of zero/empty binary records.
     const std::array<std::pair<UserSettingId,int32_t>,5> defaults = {{

@@ -114,7 +114,7 @@ scene requires native XUI/rendering and has separate acceptance.
 - [ ] Close the title while entry is pending. Verify one completion, released
   input ownership, and no shutdown wait. Reopen a request after a normal cancel.
 
-## Avatar editor, assets, and both CastleMiner titles
+## Avatar editor and in-game rendering
 
 - [ ] Prerequisite: installed system/editor resources and avatar asset content,
   a disposable profile, and a visible avatar-edit action. Record missing assets,
@@ -122,15 +122,35 @@ scene requires native XUI/rendering and has separate acceptance.
 - [ ] Open the avatar editor; change a visible body/clothing choice and save.
   Reopen the editor and restart. PASS requires the choice to persist and render;
   a save-success message or stored manifest alone is insufficient.
-- [ ] Confirm an installed XNA launcher/runtime and the relevant update/content
-  prerequisites before launching CastleMiner and CastleMiner Z from installed
-  content. If a prerequisite is missing, record BLOCKED rather than gameplay FAIL.
+- [ ] Launch Doritos Crash Course with that same local profile. If it opens
+  sign-in, select the profile and wait for the native picker to release input.
+  Press A at the title prompt again. The game's first activation returns after
+  opening the picker, so its close cannot advance the title screen by itself.
+- [ ] Select Single Player, USA, then Safety First. Continue offline and wait
+  until the countdown ends and the race timer starts. Capture the signed-in
+  player's avatar during the race and compare it with the saved appearance in
+  Avatar Editor. Walk and jump with the controller and record both responses.
+  Repeat after a cold start of the same AppImage. Title screens, course menus,
+  previews and countdown animation alone do not pass this check.
+
+## XNA launcher game coverage
+
+- [ ] Confirm the installed 4.0.21021.0 XNA launcher/runtime and pin the package
+  identities for CastleMiner, CastleMiner Z, Baby Maker Extreme and the supplied
+  package labeled Uncraft Me !. Record missing prerequisites separately from
+  gameplay failures.
   Install the unchanged type `00000002` containers under host `584E07D2` using
   the supported content layout, then exercise the installed launcher's chooser.
   Opening those containers as normal `default.xex` games is a separate route.
-- [ ] For each title, record launch outcome, profile selection, avatar appearance,
-  playable input, and a disposable save/reload. Use actual visible menu labels;
-  do not substitute opening a raw managed executable for the launcher path.
+- [ ] For each title, select its own package in the installed launcher and
+  record the package handoff, managed runtime entry, profile selection,
+  gameplay input, and a disposable save/reload where the title supports it.
+- [ ] In both CastleMiner games and Baby Maker Extreme, enter a gameplay scene
+  that shows the signed-in player's avatar. Compare it to the same profile's
+  saved Editor appearance after a restart. Record Baby Maker Extreme's
+  generated characters separately from the player's avatar.
+- [ ] In Uncraft Me !, reach a playable scene and record title rendering and
+  controller response independently of avatar services.
 
 ## Social cases: gated on future implementation
 

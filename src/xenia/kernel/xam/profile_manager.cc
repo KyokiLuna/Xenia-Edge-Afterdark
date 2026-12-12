@@ -628,7 +628,8 @@ enum class ProfileAdmissionReason : uint32_t {
 // No ProfileManager, Kernel, model, account, path or native owner is retained.
 class GpdLoadRefusal final {
  public:
-  GpdLoadRefusal() noexcept : enabled_(cvars::native_system_ui_trace) {}
+  explicit GpdLoadRefusal(const char* event = "gpd_load_refusal") noexcept
+      : enabled_(cvars::native_system_ui_trace), event_(event) {}
   ~GpdLoadRefusal() {
     // An inherited caller GCRC is not ours to release. Keep that real refusal
     // unchanged and do not format/log under it (as for admission diagnostics).
@@ -637,7 +638,7 @@ class GpdLoadRefusal final {
       return;
     static NativeSystemUiTraceLimiter trace;
     trace.EmitTransition((uint64_t(stage_) << 32) | error_, "profile",
-                         "gpd_load_refusal",
+                         event_,
                          {{"stage", stage_},
                           {"source_line", line_},
                           {"error", error_},
@@ -660,6 +661,7 @@ class GpdLoadRefusal final {
 
  private:
   const bool enabled_;
+  const char* event_;
   uint32_t stage_ = 0, line_ = 0, error_ = 0, category_ = 0;
 };
 class ProfileAdmissionDiagnostic final {
@@ -1493,6 +1495,7 @@ std::shared_ptr<const ProfileGpdReadModels> ProfileManager::CaptureGpdRead(
 
 std::shared_ptr<const ProfileSettingsReadBatch> ProfileManager::CaptureProfileSettingsRead(
     std::span<const uint64_t> xuids, uint32_t title, std::error_code& error) {
+  GpdLoadRefusal diagnostic("settings_snapshot_refusal");
   error.clear();
   if (xe::global_critical_region::is_held_by_current_thread()) {
     error = std::make_error_code(std::errc::operation_would_block); return {};
@@ -1502,7 +1505,9 @@ std::shared_ptr<const ProfileSettingsReadBatch> ProfileManager::CaptureProfileSe
     error = std::make_error_code(std::errc::invalid_argument); return {};
   }
   if (!CaptureSelectedRoster()) {
-    error = std::make_error_code(std::errc::device_or_resource_busy); return {};
+    error = diagnostic.Result(
+        1, std::make_error_code(std::errc::device_or_resource_busy));
+    return {};
   }
   auto preparation = account_commit_gate_->Acquire();
   if (!preparation) { error = std::make_error_code(std::errc::operation_canceled); return {}; }
@@ -1530,7 +1535,9 @@ std::shared_ptr<const ProfileSettingsReadBatch> ProfileManager::CaptureProfileSe
       // namespace admission and can wait there without the PM lock.
       std::unique_lock lock(profile_mount_mutex_, std::try_to_lock);
       if (!lock.owns_lock()) {
-        error = std::make_error_code(std::errc::device_or_resource_busy); return {};
+        error = diagnostic.Result(
+            2, std::make_error_code(std::errc::device_or_resource_busy));
+        return {};
       }
       // The explicit local inventory contains only authenticated Accounts.
       // Unknown/remote XUIDs do not become profiles by guessing a path.
@@ -1553,67 +1560,127 @@ std::shared_ptr<const ProfileSettingsReadBatch> ProfileManager::CaptureProfileSe
       }
     }
     if (!MountProfileInternal(xuid, {}, read, exact_read_source ? &*exact_read_source : nullptr)) {
-      error = std::make_error_code(std::errc::device_or_resource_busy); return {};
+      error = diagnostic.Result(
+          3, std::make_error_code(std::errc::device_or_resource_busy));
+      return {};
     }
     ProfileSettingsReadBatch::User user;
     user.xuid_ = xuid; user.use_ = use; user.native_ = native;
     native->account = CaptureDurableAccount(xuid, error);
-    if (!native->account) { return {}; }
-    native->storage = native->account->identity()->storage();
-    const auto volume = content_manager_.Volume(native->storage->source_id());
-    const auto owner = content_manager_.ProfileIntents(native->storage->source_id());
-    const auto recovery = volume && volume->profile_writable() ? volume->recovery() : nullptr;
-    if (!owner || owner->source() != native->storage->source() || !recovery) {
-      error = std::make_error_code(std::errc::no_such_device); return {};
-    }
-    // Existing coupled-GPD recovery is the prerequisite, not a writer/model
-    // permission returned to this read-only observation.
-    error = ProfileGpdTransaction::ReplayBeforeLoad(native->storage, owner, recovery,
-                                                     volume->mutations());
-    if (error) { return {}; }
-    auto load = [&](uint32_t id, bool dashboard) -> bool {
-      const auto snapshot = GpdSnapshotStore::Load(
-          {xuid, native->storage->source_generation(), id}, native->storage->view());
-      if (snapshot.error || !snapshot.token) {
-        error = snapshot.error ? snapshot.error : std::make_error_code(std::errc::io_error);
-        return false;
-      }
-      if (snapshot.token->bytes().size() >
-          filesystem::HostStorageRoot::kMaximumSnapshotBatchBytes - aggregate) {
-        error = std::make_error_code(std::errc::file_too_large); return false;
-      }
-      aggregate += snapshot.token->bytes().size();
-      native->tokens.push_back(snapshot.token);
-      if (!snapshot.readable()) { return true; } // retained real absence
-      error = ValidateProfileGpdRecords(snapshot.token->bytes(), dashboard);
-      if (error) { return false; }
-      const auto bytes = std::vector<uint8_t>(snapshot.token->bytes().begin(),
-                                             snapshot.token->bytes().end());
-      if (dashboard) { user.dashboard_ = std::make_shared<const GpdInfoProfile>(bytes); }
-      else { user.title_ = std::make_shared<const GpdInfoTitle>(id, bytes); user.title_id_ = id; }
-      return true;
-    };
-    if (!load(kDashboardID, true) || (title && title != kDashboardID && !load(title, false))) {
-      return {};
-    }
+    if (!native->account) { diagnostic.Result(4, error); return {}; }
+    const auto& identity = native->account->identity();
+    native->storage = identity->storage();
     if (native->account->token()->root() != native->storage->view()) {
       error = std::make_error_code(std::errc::state_not_recoverable); return {};
     }
-    if (native->account->token()->bytes().size() >
-        filesystem::HostStorageRoot::kMaximumSnapshotBatchBytes - aggregate) {
-      error = std::make_error_code(std::errc::file_too_large); return {};
-    }
-    aggregate += native->account->token()->bytes().size();
-    native->tokens.push_back(native->account->token());
-    error = native->account->CheckAvailable(); if (error) { return {}; }
-    {
-      // Every token keeps the SAME legitimate reserved profile view; this
-      // existing guard validates one user's observation, not a global moment.
-      auto checked = native->storage->view()->ValidateSnapshotBatch(native->tokens, error);
-      if (!checked) { return {}; }
-      if (!use->Current() || native->storage->retiring() || native->account->identity()->retired()) {
-        error = std::make_error_code(std::errc::operation_canceled); return {};
+    const auto charge = [&](const auto& token) {
+      if (token->bytes().size() >
+          filesystem::HostStorageRoot::kMaximumSnapshotBatchBytes - aggregate) {
+        error = std::make_error_code(std::errc::file_too_large);
+        return false;
       }
+      aggregate += token->bytes().size();
+      return true;
+    };
+    if (!charge(native->account->token())) {
+      return {};
+    }
+    native->tokens.push_back(native->account->token());
+    error = native->account->CheckAvailable();
+    if (error) { diagnostic.Result(7, error); return {}; }
+    const bool needs_title = title && title != kDashboardID;
+    // The signed-in model already owns a recovered, validated version of each
+    // loaded GPD. Confirm its exact files and Account together before sharing
+    // those bytes. A missing baseline or a changed file uses the normal
+    // recovery/load path.
+    const bool captured_model = [&] {
+      if (identity->slot() >= XUserMaxUserCount) {
+        return false;
+      }
+      const auto model = CaptureRosterModel(xuid);
+      if (!model || model->storage() != native->storage ||
+          model->user_slot() != identity->slot() ||
+          model->sign_in_generation() != identity->sign_in_generation()) {
+        return false;
+      }
+      std::error_code observation_error;
+      const auto read = model->CaptureSettingsRead(title, observation_error);
+      if (!read) {
+        return false;
+      }
+      native->tokens.insert(native->tokens.end(), read->tokens.begin(),
+                            read->tokens.end());
+      const auto checked = native->storage->view()->ValidateSnapshotBatch(
+          native->tokens, observation_error);
+      if (!checked || !model->IsCurrent(read->origin)) {
+        native->tokens.resize(1);
+        return false;
+      }
+      user.dashboard_ = {read->models, &read->models->dashboard};
+      if (needs_title) {
+        const auto found = read->models->titles.find(title);
+        if (found != read->models->titles.end()) {
+          user.title_ = {read->models, &found->second};
+          user.title_id_ = title;
+        }
+      }
+      return true;
+    }();
+    if (!captured_model) {
+      const auto volume = content_manager_.Volume(native->storage->source_id());
+      const auto owner = content_manager_.ProfileIntents(native->storage->source_id());
+      const auto recovery = volume && volume->profile_writable()
+                                ? volume->recovery()
+                                : nullptr;
+      if (!owner || owner->source() != native->storage->source() || !recovery) {
+        error = std::make_error_code(std::errc::no_such_device);
+        return {};
+      }
+      error = ProfileGpdTransaction::ReplayBeforeLoad(
+          native->storage, owner, recovery, volume->mutations());
+      if (error) { diagnostic.Result(5, error); return {}; }
+      auto load = [&](uint32_t id, bool dashboard) -> bool {
+        const auto snapshot = GpdSnapshotStore::Load(
+            {xuid, native->storage->source_generation(), id},
+            native->storage->view());
+        if (snapshot.error || !snapshot.token) {
+          error = snapshot.error ? snapshot.error
+                                 : std::make_error_code(std::errc::io_error);
+          return false;
+        }
+        if (!charge(snapshot.token)) {
+          return false;
+        }
+        native->tokens.push_back(snapshot.token);
+        if (!snapshot.readable()) { return true; } // retained real absence
+        error = ValidateProfileGpdRecords(snapshot.token->bytes(), dashboard);
+        if (error) { return false; }
+        const auto bytes = std::vector<uint8_t>(snapshot.token->bytes().begin(),
+                                               snapshot.token->bytes().end());
+        if (dashboard) {
+          user.dashboard_ = std::make_shared<const GpdInfoProfile>(bytes);
+        } else {
+          user.title_ = std::make_shared<const GpdInfoTitle>(id, bytes);
+          user.title_id_ = id;
+        }
+        return true;
+      };
+      if (!load(kDashboardID, true) || (needs_title && !load(title, false))) {
+        diagnostic.Result(6, error);
+        return {};
+      }
+      auto checked = native->storage->view()->ValidateSnapshotBatch(native->tokens, error);
+      if (!checked) { diagnostic.Result(8, error); return {}; }
+    } else {
+      for (size_t index = 1; index < native->tokens.size(); ++index) {
+        if (!charge(native->tokens[index])) {
+          return {};
+        }
+      }
+    }
+    if (!use->Current() || native->storage->retiring() || identity->retired()) {
+      error = std::make_error_code(std::errc::operation_canceled);
+      return {};
     }
     captured.emplace(xuid, out->users_.size()); out->users_.push_back(std::move(user));
   }

@@ -266,3 +266,183 @@ fixture assertions passed. Actual H.264/AAC playback and seeking in the
 dashboard player remain pending.
 [Optional Media Update archive](https://digiex.net/attachments/optional-media-update-12-12-2011-zip.7794/)
 MangoHud stays disabled; macOS execution remains unverified.
+
+### Doritos Crash Course with a remembered local profile
+
+The exact V86 package issued the stock sign-in request after the game's
+slot-0 A press. The first visibility event arrived before the presentation
+plane was bound. Later, the game received 852×480 native XUI frames and
+Vulkan retired their submissions, including source 1 and source 128.
+The presentation layer created image versions with a plane authority and
+then withdrew them before publication. The title screen remained visible.
+
+The same run advanced the occupied-profile startup job as far as
+`kHiddenRefresh`. Its final-readiness trace recorded
+`evaluated=0x07` and `predicate_true=0x03`. The protocol returned and
+profile maps committed. The first false predicate was
+`host_duties.writers_available`. That milestone follows the selected
+row's durable title-entry effects in `ProfileManager::SettleRoster`.
+The follow-up private AppImage captured the unchanged slot-0 profile's
+`ProfileGpdWriter::Submit` returning `operation_not_supported` before a
+durable intent or namespace contention was observed. A second trace
+confirmed that canonical Header admission refused the title-history
+transaction, including the initial title entry before controller input.
+The QA fixture had copied a signed Header into separately initialized
+storage. Its certificate belongs to the original QA console and differs
+from the replay console's certificate. The refusal applies to this
+fixture. A valid signed-profile control must retain the managed-volume
+identity and its original console identity.
+
+The fixture manifest, V86 launch record, native receipts and captures are
+under `doritos-supplied-avatar-fixture-20261212-6qhrje_3/v86-private-avatar-run-ocr-fixed`.
+The writer refusal and preserved-source receipt are in the same fixture's
+`title-effect-runtime-margin-run` directory. The canonical Header
+admission trace is in `title-effect-canonical-runtime-margin-run`.
+
+The first matching-console control used the original isolated signed
+profile, console and managed volume from the V86 Editor test. The same
+private binary recorded Doritos in play history and created
+`58410A71.gpd`. The signed Header and Dashboard GPD advanced together.
+The profile Account, game package and all 174 installed System files
+matched their starting bytes. The game reached its title screen, while
+the controller script misread the button glyph and issued no input.
+This run establishes the title-history storage result. Its screenshots
+and before/after hashes are in `title-effect-matching-console-run`.
+
+The corrected controller replay waited for the visible title-screen
+prompt and issued A. The native XUI picker became visible with Player1
+highlighted on HDD. All 11 final-readiness predicates passed and the
+presentation backend published native images. No title-history writer
+refusal was observed. The private process exited normally and preserved
+the Account, installed System and game bytes. See
+`matching-console-verified-controller-run` for the image, controller
+receipt and presentation event.
+
+The next run selected the highlighted Player1 row. The picker closed
+and Doritos displayed its title prompt for the remainder of the
+20-second observation. The native `0x224` logon call returned zero.
+The replay issued no further A press, so it establishes picker
+selection and return to the title screen. Game continuation and
+rendering the saved avatar remain open. See
+`matching-console-profile-selection-run`.
+
+The continuation replay issued a third A when the title prompt was visible
+in the capture. SYSTEM received that press at frame 3135 while the picker
+still owned input. The native `0x224/0x120424` logon then entered at frame
+3142. Its protocol return and actual overlap completion were both zero.
+The selected slot retained the same local profile, and the trace records
+all eleven host readiness predicates passing at frame 3160. The last
+sampled prepared Query had retired its Source and still saw
+`want_final_barrier` false at its own observation. The trace has no
+prepared-Query receipt after the host requested the final barrier. The
+native visibility sequence recorded only its opening event. A game
+activation and the final prepared barrier both remain unproved. The game
+package, profile Account and installed System remained intact. See
+`matching-console-title-continuation-run`.
+
+Doritos's decoded `intro/title_continue` script returns immediately after
+opening the stock picker. A subsequent title-owned A must call the game's
+local-user predicate before it can advance. The title's native user query
+returned local sign-in state 1 for slot 0 in this run. That scalar alone
+does not establish the game's per-device predicate or gameplay. See
+`native-dcc-signin-consumer-contract-readonly-v1/report.json`.
+
+### Outgoing event producer across profile data handoff
+
+The ownership-confirmed replay stayed on the same signed QA fixture.
+The native overlap returned zero, the final Source retired and all
+fourteen prepared-Query predicates passed. The SYSTEM bootstrap then
+reported `identity-step` failure and stopped before a native hide
+or title input return. The guest itself exited normally when closed.
+This moves the reproduced failure beyond the render barrier.
+
+The old producer's lifetime previously depended on locating its Job.
+Early profile-data handoff replaces `current_read_owner`. A completed
+outgoing Job also has no entry in the retirement list. Its successor
+still owes the old producer's finish after the final paint barrier.
+The successor now captures the exact producer custody when it captures
+the outgoing source. Normal finalization and superseded-Job retirement
+can spend that custody even after the outgoing Job has left the read
+projection. The bridge verifies the source and origin, records the
+single finish, and retains unrelated queued event and reader ownership.
+
+See `matching-console-ownership-confirmed-run` for the failure trace.
+
+The candidate passed 37 listener cases with 7,718 assertions and six
+wake cases with 198 assertions. Its first AppImage replay stopped in
+bootstrap alignment before the picker, without a terminal join-stage
+receipt. The follow-up private AppImage added a bounded receipt for
+refusals at that join. In that run the native logon settled, the stock
+clear Set and Query executed, and native visibility changed to zero at
+frame 3057. A subsequent controller A reached the actual Doritos splash
+sign-in branch and reopened the picker at frame 3269. This verifies
+the input handoff on that replay and leaves the game's local-user
+decision, playable course and saved-avatar rendering open.
+
+Doritos's title-side loop reads unfiltered notifications at
+`0x828875A0`. Event `0xA` sets the refresh flag before it visits the
+four user entries. The separate NULL-ID filtered poll gives no evidence
+of that refresh. The 17559 native queue checks the ID output at
+`0x816A8678`.
+
+See `profile-final-join-observer-doritos-run` for the successful handoff
+and the controller checklist for gameplay and restart acceptance.
+
+### Stock sign-in notification bridge
+
+The isolated `doritos-native-title-notification-qa` replay caught stock
+XAM calling `XNotifyBroadcast` at `0x816A93C8` with ID `0xA` and DWORD
+`1` at frames 2733 and 2913. The producer returns to `0x816E2EBC`.
+The latter event follows the stock cache-dispatch point at `0x816DC814`,
+where Afterdark publishes the matching scalar roster. The stock
+producer builds the mask from four native rows at `0x816D8720` or
+`0x816D8770`. It can supply zero when no row qualifies.
+
+In that replay the TITLE listener consumed the picker visibility
+broadcasts. Its unfiltered notification branch did not see a sign-in
+change after startup. Fresh A after the real hide at frame 2929 opened
+the picker again at frame 3289.
+
+The bridge now reserves both events at the same verified native
+listener unlock and forwards the original payload to the current
+TITLE HLE listeners after release. Only `0x9` changes the UI projection,
+input admission or host presentation. Native listeners already receive
+both broadcasts in XAM. A sign-in change cannot dispatch after its
+foreground title retires.
+
+The Release overlay passed all seven notification cases and 37
+identity-listener cases. In `doritos-native-title-notification-bridge-qa`,
+Doritos ran a fresh four-slot query after each of the stock broadcasts.
+Slot zero returned local sign-in and the other three returned unsigned.
+The next A after picker close advanced through the title's save dialog
+to the Single Player menu. The harness was terminated before selecting a
+course. The raw trace, menu capture and seal recovery are retained.
+
+## December 12 prepared-render handoff
+
+The exact rebuilt AppImage `c8d533b6fd24667d7461e229b2eb634061e949fa529e39ab7e41a57e02152e89`
+reproduced a stalled Crash Course picker on the HDD used in the cold Editor
+test. The prepared render Query at frame 2983 reported that the previous
+source had retired. The identity coordinator recorded all eleven final
+readiness conditions at frame 2985. The native renderer issued no further
+prepared Query and the picker reported no hide notification. The profile
+Account, manifest, and all 174 installed System fixtures were preserved.
+
+An earlier private race run passed when a later Query parked the renderer
+before the native hide. A separate private asset probe reproduced the stall
+after its last source-retired Query at frame 3330. The bootstrap set the
+readiness latch later in the same emulated frame. The two private traces and
+their event order are in
+`integrated-checkpoint-20261212-pg60UN/avatar-native-output-comparison-20261212/final-query-drift.json`.
+The exact AppImage result is in
+`integrated-checkpoint-20261212-pg60UN/doritos-verified-ordinary-frame-package/acceptance.json`.
+
+The render owner now closes admission for an idle ordinary picker after the
+exact roster handoff, completed hidden frame, and closed identity work. It
+uses the same lock as the native Query and retains actual transport retirement,
+presenter paint drain and roster settlement before restoring visible pixels.
+The private replay recorded the idle admission state, received the original
+hide notification, entered a timed Safety First race, and exited normally.
+The saved appearance still rendered lighter in the game. The paired replay
+and exact package control are recorded in
+`integrated-checkpoint-20261212-pg60UN/doritos-prepared-idle-20261212/paired-render-handoff.json`.

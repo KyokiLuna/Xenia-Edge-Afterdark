@@ -12,8 +12,10 @@
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string_util.h"
+#include "xenia/kernel/xam/user_settings.h"
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <ranges>
 
 namespace xe {
@@ -52,6 +54,36 @@ void GpdInfoProfile::InitializeMissingLocalSyncData() {
     data.data[7] = 1;
     UpsertEntry(&data);
   }
+}
+
+std::error_code GpdInfoProfile::AppendMissingGamerscore(
+    std::vector<UserSetting>& settings) const {
+  constexpr auto id = UserSettingId::XPROFILE_GAMERCARD_CRED;
+  if (GetEntry(static_cast<uint16_t>(GpdSection::kSetting), uint32_t(id))) {
+    return {};
+  }
+  // Use this profile's completed title records. Fresh profiles have no
+  // records. An existing score, even one we cannot interpret, is retained.
+  uint64_t score = 0;
+  for (const auto& entry : entries_) {
+    if (!IsEntryOfSection(&entry, GpdSection::kTitle) || IsSyncEntry(&entry)) {
+      continue;
+    }
+    if (entry.data.size() < sizeof(X_XDBF_GPD_TITLE_PLAYED)) {
+      return std::make_error_code(std::errc::bad_message);
+    }
+    const auto* title =
+        reinterpret_cast<const X_XDBF_GPD_TITLE_PLAYED*>(entry.data.data());
+    if (entry.info.id != uint32_t(title->title_id)) {
+      return std::make_error_code(std::errc::bad_message);
+    }
+    score += uint32_t(title->gamerscore_earned);
+    if (score > std::numeric_limits<int32_t>::max()) {
+      return std::make_error_code(std::errc::result_out_of_range);
+    }
+  }
+  settings.emplace_back(id, static_cast<int32_t>(score));
+  return {};
 }
 
 const std::vector<const X_XDBF_GPD_TITLE_PLAYED*>

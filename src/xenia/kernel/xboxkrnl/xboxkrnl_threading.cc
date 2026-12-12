@@ -2171,10 +2171,9 @@ void ExReleaseReadWriteLock_entry(pointer_t<X_ERWLOCK> lock_ptr,
                            readers_waiting_count, 0);
       return;
     }
-  }
-
-  auto readers_entry_count = --lock_ptr->readers_entry_count;
-  if (readers_entry_count) {
+    // An exclusive owner has no active reader entry to release. If no
+    // readers are queued, hand the lock directly to the next writer.
+  } else if (--lock_ptr->readers_entry_count) {
     xeKeKfReleaseSpinLock(ppc_context, &lock_ptr->spin_lock, old_irql);
     return;
   }

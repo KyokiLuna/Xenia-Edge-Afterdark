@@ -32,6 +32,7 @@
 #include "xenia/kernel/xboxkrnl/xboxkrnl_module.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xobject.h"
+#include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 
 namespace xe::kernel::xboxkrnl::test {
@@ -372,7 +373,8 @@ class KernelDataFixture {
     return entry;
   }
   uint32_t Call(const char* module, uint16_t ordinal,
-                std::initializer_list<uint64_t> arguments = {}) {
+                std::initializer_list<uint64_t> arguments = {},
+                uint32_t pcr = 0) {
     REQUIRE(arguments.size() <= 8);
     auto* entry =
         emulator->export_resolver()->GetExportByOrdinal(module, ordinal);
@@ -380,10 +382,12 @@ class KernelDataFixture {
     REQUIRE(entry->is_implemented());
     REQUIRE(entry->function_data.trampoline);
     // This is the registered HLE ABI on real Kernel/Memory, not an executed
-    // guest thread or a fabricated native Task/PPC TLS context.
+    // guest thread or native SYSTEM task. Exports using spinlocks need a
+    // writable guest PCR for IRQL and their spinlock owner field.
     PPCContext context{};
     context.virtual_membase = emulator->memory()->virtual_membase();
     std::copy(arguments.begin(), arguments.end(), context.r + 3);
+    context.r[13] = pcr;
     entry->function_data.trampoline(&context);
     return static_cast<uint32_t>(context.r[3]);
   }
@@ -465,6 +469,69 @@ TEST_CASE(
                                                               0x2F2);
   REQUIRE(required_drivers);
   CHECK_FALSE(required_drivers->is_implemented());
+}
+
+TEST_CASE("ERWLOCK release hands ownership to real dispatcher waitables",
+          "[kernel][erwlock]") {
+  KernelDataFixture fixture;
+  auto* memory = fixture.emulator->memory();
+  const uint32_t lock = memory->SystemHeapAlloc(0x38);
+  const uint32_t pcr = memory->SystemHeapAlloc(sizeof(X_KPCR));
+  REQUIRE(lock);
+  REQUIRE(pcr);
+  auto* kpcr = memory->TranslateVirtual<X_KPCR*>(pcr);
+  kpcr->current_irql = 0;
+  kpcr->prcb_data.current_cpu = 0;
+
+  auto* words = memory->TranslateVirtual<xe::be<uint32_t>*>(lock);
+  constexpr uint32_t kWriterEvent = 0x10;
+  constexpr uint32_t kReaderSemaphore = 0x20;
+  fixture.Call("xboxkrnl.exe", 0x11, {lock});
+  REQUIRE(fixture.Call("xboxkrnl.exe", 0x2DD, {lock}, pcr) == 1);
+  REQUIRE(words[0] == 0);
+  REQUIRE(words[3] == 0);
+
+  const auto release = [&]() {
+    fixture.Call("xboxkrnl.exe", 0x16, {lock}, pcr);
+    CHECK(kpcr->current_irql == 0);
+  };
+  // Seed the state after the original acquire path queues another writer.
+  // Poll the actual initialized event without spawning a blocking waiter.
+  ++words[0];
+  ++words[1];
+  SECTION("A waiting writer receives one exclusive handoff") {
+    release();
+    CHECK(words[0] == 0);
+    CHECK(words[1] == 0);
+    CHECK(words[3] == 0);
+    CHECK(fixture.Poll(lock + kWriterEvent) == X_STATUS_SUCCESS);
+    CHECK(fixture.Poll(lock + kWriterEvent) == X_STATUS_TIMEOUT);
+  }
+  SECTION("Queued readers take turns with a waiting writer") {
+    words[0] += 2;
+    words[2] += 2;
+    release();
+    CHECK(words[0] == 2);
+    CHECK(words[1] == 1);
+    CHECK(words[2] == 0);
+    CHECK(words[3] == 2);
+    CHECK(fixture.Poll(lock + kReaderSemaphore) == X_STATUS_SUCCESS);
+    CHECK(fixture.Poll(lock + kReaderSemaphore) == X_STATUS_SUCCESS);
+    CHECK(fixture.Poll(lock + kReaderSemaphore) == X_STATUS_TIMEOUT);
+    release();
+    CHECK(words[3] == 1);
+    CHECK(fixture.Poll(lock + kWriterEvent) == X_STATUS_TIMEOUT);
+    release();
+    CHECK(words[0] == 0);
+    CHECK(words[1] == 0);
+    CHECK(words[3] == 0);
+    CHECK(fixture.Poll(lock + kWriterEvent) == X_STATUS_SUCCESS);
+  }
+  release();
+  CHECK(words[0] == UINT32_MAX);
+  CHECK(words[3] == 0);
+  CHECK(fixture.Call("xboxkrnl.exe", 0x2DD, {lock}, pcr) == 1);
+  release();
 }
 
 TEST_CASE(

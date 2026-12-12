@@ -269,6 +269,154 @@ saves. Also check a matching app update, wrong-title or wrong-media rejection
 at selection, coexistence with a content-directory update, and the outcomes
 after duplicate import, cancellation and restart.
 
+#### Cache-style update identity and launch ownership
+
+The internal fixture inventory includes installed `TU_…` names from three
+titles and an early Minecraft `default.xexp`. These cases keep loose members
+and a 332-byte legacy sidecar. That sidecar has no STFS execution-information
+header. The XEX delta still carries the exact source and target versions and
+the base signature digest. The installed XNA update has a full STFS sidecar
+with package version and base version `0x32000100`. Its delta targets
+4.0.21021.0. A package row, its source module and its patched version describe
+different identities.
+
+The 17559 Updater path at `0x901028F0` consults
+`XamUpdateGetTitleUpdateSizeThreshold` and compares the download size and a
+request size limit before branching to destination handling. XAM
+`0x816CF868` returns 5 MiB when its non-data-center `PV03` expansion call
+fails and zero on its other observed branches. The Updater calls
+`XamContentGetDeviceVolumePath` on the selected-volume route. The size
+threshold does not establish the placement of an already identified cache
+package imported through the emulator.
+
+Stock XAM builds the cache name at `0x81676AF0` and appends the version
+at `0x81676E48`. The type 0x0B entry uses the `TU` prefix. The
+three numeric fields in `TU_<title>_<key>.<revision>` use the alphabet
+`0123456789ABCDEFGHIJKLMNOPQRSTUV` and widths 7, 13 and 13. The key
+packs the 32-bit base version above the 32-bit media selector. The
+directory scan at `0x816786C8` decodes the revision from the filename
+and returns it with the file size. For example, the four verified names
+below use the all-media selector zero. A name establishes the cache record
+fields, and the payload establishes which base executable can be patched.
+
+| Package evidence | Title ID | Base version | Cache revision |
+| --- | --- | --- | --- |
+| Installed member from `TU_16L62K7_0000008000000.0000000000182` | `4D530A87` | `00000002` | `00000502` |
+| Installed member from `TU_16L626M_000000C000000.00000000000O3` | `4D5308D6` | `00000003` | `00000303` |
+| Installed member from `TU_1C422AU_0000104000000.00000000000G1` | `5841095E` | `00000101` | `00000201` |
+| Pinned raw Creators Club TU2, `TU_1C4S1UH_200000C000000.0000000G000G3` | `584E07D1` | `20000003` | `20000203` |
+
+The raw Creators Club entry is a `LIVE` STFS installer package
+(`000B0000`) whose header identifies media `0EDD6F4F` despite the zero
+media selector in its cache name. Its execution and base version fields
+both read `20000003`. Three XEX delta members independently identify
+source `20000003` and target `20000203`. The packed member SHA-256 is
+`1703b6bc75b832b572d05b75d688621f9f6705331a07dcbc0abc73c595053f46`.
+The package also contains
+`HostLoader.dllp` and a nested `runtime/v2.0/NetCFUserMode.dllp`.
+The extraction checked 428 STFS blocks. This gives an intact raw cache
+fixture for import and byte retention, alongside three loose legacy fixtures
+for compatibility. The Creators Club title is separate from XNA launcher
+`584E07D2`.
+
+The native lookup at `0x816CEF28` considers two initial title-relative
+candidates before its eligible cache branch. That branch reserves one of
+three `0x248`-byte cache descriptors and issues `XamCacheOpenFile`
+with flags `0x1000`, type 0x0B, the requested title ID, then media-specific
+and all-media keys. It admits the cache result only when its revision is
+strictly greater than the base and its size is nonzero. The stock
+`XamCacheCloseFile` invalidation path sets file disposition for stale
+or empty records. Other failed probes close without invalidation. The
+flag-0x1000 path returns the name and retained cache descriptor with an
+invalid file handle. The consumer opens the translated package path
+separately. Normal close of that descriptor unlinks the cache record
+without reopening the package. Explicit invalidation can reopen that
+same path to set disposition.
+
+The registered update-volume search follows the eligible cache branch. The
+exact successful path is retained while the patch descriptor and
+`UPDATE:` are published. Teardown at `0x816CEDA8` clears the patch
+descriptor and alias, dismounts the package, and closes the retained cache
+descriptor. The cache file survives normal teardown.
+
+For a new legacy import, the native consumer therefore needs the original
+STFS package in a persistent system cache source before any per-title
+cache exists. The normal installer should prove filename, immutable
+header and delta identities together and publish through the managed
+volume transaction and reservation. The same records must feed native
+cache lookup and the host-assisted title loader. The existing managed
+content path still needs to read previously installed loose packages.
+The cache key's zero media selector cannot override a different nonzero
+Media ID in the actual package header. Normal close releases only its
+claim. Managed reset, device removal, failed import and restart need
+separate checks against the exact cache record owner.
+
+The existing host input adapter already retains the opened STFS backing.
+Use that backing for a streamed import into the managed cache source,
+including the package bytes through the STFS hash tables. The content tree
+transaction currently admits four-component package directories and a header
+sidecar. A flat cache entry needs the same storage reservation, durable
+publication and recovery guarantees at its own leaf. The per-title utility
+cache owner opens after title-update selection, retires at title exit and
+deliberately excludes SYSTEM SysCache. A system cache source must be
+available to idle import and prelaunch selection. Source registration and
+retirement determine whether pending writes may publish and whether retained
+readers may continue. An index can be rebuilt from verified flat entries.
+Do filename and payload admission on import or when opening a candidate,
+so steady-state guest I/O does not repeatedly scan or hash the cache.
+
+The private evidence directory `v86-cache-title-update-contract` contains
+the pinned XAM instruction extracts, the seven internal patch member
+digests and `stock-cache-name-and-member-proof.json` for the raw package.
+
+The shared cache name decoder passes 50 assertions across three isolated
+cases, including stock examples, ASCII case folding, both Media ID roles,
+and overflow rejection. Release syntax checks also passed for the importer,
+loader and contradiction-test follow-up. The preceding Release candidate
+retains its original source fingerprint through its own test and replay.
+
+The flat-file publisher now streams from the same retained handle used
+for STFS validation, using the managed storage guard for each write. It
+checks the input generation before rename, uses the stage's actual file
+lease during a case-insensitive no-replace publication, and reports
+publication separately from the directory durability barrier. An interrupted
+stage has a name outside the stock cache lookup grammar. Allocation or
+source failures leave the final filename absent. Recovery and retirement
+of those stages still need their registered cache owner.
+
+The focused publisher test passed 62 assertions for exact bytes and
+reopen, duplicate import, early cancellation, changed input, and
+insufficient space. The separate stock fixture probe opened the actual
+Creators Club package through Xenia's STFS reader, resolved the main and
+nested runtime patches, published using the same open handle, and verified
+the reopened file and original against the pinned SHA-256. This qualifies
+the packed-file publication step. The normal installer route, native
+`XamCacheOpenFile` and reusing this file at guest title launch still need
+runtime evidence.
+
+The integrated Release linked with the cache name binding and packed-file
+publisher. The direct filter `[legacy_cache],[host_import][title_update]`
+passed six cases with 157 assertions on protected internal storage. That
+suite includes the normal installer's rejection of contradictory title
+metadata and the independent cache file publisher.
+
+The shared loader now prepares candidates against their actual registered
+backing before publishing `UPDATE:`. It checks package Media ID when the
+header supplies it, the delta's source and target versions, and the base XEX
+signature digest. Kernel selection prefers an exact base signature, then
+the highest applicable target version, with stable device and filename
+ordering for ties. This is the current emulator policy pending confirmation
+of the stock precedence. DLLs loaded later use the selected title-owned
+device and its disc directory. A failed patch returns an NT failure before
+the loader resumes the affected executable.
+
+The normal installer currently publishes these STFS inputs through the
+existing content transaction. The focused restart fixture uses a cache-style
+filename to exercise that path, private preparation, alias contention and
+close. Cold native cache installation, the stock lookup and invalidation
+paths, and Minecraft TU0–TU6 gameplay remain unverified. The Minecraft
+acceptance needs internally available copies of the matching raw fixtures.
+
 Maintain the absolute 20 GiB free-space floor and budget peak build/import/
 backup/packaging space. Never rerun completed retention appliers. Original data
 and the previous Guide release remain recoverable. Only a new, measured

@@ -261,6 +261,10 @@ class ProfileGpdModelAuthority final
   bool IsCurrent(const ProfileGpdMutationOrigin&) const;
   std::shared_ptr<const ProfileGpdReadModels> Read(std::error_code&) const;
   std::optional<ProfileGpdReadCapture> CaptureRead(std::error_code&) const;
+  // Settings consume only the committed dashboard and requested title bytes.
+  // A title with no loaded baseline still needs the ordinary file observer.
+  std::optional<ProfileGpdReadCapture> CaptureSettingsRead(
+      uint32_t title, std::error_code&) const;
   // Filesystem reads need one real committed physical tuple, independently of
   // selected-user/Task/native-object authority. Pending publication is busy;
   // callers still validate the captured tokens under the common read fence.
@@ -358,7 +362,9 @@ class ProfileGpdModelAuthority final
   ProfileGpdModelAuthority(uint64_t, uint32_t, uint64_t,
                            std::shared_ptr<ProfileStorageLease>);
   bool IsCurrentLocked(const ProfileGpdMutationOrigin&) const;
-  std::optional<ProfileGpdReadCapture> CaptureReadImpl(std::error_code&,bool committed_file) const;
+  std::optional<ProfileGpdReadCapture> CaptureReadImpl(
+      std::error_code&, bool committed_file,
+      std::optional<uint32_t> settings_title = std::nullopt) const;
   const uint64_t xuid_, sign_in_generation_;
   const uint32_t slot_;
   const std::shared_ptr<ProfileStorageLease> storage_;

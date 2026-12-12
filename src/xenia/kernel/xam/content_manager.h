@@ -387,6 +387,8 @@ class ContentPackage {
 class InitialProfileStfsMount;
 class ContentManager {
   struct PackageAdmission;
+  struct PackageSelection;
+
  public:
   bool RegisterManagedSource(ContentSource);
   bool RegisterRequiredManagedSource(ContentSource);
@@ -579,6 +581,28 @@ class ContentManager {
                        const XCONTENT_AGGREGATE_DATA& data,
                        uint32_t& content_license,
                        const uint32_t disc_number = -1);
+  // Examine an update's exact backing before publishing the title's UPDATE:.
+  // Rejected candidates never appear in the guest namespace.
+  class PreparedTitleUpdate {
+   public:
+    ~PreparedTitleUpdate();
+    vfs::Entry* ResolveMember(std::string_view path) const;
+    uint32_t media_id() const { return media_id_; }
+
+   private:
+    friend class ContentManager;
+    PreparedTitleUpdate();
+    std::unique_ptr<PackageSelection> selection_;
+    std::shared_ptr<ContentPackage> package_;
+    std::shared_ptr<vfs::Device> device_;
+    std::string relative_root_;
+    uint32_t media_id_ = 0;
+  };
+  std::unique_ptr<PreparedTitleUpdate> PrepareTitleUpdate(
+      const XCONTENT_AGGREGATE_DATA&, uint32_t disc_number);
+  X_RESULT MountTitleUpdate(std::unique_ptr<PreparedTitleUpdate>,
+                            std::shared_ptr<vfs::Device>& device,
+                            std::string& relative_root);
   // Mounts the package stored in a file under root_name, on the host or inside
   // another device such as the disc.
   X_RESULT OpenContentFile(std::string_view root_name, std::string_view path,

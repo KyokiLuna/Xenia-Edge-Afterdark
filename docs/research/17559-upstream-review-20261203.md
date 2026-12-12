@@ -60,3 +60,11 @@ installed package, avatar, media provider, or packaging workflow changes.
 
 No commits in this interval were integrated. The finished gate needs a
 fresh head check after the integrated runtime tests and packaging.
+
+## December 12 checkpoint follow-up
+
+At 16:51 UTC the public `edge` ref was `2307bf73154da0819ccbc4e54b83ce1e6a9e48fc`.
+The one-commit delta changes only the README link for the upstream Discord.
+Excluded because Afterdark maintains independent community and release
+documentation. Source, dependency and packaging revisions are unaffected.
+[Upstream comparison](https://github.com/has207/xenia-edge/compare/c6918a28095ea1d9222d8f9d86cd7ea52f02fa24...2307bf73154da0819ccbc4e54b83ce1e6a9e48fc)

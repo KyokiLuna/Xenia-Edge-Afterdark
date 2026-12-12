@@ -23,6 +23,9 @@ namespace cpu {
 class XexModule;
 class ElfModule;
 }  // namespace cpu
+namespace vfs {
+class Entry;
+}  // namespace vfs
 namespace kernel {
 class XThread;
 class NativeImportDomain;
@@ -140,6 +143,7 @@ class UserModule : public XModule {
 
  private:
   friend class KernelState;
+  X_STATUS LoadFromEntry(vfs::Entry& entry, bool patch_only);
 
   void CalculateHash();
   void DumpImage();

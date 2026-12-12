@@ -1248,12 +1248,18 @@ std::optional<ProfileGpdReadCapture> ProfileGpdModelAuthority::CaptureRead(
     std::error_code& error) const {
   return CaptureReadImpl(error,false);
 }
+std::optional<ProfileGpdReadCapture>
+ProfileGpdModelAuthority::CaptureSettingsRead(
+    uint32_t title, std::error_code& error) const {
+  return CaptureReadImpl(error, false, title);
+}
 std::optional<ProfileGpdReadCapture> ProfileGpdModelAuthority::CaptureCommittedFileRead(
     std::error_code& error) const {
   return CaptureReadImpl(error,true);
 }
 std::optional<ProfileGpdReadCapture> ProfileGpdModelAuthority::CaptureReadImpl(
-    std::error_code& error,bool committed_file) const {
+    std::error_code& error, bool committed_file,
+    std::optional<uint32_t> settings_title) const {
   error.clear();
   std::unique_lock lock(mutex_, std::try_to_lock);
   if (!lock.owns_lock()) {
@@ -1275,6 +1281,23 @@ std::optional<ProfileGpdReadCapture> ProfileGpdModelAuthority::CaptureReadImpl(
                 storage_,
                 weak_from_this()};
   out.models = models_;
+  if (settings_title) {
+    const auto dashboard = baselines_->find(kDashboardID);
+    if (dashboard == baselines_->end() || !dashboard->second.readable()) {
+      error = Error(std::errc::no_such_file_or_directory);
+      return {};
+    }
+    out.tokens.push_back(dashboard->second.token);
+    if (*settings_title && *settings_title != kDashboardID) {
+      const auto title = baselines_->find(*settings_title);
+      if (title == baselines_->end() || !title->second.token) {
+        error = Error(std::errc::no_such_file_or_directory);
+        return {};
+      }
+      out.tokens.push_back(title->second.token);
+    }
+    return out;
+  }
   out.pictures = pictures_;
   out.tokens.reserve(baselines_->size());
   for (const auto& [title, load] : *baselines_) {

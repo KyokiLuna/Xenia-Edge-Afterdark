@@ -1090,7 +1090,7 @@ struct NativeProfileIdentityOwner::State : std::enable_shared_from_this<State> {
   std::shared_ptr<Work> original_render_frame;
   std::array<std::shared_ptr<PrebodyIdentityWorker>,2> prebody_workers;
   std::atomic<bool> owned_input{false},done{false};
-  std::atomic<bool> old_paint_drained{false},new_paint_drained{false},event_producer_finished{false};
+  std::atomic<bool> old_paint_drained{false},new_paint_drained{false};
   uint32_t preentry_attempt=0; // State-locked, saturating diagnostic generation
   uint32_t preentry_pending=0;bool preentry_pending_available=false,preentry_observation_exhausted=false;
   PaintObservation preentry_observation; // actual synchronous Bootstrap writer only
@@ -1100,6 +1100,9 @@ struct NativeProfileIdentityOwner::State : std::enable_shared_from_this<State> {
   std::atomic<bool> want_final_barrier{false},execution_quiescent{false};
   std::shared_ptr<const NativeIdentityEventSource> old_event_source;
   std::optional<Events::Origin> old_event_origin;
+  // Carry the old producer across the earlier data handoff. Its old Job may
+  // already be gone when the final paint barrier authorizes producer finish.
+  std::shared_ptr<Listeners::ProducerCustody> old_event_producer;
   // The exact matched C838 own-return is a host commitment fact, not the
   // listener/provider/frame/GPU join and not public224's input-copy return.
   bool protocol_returned=false;
@@ -1111,6 +1114,7 @@ struct NativeProfileIdentityOwner::State : std::enable_shared_from_this<State> {
   std::shared_ptr<IdentityPixelGuard> old_pixels,hidden_pixels,new_pixels;
   std::shared_ptr<const NativeIdentityEventSource> event_source;
   std::optional<Events::Origin> event_origin;
+  std::shared_ptr<Listeners::ProducerCustody> event_producer;
  };
  // Registration is made by the real executor/continuation before Call; the
  // actual padded SP/LR are bound by the first native entry, never guessed.
@@ -1350,12 +1354,15 @@ struct NativeProfileIdentityOwner::State : std::enable_shared_from_this<State> {
   const auto published=job->intent->result();
   // Requested and canceled-empty are genuine, distinct native outcomes. The
   // original protocol value is preserved; an error is not promoted to success.
+  // The authenticated C838 return above owns the actual native outcome. An
+  // ordinary frame with no profile-image draws can complete before the host
+  // roster settles. Retain that physical receipt while settlement, live
+  // readers, providers and old paint still join independently before reveal.
   return (published.phase==xam::ProfileRosterPhase::kPublished ||
       (job->data_handoff && job->intent->data_handoff_complete() &&
        published.phase==xam::ProfileRosterPhase::kFinalizing)) && !published.error &&
-      published.native_protocol_returned && published.selected_reads_available &&
-      published.maps_committed && published.writers_available &&
-      published.native_protocol_value==job->protocol_value &&
+      (!published.native_protocol_returned ||
+       published.native_protocol_value==job->protocol_value) &&
       bool(job->intent->publication_outcome());
  }
  std::optional<Frame> ImageShape(cpu::ppc::PPCContext& c,uint32_t at) const {
@@ -1581,7 +1588,10 @@ struct NativeProfileIdentityOwner::State : std::enable_shared_from_this<State> {
   RecordDenial(c,entry,line);return Abort(c,entry);
  }
 
- enum class RenderPhase {kOpen,kDrainingOld,kClosingOld,kOldPaused,kHiddenRefresh,kClosingPrepared,kPreparedPaused,kClosingStop,kStopPaused};
+ enum class RenderPhase {
+  kOpen,kDrainingOld,kClosingOld,kOldPaused,kHiddenRefresh,kClosingPrepared,
+  kPreparedPaused,kClosingStop,kStopPaused,kPreparedIdle
+ };
  // These receipts observe original cuts only. No pointer in the payload is
  // dereferenced by the reporter, and no reporter acquires the owner mutex.
  struct QueryObservation {
@@ -1761,6 +1771,10 @@ struct NativeProfileIdentityOwner::State : std::enable_shared_from_this<State> {
  const std::shared_ptr<IdentityPixelLifetime> pixel_lifetime=profile_enabled?std::make_shared<IdentityPixelLifetime>():nullptr;
  std::shared_ptr<IdentityPixelGuard> pixels=profile_enabled?std::make_shared<IdentityPixelGuard>(kInitialReadSource,false,pixel_lifetime):nullptr;
  bool render_query_parked=false;
+ bool PreparedRenderClosed() const {
+  return render_phase==RenderPhase::kPreparedIdle ||
+      (render_phase==RenderPhase::kPreparedPaused && render_query_parked);
+ }
  object_ref<XThread> parked_render_thread;
  uint32_t parked_render_pcr=0,parked_render_sp=0;
  uint64_t parked_render_birth=0;
@@ -1833,9 +1847,9 @@ struct NativeProfileIdentityOwner::State : std::enable_shared_from_this<State> {
   };
   const auto finish=[&](const std::shared_ptr<Job>& candidate)->std::optional<bool>{
    if(!candidate || !candidate->event_origin || *candidate->event_origin!=origin)return {};
-   if(candidate->event_producer_finished.load()){mark_old();return true;}
-   if(!listeners->FinishSourceAfterDescendants(origin))return false;
-   candidate->event_producer_finished=true;mark_old();return true;
+   if(!candidate->event_producer ||
+      !listeners->FinishRetainedProducer(*candidate->event_producer,origin))return false;
+   mark_old();return true;
   };
   if(const auto done=finish(job))return *done;
   if(const auto done=finish(current_read_owner))return *done;
@@ -1851,6 +1865,22 @@ struct NativeProfileIdentityOwner::State : std::enable_shared_from_this<State> {
    boot_producer_finished=true;mark_old();return true;
   }
   return false; // No source/pin retirement from a numeric/absent record.
+ }
+ void CapturePreviousEventProducer(Job& next) const {
+  next.old_event_source=current_event_source;
+  next.old_event_origin=current_event_origin;
+  if(current_read_owner && current_read_owner->event_source==next.old_event_source &&
+     current_read_owner->event_origin==next.old_event_origin)
+   next.old_event_producer=current_read_owner->event_producer;
+ }
+ bool FinishPreviousEventProducer(Job& candidate) {
+  if(candidate.old_event_finished)return true;
+  if(!candidate.old_event_origin){candidate.old_event_finished=true;return true;}
+  if(!candidate.old_event_producer)return FinishEventSource(*candidate.old_event_origin);
+  auto& producer=*candidate.old_event_producer;
+  if(producer.source()!=candidate.old_event_source ||
+     !listeners->FinishRetainedProducer(producer,*candidate.old_event_origin))return false;
+  candidate.old_event_finished=true;return true;
  }
  bool DataExpectedEmpty() const {
   return std::none_of(expected.begin(),expected.end(),[&](const auto& entry){
@@ -4000,11 +4030,13 @@ bool NativeProfileIdentityOwner::State::PrepareCopiedWorker(cpu::ppc::PPCContext
  const Events::Root event_root{root.kernel,root.domain,root.generation};
  auto source=std::shared_ptr<const NativeIdentityEventSource>(new NativeIdentityEventSource(
      event_root,pending->source,config.factory_binding->nonce(),lifetime));
- const auto origin=listeners->AdoptSource(source);if(!origin)return false;
  auto hidden=std::make_shared<IdentityPixelGuard>(pending->source,false,pixel_lifetime);
  auto visible=std::make_shared<IdentityPixelGuard>(pending->source,true,pixel_lifetime);
+ auto producer=listeners->AdoptProducer(source);if(!producer)return false;
+ const auto origin=producer->origin();
  {
   std::lock_guard lock(mutex);
+  pending->event_producer=std::move(producer);
   pending->event_source=source;pending->event_origin=origin;
   if(!OwnsJob(pending) || stopping.load() || retired.load() || uncertain.load() ||
      (job && !job->data_handoff) || expected.roster!=current_roster)return false;
@@ -4016,7 +4048,7 @@ bool NativeProfileIdentityOwner::State::PrepareCopiedWorker(cpu::ppc::PPCContext
   pending->old_reads=std::move(old_reads);pending->writer_reads=std::move(writer_reads);
   pending->publication=std::move(publication);pending->event_source=std::move(source);pending->event_origin=origin;
   pending->old_pixels=pixels;pending->hidden_pixels=std::move(hidden);pending->new_pixels=std::move(visible);
-  pending->old_event_source=current_event_source;pending->old_event_origin=current_event_origin;
+  CapturePreviousEventProducer(*pending);
   if(pixels)pixels->Revoke();render_phase=RenderPhase::kDrainingOld;render_query_parked=false;
   old_ingress_closed=true;job=pending;
   std::erase(copied_originals,pending);
@@ -6252,15 +6284,17 @@ bool NativeProfileIdentityOwner::EnqueuePrepared(std::shared_ptr<xam::ProfileRos
  const Events::Root root{s.root.kernel,s.root.domain,s.root.generation};
  job->event_source=std::shared_ptr<const NativeIdentityEventSource>(new NativeIdentityEventSource(
      root,job->source,s.config.factory_binding->nonce(),lifetime));
- job->event_origin=s.listeners->AdoptSource(job->event_source);
- if(!job->event_origin){return fail(__LINE__,13,std::errc::operation_canceled);}
+ job->event_producer=s.listeners->AdoptProducer(job->event_source);
+ if(!job->event_producer){return fail(__LINE__,13,std::errc::operation_canceled);}
+ job->event_origin=job->event_producer->origin();
  // A failed late reservation never exposed this source through s.job. Its
  // exact producer must be retired before another attempt can consume a slot.
  // Declared before the next lock so cleanup always runs after its unlock.
  struct UnpublishedSource {
   State& state;std::shared_ptr<State::Job>& job;std::error_code& error;bool* retryable;
   ~UnpublishedSource(){
-   if(job && job->event_origin && !state.listeners->FinishSourceAfterDescendants(*job->event_origin)){
+   if(job && job->event_producer &&
+      !state.listeners->FinishRetainedProducer(*job->event_producer,*job->event_origin)){
     error=std::make_error_code(std::errc::operation_canceled);if(retryable)*retryable=false;
     state.RecordBootstrapFailure(16,__LINE__,error,false);state.Lose(__LINE__);
    }
@@ -6307,14 +6341,14 @@ bool NativeProfileIdentityOwner::EnqueuePrepared(std::shared_ptr<xam::ProfileRos
   if(caller && latest() && !normal_caller && !job->original_render_frame)
    return fail(__LINE__,14,std::errc::device_or_resource_busy,false,1u<<9,1u<<9);
   job->old_pixels=s.pixels;
-  job->old_event_source=s.current_event_source;job->old_event_origin=s.current_event_origin;
+  s.CapturePreviousEventProducer(*job);
   job->hidden_pixels=std::make_shared<IdentityPixelGuard>(job->source,false,s.pixel_lifetime);
   job->new_pixels=std::make_shared<IdentityPixelGuard>(job->source,true,s.pixel_lifetime);
   // Reserve the transition while holding the SAME mutex as Query admission.
   // Any Query already admitted keeps its old source/read scope until CD920.
   const bool supersedes=s.job && s.job->data_handoff &&
       (s.render_phase==State::RenderPhase::kHiddenRefresh || s.render_phase==State::RenderPhase::kClosingPrepared ||
-       s.render_phase==State::RenderPhase::kPreparedPaused);
+       s.render_phase==State::RenderPhase::kPreparedPaused || s.render_phase==State::RenderPhase::kPreparedIdle);
   if(s.render_phase!=State::RenderPhase::kOpen && !supersedes){
    return fail(__LINE__,15,std::errc::device_or_resource_busy,false,1u<<8,1u<<8);
   }
@@ -8345,7 +8379,8 @@ NativeProfileIdentityOwner::AdmitNativeFrameIteration(XThread& thread,uint32_t l
     const bool closing=s.render_phase==State::RenderPhase::kClosingOld ||
         s.render_phase==State::RenderPhase::kOldPaused ||
         s.render_phase==State::RenderPhase::kClosingPrepared ||
-        s.render_phase==State::RenderPhase::kPreparedPaused;
+        s.render_phase==State::RenderPhase::kPreparedPaused ||
+        s.render_phase==State::RenderPhase::kPreparedIdle;
     const bool iterations=std::any_of(s.active.begin(),s.active.end(),
         [](const auto& item){return item->render_iteration;});
     if(closing && source_retired && !iterations){
@@ -8792,9 +8827,8 @@ bool NativeProfileIdentityOwner::ReapRetainedJobsOnBootstrap(XThread& bootstrap)
       !s.IdentityServiceJoined(candidate))continue;
    // Exact producer pin finishes once. Passive queue metadata/code retains
    // itself through real coalesce/dequeue/reap; no queue or event is dropped.
-   if(candidate->old_event_origin && !candidate->old_event_finished &&
-      !s.FinishEventSource(*candidate->old_event_origin))return false;
-   if(candidate->event_origin && !candidate->event_producer_finished){
+   if(!s.FinishPreviousEventProducer(*candidate))return false;
+   if(candidate->event_producer && !candidate->event_producer->finished()){
     if(!s.listeners->SourceProducerQuiescent(*candidate->event_origin) ||
        !s.FinishEventSource(*candidate->event_origin))continue;
    }
@@ -8939,7 +8973,7 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
    std::lock_guard lock(s.mutex);
    if(s.job!=job || !s.IdentityWorkEmpty() || !s.expected.empty())return false;
    if(s.wake && !s.wake->CancelBeforeNative(job->source,NativeAtomicWord(s.native_pending)))return true;
-   if(job->event_origin && !s.listeners->FinishSourceAfterDescendants(*job->event_origin))return false;
+   if(job->event_producer && !s.FinishEventSource(*job->event_origin))return false;
    old_ticket=std::move(s.current_ticket);old_reads.swap(s.boot_reads);
    s.current_ticket=std::move(ticket);s.boot_reads=std::move(reads);s.pixels=std::move(pixels);
    s.old_ingress_closed=false;s.render_phase=State::RenderPhase::kOpen;
@@ -9266,31 +9300,55 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
      {"source_function",b.frame.function},{"pending_available",d.pending_available},{"native_pending",d.pending}});
  }
  s.changed.notify_all();
- bool new_paused=false;
+ bool prepared_closed=false;
  {
   std::lock_guard lock(s.mutex);
-  new_paused=s.job==job && job->want_final_barrier && job->render_refresh_observed &&
-      s.render_phase==State::RenderPhase::kPreparedPaused && s.render_query_parked &&
-      s.IdentityWorkEmpty() && s.expected.empty() && job->event_origin &&
-      s.listeners->SourceProducerQuiescent(*job->event_origin) && s.ProvidersFresh(job->source) &&
-      s.tasks.SourceDescendantsClosed(job->source);
+  const bool can_close_idle=s.job==job && s.render_phase==State::RenderPhase::kHiddenRefresh &&
+      job->copied_original && !job->bootstrap_alignment.load() && !s.stopping.load() &&
+      !s.retired.load() && !s.uncertain.load() && job->data_handoff &&
+      job->intent->data_handoff_complete() && job->settled_ticket &&
+      s.current_ticket==job->settled_ticket && s.current_read_owner==job &&
+      s.current_read_source==job->source && s.pixels==job->hidden_pixels &&
+      s.published_source.load(std::memory_order_acquire)==job->source;
+  const bool prepared=s.job==job && (s.PreparedRenderClosed() || can_close_idle) &&
+      job->want_final_barrier && job->render_refresh_observed && s.IdentityWorkEmpty() &&
+      s.expected.empty() && job->event_origin && s.listeners->SourceProducerQuiescent(*job->event_origin) &&
+      s.ProvidersFresh(job->source) && s.tasks.SourceDescendantsClosed(job->source);
+  // The native fade may stop updates after its last Query. The settled source
+  // and its completed work let us close render admission under the Query lock.
+  // Transport still checks request retirement and drains paint before settlement.
+  if(prepared && can_close_idle)s.render_phase=State::RenderPhase::kPreparedIdle;
+  prepared_closed=prepared && s.PreparedRenderClosed();
  }
- if(!new_paused)return true;
+ if(!prepared_closed)return true;
+ struct FinalRefusal {
+  uint64_t source;
+  uint32_t stage=0;
+  ~FinalRefusal(){
+   if(!stage || !cvars::native_system_ui_trace ||
+      global_critical_region::is_held_by_current_thread())return;
+   static NativeSystemUiTraceLimiter trace;
+   trace.EmitTransition((source<<4)|stage,"identity","final_join_refused",
+       {{"source",source},{"stage",stage}});
+  }
+  bool Refuse(uint32_t where){stage=where;return false;}
+ } final_refusal{job->source};
  if(!job->new_paint_drained){
   const auto transport=NativeSystemGraphicsTransport::Lookup(s.kernel);
   if(!transport || !transport->DrainIdentityFramePaint(bootstrap,job->hidden_pixels))return true;
   std::lock_guard lock(s.mutex);
-  if(s.job!=job || s.render_phase!=State::RenderPhase::kPreparedPaused ||
-     !s.IdentityWorkEmpty() || !s.expected.empty())return false;
-  if(!s.wake->FinishJoinedOrigin(job->source,NativeAtomicWord(s.native_pending)))return false;
-  if(job->old_event_origin && !job->old_event_finished && !s.FinishEventSource(*job->old_event_origin))return false;
-  job->old_event_finished=true;job->new_paint_drained=true;
+  if(s.job!=job || !s.PreparedRenderClosed() ||
+     !s.IdentityWorkEmpty() || !s.expected.empty())return final_refusal.Refuse(1);
+  if(!s.wake->FinishJoinedOrigin(job->source,NativeAtomicWord(s.native_pending)))
+   return final_refusal.Refuse(2);
+  if(!s.FinishPreviousEventProducer(*job))return final_refusal.Refuse(3);
+  job->new_paint_drained=true;
  }
  {std::lock_guard lock(s.mutex);if(!s.IdentityServiceJoined(job))return true;}
  if(!job->joined){
   job->joined=xam::ProfileRosterNativeCompletion::ForJoined(job->intent,
       s.config.factory_binding,s.config.factory_binding->nonce());
-  if(!job->joined)return false;
+  if(!job->joined)return final_refusal.Refuse(4);
  }
  const auto settled=phase==xam::ProfileRosterPhase::kCommitted?job->intent->result():
      pm->FinalizeNativeRoster(job->intent,*job->joined);
@@ -9300,13 +9358,15 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
   return true; // Exact factual joined receipt retained across real settle IO.
  }
  RecordOriginalLogonRosterResult(job->original_logon_observation,OriginalLogonDiagnostic::kSettlementCommitted,settled);
- if(!job->settled_ticket || !job->intent->data_handoff_complete()){s.Lose(__LINE__);return false;}
+ if(!job->settled_ticket || !job->intent->data_handoff_complete()){
+  s.Lose(__LINE__);return final_refusal.Refuse(5);
+ }
  std::shared_ptr<State::Job> release,previous_holder;
  std::shared_ptr<xam::ProfileRosterNativeReadTicket> previous_ticket;
  {
   std::lock_guard lock(s.mutex);
-  if(s.job!=job || s.render_phase!=State::RenderPhase::kPreparedPaused ||
-     s.uncertain.load() || !job->event_origin)return false;
+  if(s.job!=job || !s.PreparedRenderClosed() ||
+     s.uncertain.load() || !job->event_origin)return final_refusal.Refuse(6);
   // PM settlement may do real IO outside State. Recheck actual consumers at
   // the final pixel cut; healthy late work waits for another idempotent pass.
   if(!s.IdentityWorkEmpty() || !s.expected.empty() || !s.IdentityServiceJoined(job) ||
@@ -9817,6 +9877,7 @@ bool NativeProfileIdentityOwner::RetireAfterActualKernelStop() noexcept {
    job->publication.reset();job->protocol.reset();job->handoff.reset();job->joined.reset();job->intent.reset();job->original_caller.reset();
    job->caller_code.clear();job->apc_code.reset();job->domain={};
    job->old_event_source.reset();job->event_source.reset();
+   job->old_event_producer.reset();job->event_producer.reset();
    job->old_pixels.reset();job->hidden_pixels.reset();job->new_pixels.reset();
   };
   release_job(job);release_job(current_read_owner);

@@ -37,6 +37,7 @@
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/app_manager.h"
+#include "xenia/kernel/xam/legacy_title_update_name.h"
 #include "xenia/kernel/xam/xam_module.h"
 #include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xam/xam_system_link.h"
@@ -1374,125 +1375,171 @@ KernelState::FinishLoadingUserModule(const object_ref<UserModule> module,
   return result;
 }
 
-X_RESULT
-KernelState::ApplyTitleUpdate(const object_ref<UserModule> title_module) {
-  const auto title_updates = FindTitleUpdate(title_module->title_id());
-  if (title_updates.empty()) {
-    return X_STATUS_SUCCESS;
+namespace {
+
+std::string UpdateMemberPath(std::string_view base, std::string_view module) {
+  while (!base.empty() && base.back() == '\\') {
+    base.remove_suffix(1);
   }
-
-  auto patch_module = LoadTitleUpdate(&title_updates.front(), title_module);
-  if (!patch_module) {
-    return X_STATUS_SUCCESS;
-  }
-
-  if (!patch_module->xex_module()->is_patch()) {
-    return X_STATUS_UNSUCCESSFUL;
-  }
-
-  if (!IsPatchSignatureProper(title_module, patch_module)) {
-    if (!cvars::allow_incompatible_title_update) {
-      XELOGW(
-          "Skipping incompatible title update for {} due to signature mismatch",
-          title_module->name());
-      if (!GetExecutableModule()) {
-        emulator_->display_window()->app_context().CallInUIThread([&]() {
-          new xe::ui::HostNotificationWindow(
-              emulator_->imgui_drawer(), "Warning!",
-              "Title Update signature doesn't match. Skipping its application!",
-              0);
-        });
-      }
-      return X_STATUS_SUCCESS;
-    }
-
-    XELOGW(
-        "Applying incompatible title update for {} due to enabled "
-        "allow_incompatible_title_update config option!",
-        title_module->name());
-
-    // First module that is loaded is always main executable. That way we can
-    // prevent random message spam in case of loading/unloading.
-    if (!GetExecutableModule()) {
-      emulator_->display_window()->app_context().CallInUIThread([&]() {
-        new xe::ui::HostNotificationWindow(
-            emulator_->imgui_drawer(), "Warning!",
-            "Title Update signature doesn't match. This can cause unexpected "
-            "issues or crashes!",
-            0);
-      });
-    }
-  }
-
-  return ApplyTitleUpdate(title_module, patch_module);
-}
-
-std::vector<xam::XCONTENT_AGGREGATE_DATA> KernelState::FindTitleUpdate(
-    const uint32_t title_id) const {
-  if (!cvars::apply_title_update) {
+  if (base.empty() || module.size() <= base.size() + 1 ||
+      !xe::utf8::starts_with_case(module, base) ||
+      module[base.size()] != '\\') {
     return {};
   }
-
-  return xam_state_->content_manager()->ListContent(
-      1, 0, title_id, xe::XContentType::kInstaller);
+  return std::string(module.substr(base.size() + 1)) + 'p';
 }
 
-const object_ref<UserModule> KernelState::LoadTitleUpdate(
-    const xam::XCONTENT_AGGREGATE_DATA* title_update,
-    const object_ref<UserModule> module) {
-  uint32_t disc_number = -1;
-  if (module->is_multi_disc_title()) {
-    disc_number = module->disc_number();
-  }
-
-  uint32_t content_license = 0;
-  X_RESULT open_status = content_manager()->OpenContent(
-      "UPDATE", 0, *title_update, content_license, disc_number);
-
-  const std::string& mount_path = title_mount_path_;
-  if (mount_path.empty()) {
+const xex2_opt_delta_patch_descriptor* ApplicableDelta(
+    const UserModule& module, const UserModule& patch) {
+  const auto* execution = module.xex_module()->opt_execution_info();
+  const auto* patch_execution = patch.xex_module()->opt_execution_info();
+  xex2_opt_delta_patch_descriptor* delta = nullptr;
+  if (!execution ||
+      !patch.xex_module()->GetOptHeader(XEX_HEADER_DELTA_PATCH_DESCRIPTOR,
+                                        &delta) ||
+      delta->source_version_value != execution->version_value ||
+      delta->target_version_value < delta->source_version_value) {
     return nullptr;
   }
-
-  if (!module->path().starts_with(mount_path)) {
+  if (patch_execution && ((patch_execution->title_id &&
+                           patch_execution->title_id != execution->title_id) ||
+                          (patch_execution->media_id &&
+                           patch_execution->media_id != execution->media_id))) {
     return nullptr;
   }
+  return delta;
+}
 
-  std::string resolved_path = "";
-  if (!file_system()->FindSymbolicLink(kDefaultUpdateSymbolicLink,
-                                       resolved_path)) {
-    return nullptr;
+}  // namespace
+
+X_RESULT KernelState::ApplyTitleUpdate(const object_ref<UserModule> module) {
+  auto* content = content_manager();
+  if (const auto previous = title_update_device_.lock();
+      previous &&
+      file_system()->AcquireDevice(previous->mount_path()) == previous) {
+    if (content->CloseContent("UPDATE", previous.get())) {
+      return X_STATUS_ACCESS_DENIED;
+    }
+  }
+  title_update_device_.reset();
+  title_update_root_.clear();
+  if (!cvars::apply_title_update ||
+      module->module_format() != UserModule::kModuleFormatXex) {
+    return X_STATUS_SUCCESS;
   }
 
-  const std::string relative_path =
-      module->path().substr(mount_path.size() + 1) + 'p';
-
-  // A multi-disc update mounts at discNNN inside the package, so the target
-  // no longer always ends in a separator.
-  const std::string patch_guest_path =
-      xe::utf8::join_guest_paths(resolved_path, relative_path);
-
-  xe::vfs::Entry* patch_entry =
-      kernel_state()->file_system()->ResolvePath(patch_guest_path);
-
-  if (!patch_entry) {
-    XELOGI("Loading XEX patch failed. Path doesn't exist {}", patch_guest_path);
-    return nullptr;
+  const auto* execution = module->xex_module()->opt_execution_info();
+  const auto member = UpdateMemberPath(title_mount_path_, module->path());
+  if (!execution || !execution->title_id || member.empty()) {
+    return X_STATUS_SUCCESS;
   }
 
-  const std::string patch_path = patch_entry->absolute_path();
-  XELOGI("Loading XEX patch from {}", patch_path);
-  auto patch_module = object_ref<UserModule>(new UserModule(this));
-
-  X_RESULT result = patch_module->LoadFromFile(patch_path);
-  // Nothing looks the patch up by handle so the last reference frees it.
-  patch_module->ReleaseHandle();
-  if (result != X_STATUS_SUCCESS) {
-    XELOGE("Failed to load XEX patch, code: {}", result);
-    return nullptr;
+  std::unique_ptr<xam::ContentManager::PreparedTitleUpdate> selected;
+  object_ref<UserModule> selected_patch;
+  std::pair<bool, uint32_t> rank{};
+  const uint32_t disc =
+      module->is_multi_disc_title() ? module->disc_number() : -1;
+  auto devices = content->sources().DeviceIds();
+  std::sort(devices.begin(), devices.end());
+  for (const uint32_t device : devices) {
+    auto updates = content->ListContent(device, 0, execution->title_id,
+                                        XContentType::kInstaller);
+    std::sort(updates.begin(), updates.end(),
+              [](const auto& left, const auto& right) {
+                return left.file_name() < right.file_name();
+              });
+    for (const auto& update : updates) {
+      const auto filename = update.file_name();
+      const auto cache_name = xam::LegacyTitleUpdateName::Parse(filename);
+      if (xam::LegacyTitleUpdateName::HasPrefix(filename) &&
+          (!cache_name ||
+           !cache_name->MatchesBase(execution->title_id,
+                                    execution->version_value,
+                                    execution->media_id))) {
+        continue;
+      }
+      auto candidate = content->PrepareTitleUpdate(update, disc);
+      if (!candidate || (candidate->media_id() &&
+                         candidate->media_id() != execution->media_id)) {
+        continue;
+      }
+      auto patch = LoadTitleUpdate(candidate->ResolveMember(member));
+      if (!patch) {
+        continue;
+      }
+      const auto* delta = ApplicableDelta(*module, *patch);
+      if (!delta || (cache_name &&
+                     cache_name->revision != delta->target_version_value)) {
+        continue;
+      }
+      const bool exact = IsPatchSignatureProper(module, patch);
+      const std::pair candidate_rank{exact,
+                                     uint32_t(delta->target_version_value)};
+      if ((!exact && !cvars::allow_incompatible_title_update) ||
+          (selected && candidate_rank <= rank)) {
+        continue;
+      }
+      rank = candidate_rank;
+      selected_patch = std::move(patch);
+      selected = std::move(candidate);
+    }
+  }
+  if (!selected) {
+    return X_STATUS_SUCCESS;
   }
 
-  return patch_module;
+  std::shared_ptr<vfs::Device> device;
+  if (const auto status = content->MountTitleUpdate(std::move(selected), device,
+                                                    title_update_root_)) {
+    XELOGE("Failed to publish the selected title update: {:08X}", status);
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  XELOGI("Loading XEX patch from {}", selected_patch->path());
+  if (const auto status = ApplyTitleUpdate(module, selected_patch)) {
+    content->CloseContent("UPDATE", device.get());
+    title_update_root_.clear();
+    return status;
+  }
+  title_update_device_ = device;
+  return X_STATUS_SUCCESS;
+}
+
+X_RESULT KernelState::ApplyMountedTitleUpdate(
+    const object_ref<UserModule>& module) {
+  if (!cvars::apply_title_update ||
+      module->module_format() != UserModule::kModuleFormatXex) {
+    return X_STATUS_SUCCESS;
+  }
+  const auto device = title_update_device_.lock();
+  const auto member = UpdateMemberPath(title_mount_path_, module->path());
+  if (!device || member.empty() || device->namespace_retiring() ||
+      file_system()->AcquireDevice(device->mount_path()) != device) {
+    return X_STATUS_SUCCESS;
+  }
+  const auto path = xe::utf8::join_guest_paths(title_update_root_, member);
+  auto patch = LoadTitleUpdate(device->ResolvePath(path));
+  if (!patch || !ApplicableDelta(*module, *patch) ||
+      (!IsPatchSignatureProper(module, patch) &&
+       !cvars::allow_incompatible_title_update)) {
+    return X_STATUS_SUCCESS;
+  }
+  XELOGI("Loading XEX patch from {}", patch->path());
+  return ApplyTitleUpdate(module, patch);
+}
+
+object_ref<UserModule> KernelState::LoadTitleUpdate(vfs::Entry* entry) {
+  if (!entry || (entry->attributes() & vfs::kFileAttributeDirectory)) {
+    return nullptr;
+  }
+  auto patch = object_ref<UserModule>(new UserModule(this));
+  const auto status = patch->LoadFromEntry(*entry, true);
+  patch->ReleaseHandle();
+  if (status != X_STATUS_SUCCESS) {
+    XELOGW("Failed to load XEX patch {}, code: {:08X}", entry->absolute_path(),
+           status);
+    return nullptr;
+  }
+  return patch;
 }
 
 bool KernelState::IsPatchSignatureProper(
@@ -1536,12 +1583,13 @@ KernelState::ApplyTitleUpdate(const object_ref<UserModule> title_module,
     return X_STATUS_UNSUCCESSFUL;
   }
 
-  X_STATUS result =
+  const int result =
       patch_module->xex_module()->ApplyPatch(title_module->xex_module());
-  if (result != X_STATUS_SUCCESS) {
+  if (result) {
     XELOGE("Failed to apply XEX patch, code: {}", result);
+    return X_STATUS_INVALID_IMAGE_FORMAT;
   }
-  return result;
+  return X_STATUS_SUCCESS;
 }
 
 X_STATUS KernelState::UnloadUserModule(const object_ref<UserModule>& module,
@@ -2295,15 +2343,28 @@ void KernelState::BroadcastNotification(XNotificationID id, uint32_t data) {
   }
 }
 
-void KernelState::BroadcastNativeSystemUiNotification(bool visible) {
-  // Actual native notification observer, not a host fallback timer or title
-  // notification. Its publication resolves the pending native admission gap.
-  host_ui_route_.ObserveNativeUiVisibility(visible);
+void KernelState::BroadcastNativeTitleNotification(
+    XNotificationID id, uint32_t data, uint64_t foreground_generation) {
+  const auto foreground = emulator_->title_execution_state().snapshot();
+  const bool is_visibility = id == kXNotificationSystemUI;
+  if (!foreground_generation || !emulator_->OwnsTitleExecution(this) ||
+      foreground.generation != foreground_generation ||
+      foreground.phase == TitleExecutionState::Phase::kUnloaded ||
+      (!is_visibility &&
+       foreground.phase != TitleExecutionState::Phase::kRunning)) {
+    return;
+  }
+  if (is_visibility) {
+    // Only the actual SYS_UI broadcast resolves pending native UI admission.
+    host_ui_route_.ObserveNativeUiVisibility(data != 0);
+  }
   auto global_lock = global_critical_region_.Acquire();
-  const bool active = visible || xam_state()->IsUIActive();
+  if (is_visibility && xam_state()->IsUIActive()) {
+    data = 1;
+  }
   for (const auto& listener : notify_listeners_) {
     if (!listener->is_system()) {
-      listener->EnqueueNotification(kXNotificationSystemUI, active);
+      listener->EnqueueNotification(id, data);
     }
   }
 }

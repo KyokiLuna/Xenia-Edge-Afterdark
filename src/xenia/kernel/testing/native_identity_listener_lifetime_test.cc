@@ -453,6 +453,33 @@ class NativeIdentityListenerBridgeTestAccess final {
     REQUIRE(bridge.ledger_.RetireListenerAfterNativeDestruction(*first));
     REQUIRE(bridge.ledger_.RetireListenerAfterNativeDestruction(*second));CHECK_FALSE(bridge.lost());
   }
+  static void PreparedProducerCustodySurvivesDataHandoff(){
+    using B=NativeIdentityListenerBridge;using L=NativeIdentityEventLedger;
+    const L::Root root{11,13,17};B bridge(root);
+    const auto adopt=[&](uint64_t serial){
+      auto source=std::shared_ptr<const NativeIdentityEventSource>(
+          new NativeIdentityEventSource(root,serial,37,std::make_shared<int>(23)));
+      return bridge.AdoptProducer(std::move(source));
+    };
+    auto selected=adopt(3);REQUIRE(selected);
+    const auto outgoing_origin=selected->origin();
+    auto outgoing=selected; // Transition captures the exact producer before early data handoff.
+    selected=adopt(4);REQUIRE(selected);
+    const auto selected_origin=selected->origin();
+    CHECK_FALSE(bridge.FinishRetainedProducer(*outgoing,selected_origin));
+    CHECK(bridge.SourceOnlyProducer(outgoing_origin));
+    REQUIRE(bridge.FinishRetainedProducer(*outgoing,outgoing_origin));
+    CHECK(outgoing->finished());CHECK_FALSE(selected->finished());
+    {auto retired=bridge.ReapOnHostOutsideGuestLocks();REQUIRE(retired.count>0);}
+    auto reused=adopt(5);REQUIRE(reused);
+    CHECK(reused->origin().slot==outgoing_origin.slot);
+    REQUIRE(bridge.FinishRetainedProducer(*outgoing,outgoing_origin));
+    CHECK(bridge.SourceOnlyProducer(reused->origin()));
+    CHECK(bridge.SourceOnlyProducer(selected_origin));
+    REQUIRE(bridge.FinishRetainedProducer(*selected,selected_origin));
+    REQUIRE(bridge.FinishRetainedProducer(*reused,reused->origin()));
+    CHECK_FALSE(bridge.lost());
+  }
   static void CurrentProducerKeepsQueuedHints(){
     using B=NativeIdentityListenerBridge;using L=NativeIdentityEventLedger;
     const L::Root root{11,13,17};B bridge(root);
@@ -1304,5 +1331,8 @@ TEST_CASE("Nested listener return retains abandoned mismatched and over-capacity
 }
 TEST_CASE("Issued initial event producer survives current replacement cancellation queue delivery and restart", "[identity_listener][initial_event_producer][lifetime][restart]"){
  NativeIdentityListenerBridgeTestAccess::InitialProducerCustodySurvivesProjectionAndReap();
+}
+TEST_CASE("Prepared event producer stays owned across early profile data handoff", "[identity_listener][lifetime][prepared_event_producer]"){
+ NativeIdentityListenerBridgeTestAccess::PreparedProducerCustodySurvivesDataHandoff();
 }
 } // namespace xe::kernel

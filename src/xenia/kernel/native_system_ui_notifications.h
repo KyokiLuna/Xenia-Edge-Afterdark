@@ -17,10 +17,14 @@
 
 #include "xenia/base/physical_range_leases.h"
 #include "xenia/cpu/ppc/ppc_context.h"
+#include "xenia/xbox.h"
 namespace xe::kernel {
 class KernelState;
 class NativeImportDomain;
 class NativeSystemUiStartupCatalog;
+namespace xam {
+class HostRoster;
+}
 namespace test {
 class NativeSystemUiNotificationTestAccess;
 }
@@ -109,16 +113,26 @@ class NativeSystemUiNotifications
 
  private:
   friend class test::NativeSystemUiNotificationTestAccess;
+  struct Broadcast {
+    XNotificationID id;
+    uint32_t data;
+    uint64_t sequence = 0;
+    uint64_t foreground_generation = 0;
+
+    // Only a visibility broadcast carries presentation authority.
+    std::optional<NativeSystemUiVisibilityEvent> visibility = std::nullopt;
+    // The roster selected at this native broadcast, without its data owners.
+    std::shared_ptr<const xam::HostRoster> roster = nullptr;
+  };
   struct State;
   // Host transport tests exercise the same bounded reservation/drainer with
   // no Kernel, guest code, native object or readiness authority.
   static std::shared_ptr<NativeSystemUiNotifications> CreateQueueForTest(
-      std::function<void(const NativeSystemUiVisibilityEvent&)> deliver,
+      std::function<void(const Broadcast&)> deliver,
       std::function<void()> revoked);
   explicit NativeSystemUiNotifications(std::shared_ptr<State>);
   UnlockObservation Observe(const cpu::ppc::PPCContext*);
-  UnlockObservation Reserve(NativeSystemUiVisibilityEvent,
-                            std::shared_ptr<void> lifetime);
+  UnlockObservation Reserve(Broadcast, std::shared_ptr<void> lifetime);
   UnlockObservation RevokeAfterUnlock();
   void PublishRevocation() noexcept;
   void Finish(uint64_t sequence, bool released) noexcept;

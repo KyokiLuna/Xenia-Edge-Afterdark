@@ -80,6 +80,7 @@ class NativeIdentityListenerBridge final {
     ProducerCustody& operator=(const ProducerCustody&) = delete;
     const auto& source() const { return source_; }
     const Origin& origin() const { return origin_; }
+    bool finished() const { return finished_; }
    private:
     friend class NativeProfileIdentityOwner;
     friend class NativeIdentityListenerBridge;
@@ -290,6 +291,16 @@ class NativeIdentityListenerBridge final {
     orphan.outer_return.store(0,std::memory_order_relaxed);orphan.data={};
     sources_[origin->slot]=std::move(source);origins_[origin->slot]=*origin;
     return origin;
+  }
+  std::shared_ptr<ProducerCustody> AdoptProducer(
+      std::shared_ptr<const NativeIdentityEventSource> source) {
+    // Allocate the custody record before acquiring the ledger's producer pin.
+    auto custody = std::shared_ptr<ProducerCustody>(
+        new ProducerCustody(*this, std::move(source), {}));
+    const auto origin = AdoptSource(custody->source_);
+    if (!origin) return {};
+    custody->origin_ = *origin;
+    return custody;
   }
   std::optional<Origin> SourceOrigin(const std::shared_ptr<const NativeIdentityEventSource>& source) const {
     if (!source) return {};

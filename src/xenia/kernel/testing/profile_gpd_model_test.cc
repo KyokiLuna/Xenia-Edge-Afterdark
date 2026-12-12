@@ -1192,6 +1192,51 @@ TEST_CASE("Eligible legacy stock key repair requires actual installed source bef
   f.UnchangedOnDisk();
 }
 
+TEST_CASE("Profile repair reconstructs missing Gamerscore from durable history",
+          "[kernel][profile_gpd_model][gamercard_repair]") {
+  ModelFixture f(true);
+  constexpr auto score_id = xam::UserSettingId::XPROFILE_GAMERCARD_CRED;
+  constexpr auto settings = uint16_t(xam::GpdSection::kSetting);
+  const bool missing_score = GENERATE(false, true);
+  class FixtureDashboard : public xam::GpdInfoProfile {
+   public:
+    using GpdInfoProfile::GpdInfoProfile;
+    using GpdInfoProfile::DeleteEntry;
+    using GpdInfoProfile::GetEntry;
+  } dashboard(f.dashboard_wire);
+  dashboard.AddNewTitle(0x12345700, u"Second game", 1, 30);
+  dashboard.GetTitleInfo(0x12345700)->gamerscore_earned = 30;
+  if (missing_score) {
+    const auto* score = dashboard.GetEntry(settings, uint32_t(score_id));
+    REQUIRE(score);
+    dashboard.DeleteEntry(score);
+  }
+  f.dashboard_wire = SerializeModel(dashboard);
+  f.NativeWrite(kDashboardID, f.dashboard_wire);
+
+  auto model = f.Authority();
+  xam::ProfileGpdWriter writer{model, f.intent_owner, f.recovery};
+  REQUIRE_FALSE(writer.RepairDashboardMetadata({}));
+  auto after = f.Loads();
+  REQUIRE(after.at(kDashboardID).readable());
+  const auto updated = after.at(kDashboardID).token;
+  RequireOtherRecordsUnchanged(f.dashboard_wire, updated->bytes(), 0);
+  const auto view = XdbfTableView::Parse(updated->bytes());
+  REQUIRE(view);
+  const auto stored = view->Find(settings, uint32_t(score_id));
+  REQUIRE(stored);
+  CHECK(XdbfTableView::U32(stored->data() + 16) == (missing_score ? 35 : 5));
+  CHECK(std::ranges::equal(after.at(ModelFixture::kTitle).token->bytes(),
+                           f.game_wire));
+
+  REQUIRE_FALSE(writer.Reload());
+  REQUIRE_FALSE(writer.RepairDashboardMetadata({}));
+  auto repeated = f.Loads();
+  REQUIRE(repeated.at(kDashboardID).readable());
+  CHECK(repeated.at(kDashboardID).token->info().file_id ==
+        updated->info().file_id);
+}
+
 TEST_CASE("Dashboard metadata repair adds only missing local counters across reopen",
           "[kernel][profile_gpd_model][local_sync_data]") {
   ModelFixture f;

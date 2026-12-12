@@ -30,6 +30,8 @@
 #include "xenia/kernel/native_system_allocation_authority.h"
 #include "xenia/kernel/native_system_ui_startup.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/kernel/xam/profile_manager.h"
+#include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 
@@ -84,7 +86,7 @@ bool BodyMatches(KernelState& kernel, UserModule& module) {
 struct NativeSystemUiNotifications::State {
   static constexpr size_t kCapacity = 64;
   struct Entry {
-    NativeSystemUiVisibilityEvent event;
+    Broadcast event;
     std::shared_ptr<void> lifetime;
     bool ready = false, released = false;
   };
@@ -92,7 +94,7 @@ struct NativeSystemUiNotifications::State {
   KernelState* kernel = nullptr;
   std::shared_ptr<KernelState::UserModuleExecutionLease> module_lease;
   // Test peer may supply only host observers; no fake Kernel/native object.
-  std::function<void(const NativeSystemUiVisibilityEvent&)> deliver;
+  std::function<void(const Broadcast&)> deliver;
   mutable std::mutex mutex;
   std::condition_variable changed;
   std::array<std::optional<Entry>, kCapacity> entries;
@@ -163,7 +165,7 @@ NativeSystemUiNotifications::~NativeSystemUiNotifications() = default;
 
 std::shared_ptr<NativeSystemUiNotifications>
 NativeSystemUiNotifications::CreateQueueForTest(
-    std::function<void(const NativeSystemUiVisibilityEvent&)> deliver,
+    std::function<void(const Broadcast&)> deliver,
     std::function<void()> revoked) {
   auto state = std::make_shared<State>();
   state->installed = true;
@@ -211,17 +213,19 @@ NativeSystemUiNotifications::Create(Config config) {
   state->module_lease = std::move(lease);
   state->status.accepting = true;
   // Native listeners already received this exact broadcast. Forward only to
-  // emulator TITLE listener objects, then observe visibility once on the host.
+  // emulator TITLE listener objects. Only SYS_UI changes host UI ownership.
   state->deliver = [kernel, observer = state->config.host_observer](
-                       const NativeSystemUiVisibilityEvent& event) {
-    const auto* emulator = kernel->emulator();
-    const auto foreground = emulator->title_execution_state().snapshot();
-    if (event.foreground_generation() && emulator->OwnsTitleExecution(kernel) &&
-        foreground.generation == event.foreground_generation() &&
-        foreground.phase != TitleExecutionState::Phase::kUnloaded) {
-      kernel->BroadcastNativeSystemUiNotification(event.visible());
+                       const Broadcast& event) {
+    if (event.id == kXNotificationSystemSignInChanged) {
+      kernel->xam_state()->profile_manager()->ObserveNativeTitleSignIn(
+          event.roster, event.data, event.foreground_generation);
+      return;
     }
-    observer(event);
+    kernel->BroadcastNativeTitleNotification(event.id, event.data,
+                                             event.foreground_generation);
+    if (event.visibility) {
+      observer(*event.visibility);
+    }
   };
   auto result = std::shared_ptr<NativeSystemUiNotifications>(
       new NativeSystemUiNotifications(state));
@@ -443,6 +447,7 @@ NativeSystemUiNotifications::Observe(const cpu::ppc::PPCContext* context) {
     return RevokeAfterUnlock();
   }
   uint32_t notification;
+  std::shared_ptr<const xam::HostRoster> roster;
   {
     auto global = global_critical_region::Acquire();
     auto* memory = kernel->memory();
@@ -458,35 +463,50 @@ NativeSystemUiNotifications::Observe(const cpu::ppc::PPCContext* context) {
     }
     notification =
         xe::load_and_swap<uint32_t>(memory->TranslateVirtual(stack + 0x50));
+    if (notification == kXNotificationSystemSignInChanged) {
+      roster = kernel->xam_state()->profile_manager()->CaptureCurrentUserMetadata();
+    }
   }
-  // SYS_UI9 uses exactly Boolean data. Other native notifications continue
-  // through their original native listener registry without a host mirror.
+  // Native sign-in publishes the selected roster at the cache boundary before
+  // stock XAM broadcasts 0xA. Preserve the DWORD supplied by that broadcast,
+  // including a zero mask, and leave unrelated events to native listeners.
   const uint32_t data = uint32_t(context->r[29]);
-  if (notification != kXNotificationSystemUI) {
+  if (notification != kXNotificationSystemUI &&
+      notification != kXNotificationSystemSignInChanged) {
     state_->TraceCount(7);
     return {};
   }
-  if (data > 1) {
+  if (notification == kXNotificationSystemUI && data > 1) {
     state_->TraceCount(8);
     return RevokeAfterUnlock();
   }
-  NativeSystemUiVisibilityEvent event;
-  event.owner_ = config.catalog->allocation()->owner();
-  event.domain_id_ = config.domain->id();
-  event.root_generation_ = root->load_generation();
+  Broadcast event{static_cast<XNotificationID>(notification), data};
   const auto* emulator = kernel->emulator();
   const auto foreground = emulator->title_execution_state().snapshot();
-  event.foreground_generation_ =
+  event.foreground_generation =
       emulator->OwnsTitleExecution(kernel) &&
               foreground.phase != TitleExecutionState::Phase::kUnloaded
           ? foreground.generation
           : 0;
-  event.visible_ = bool(data);
+  if (notification == kXNotificationSystemUI) {
+    auto& visibility = event.visibility.emplace();
+    visibility.owner_ = config.catalog->allocation()->owner();
+    visibility.domain_id_ = config.domain->id();
+    visibility.root_generation_ = root->load_generation();
+    visibility.foreground_generation_ = event.foreground_generation;
+    visibility.visible_ = data != 0;
+  } else if (!roster || !event.foreground_generation ||
+             foreground.phase != TitleExecutionState::Phase::kRunning) {
+    // There is no HLE title listener cohort to receive a sign-in change.
+    return {};
+  } else {
+    event.roster = std::move(roster);
+  }
   return Reserve(std::move(event), std::move(lifetime));
 }
 
 NativeSystemUiNotifications::UnlockObservation
-NativeSystemUiNotifications::Reserve(NativeSystemUiVisibilityEvent event,
+NativeSystemUiNotifications::Reserve(Broadcast event,
                                      std::shared_ptr<void> lifetime) {
   std::lock_guard lock(state_->mutex);
   if (state_->stopping || state_->retired || state_->status.poisoned) {
@@ -502,7 +522,10 @@ NativeSystemUiNotifications::Reserve(NativeSystemUiVisibilityEvent event,
     return UnlockObservation(shared_from_this(), 0);
   }
   const uint64_t sequence = state_->next_sequence++;
-  event.sequence_ = sequence;
+  event.sequence = sequence;
+  if (event.visibility) {
+    event.visibility->sequence_ = sequence;
+  }
   const size_t tail = (state_->head + state_->pending) % State::kCapacity;
   state_->entries[tail].emplace(
       State::Entry{std::move(event), std::move(lifetime), false, false});
@@ -566,7 +589,7 @@ void NativeSystemUiNotifications::Finish(uint64_t sequence,
     }
     bool found = false;
     for (auto& entry : state_->entries) {
-      if (entry && entry->event.sequence() == sequence) {
+      if (entry && entry->event.sequence == sequence) {
         if (entry->ready) {
           return;
         }
@@ -605,31 +628,32 @@ void NativeSystemUiNotifications::Finish(uint64_t sequence,
       entry = std::move(head);
       head.reset();
       deliver = !state_->status.poisoned && entry->released;
-      if (deliver) {
+      if (deliver && entry->event.visibility) {
         // Publish the native state before HLE delivery, so a listener created
         // as the broadcast unlocks cannot receive a stale startup seed.
+        const auto& visibility = *entry->event.visibility;
         state_->status.known = true;
-        state_->status.visible = entry->event.visible();
-        state_->status.last_sequence = entry->event.sequence();
-        state_->status.foreground_generation =
-            entry->event.foreground_generation();
+        state_->status.visible = visibility.visible();
+        state_->status.last_sequence = visibility.sequence();
+        state_->status.foreground_generation = visibility.foreground_generation();
       }
     }
     bool succeeded = false;
     if (deliver) {
       state_->TraceCount(12);
       static xe::NativeSystemUiTraceLimiter trace;
-      if (state_->installed) {
+      if (state_->installed && entry->event.visibility) {
+        const auto& visibility = *entry->event.visibility;
         trace.Emit(
             "sysui9", "native_delivery",
-            {{"native_notify_sequence", entry->event.sequence()},
-             {"domain_id", entry->event.domain_id()},
-             {"root_load_generation", entry->event.root_load_generation()},
-             {"kernel_epoch", entry->event.owner().kernel_epoch},
+            {{"native_notify_sequence", visibility.sequence()},
+             {"domain_id", visibility.domain_id()},
+             {"root_load_generation", visibility.root_load_generation()},
+             {"kernel_epoch", visibility.owner().kernel_epoch},
              {"runtime_module_generation",
-              entry->event.owner().module_generation},
-             {"foreground_generation", entry->event.foreground_generation()},
-             {"visible", entry->event.visible()}});
+              visibility.owner().module_generation},
+             {"foreground_generation", visibility.foreground_generation()},
+             {"visible", visibility.visible()}});
       }
       try {
         state_->deliver(entry->event);
@@ -695,7 +719,7 @@ void NativeSystemUiNotifications::RetireAfterKernelStop() noexcept {
   state_->TraceSummary(2);
   Config config;
   std::shared_ptr<KernelState::UserModuleExecutionLease> lease;
-  std::function<void(const NativeSystemUiVisibilityEvent&)> deliver;
+  std::function<void(const Broadcast&)> deliver;
   {
     std::lock_guard lock(state_->mutex);
     config = std::move(state_->config);

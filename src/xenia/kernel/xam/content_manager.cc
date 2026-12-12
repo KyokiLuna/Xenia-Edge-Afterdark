@@ -27,6 +27,7 @@
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/guest_io_buffer.h"
+#include "xenia/kernel/xam/legacy_title_update_name.h"
 #include "xenia/kernel/xam/local_profile_initial_recipe.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/initial_profile_stfs_mount.h"
@@ -2902,6 +2903,90 @@ std::unique_ptr<ContentPackage> ContentManager::ResolvePackage(
   return selected ? MountPackageSelection(root_name, data, *selected, disc_number) : nullptr;
 }
 
+ContentManager::PreparedTitleUpdate::PreparedTitleUpdate() = default;
+ContentManager::PreparedTitleUpdate::~PreparedTitleUpdate() = default;
+
+vfs::Entry* ContentManager::PreparedTitleUpdate::ResolveMember(
+    std::string_view path) const {
+  return device_->ResolvePath(xe::utf8::join_guest_paths(relative_root_, path));
+}
+
+std::unique_ptr<ContentManager::PreparedTitleUpdate>
+ContentManager::PrepareTitleUpdate(const XCONTENT_AGGREGATE_DATA& data,
+                                   uint32_t disc_number) {
+  if (!kernel_state_ || data.content_type != XContentType::kInstaller ||
+      IsDiscContent(data) ||
+      global_critical_region::is_held_by_current_thread()) {
+    return nullptr;
+  }
+  X_RESULT status;
+  auto selected = CapturePackageSelection(0, data, status);
+  if (!selected || !selected->source || selected->library) {
+    return nullptr;
+  }
+  auto package = MountPackageSelection("UPDATE", data, *selected, disc_number);
+  if (!package) {
+    return nullptr;
+  }
+  const auto device = package->prepared_->registration->device();
+  std::unique_ptr<vfs::XContentContainerHeader> sidecar;
+  const vfs::XContentContainerHeader* header = nullptr;
+  if (const auto* container =
+          dynamic_cast<const vfs::XContentContainerDevice*>(device.get())) {
+    header = container->GetContainerHeader();
+  } else {
+    const auto& source = *selected->source;
+    const auto path =
+        sources_.Resolve(source,
+                         PackageHeaderPath(selected->path)
+                             .lexically_relative(source.storage->path()),
+                         false);
+    if (path) {
+      sidecar = vfs::XContentContainerDevice::ReadContainerHeader(*path);
+      header = sidecar.get();
+    }
+  }
+
+  auto result = std::unique_ptr<PreparedTitleUpdate>(new PreparedTitleUpdate());
+  if (header && header->content_header.is_magic_valid()) {
+    const auto& metadata = header->content_metadata;
+    if (metadata.content_type != data.content_type ||
+        metadata.execution_info.title_id != data.title_id) {
+      return nullptr;
+    }
+    result->media_id_ = metadata.execution_info.media_id;
+  }
+  result->relative_root_ = package->root_path_;
+  result->device_ = device;
+  result->package_ = std::move(package);
+  result->selection_ = std::move(selected);
+  return result;
+}
+
+X_RESULT ContentManager::MountTitleUpdate(
+    std::unique_ptr<PreparedTitleUpdate> update,
+    std::shared_ptr<vfs::Device>& device, std::string& relative_root) {
+  if (!update) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  if (global_critical_region::is_held_by_current_thread()) {
+    return X_ERROR_BUSY;
+  }
+  auto claim = ClaimRootName("UPDATE");
+  if (!claim) {
+    return X_ERROR_ALREADY_EXISTS;
+  }
+  if (!ValidatePackageSelection(*update->selection_)) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  const auto status = CommitPreparedContent(*claim, update->package_);
+  if (!status) {
+    device = std::move(update->device_);
+    relative_root = std::move(update->relative_root_);
+  }
+  return status;
+}
+
 bool ContentManager::ContentExists(const uint64_t xuid,
                                    const XCONTENT_AGGREGATE_DATA& data) {
   if (IsDiscContent(data)) {
@@ -4948,11 +5033,12 @@ std::unique_ptr<ContentManager::PreparedImport> ContentManager::PrepareHostImpor
   auto descriptor = vfs::XContentContainerDevice::ContentDataFromHeader(header);
   descriptor.device_id = target ? target->device_id : 1;
   descriptor.xuid = header.content_metadata.profile_id;
-  descriptor.set_file_name(xe::path_to_utf8(input.filename()));
+  const auto filename = xe::path_to_utf8(input.filename());
+  descriptor.set_file_name(filename);
   if (!descriptor.title_id || descriptor.title_id == kCurrentlyRunningTitleId ||
       descriptor.content_type == XContentType::kInvalid ||
       !XContentTypeMap.contains(descriptor.content_type.get()) ||
-      xe::path_to_utf8(input.filename()).size() > sizeof(descriptor.file_name_raw) ||
+      filename.size() > sizeof(descriptor.file_name_raw) ||
       CheckFileName(descriptor.file_name())) {
     error = std::make_error_code(std::errc::invalid_argument); return {};
   }
@@ -4962,6 +5048,19 @@ std::unique_ptr<ContentManager::PreparedImport> ContentManager::PrepareHostImpor
       std::find(target->content_types.begin(), target->content_types.end(),
                 descriptor.content_type) == target->content_types.end())) {
     error = std::make_error_code(std::errc::invalid_argument); return {};
+  }
+  if (descriptor.content_type == XContentType::kInstaller &&
+      LegacyTitleUpdateName::HasPrefix(filename)) {
+    const auto cache_name = LegacyTitleUpdateName::Parse(filename);
+    const auto& execution = header.content_metadata.execution_info;
+    if (!cache_name ||
+        header.content_metadata.volume_type != vfs::XContentVolumeType::kStfs ||
+        !cache_name->MatchesContainer(descriptor.title_id, execution.media_id) ||
+        (execution.base_version_value &&
+         cache_name->base_version() != execution.base_version_value)) {
+      error = std::make_error_code(std::errc::bad_message);
+      return {};
+    }
   }
   // Preserve the pane's existing compatibility policy against the SAME
   // opened header. This is not a newly recovered native TU applicability rule.

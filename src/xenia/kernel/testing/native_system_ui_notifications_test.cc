@@ -21,7 +21,7 @@ class NativeSystemUiNotificationTestAccess {
  public:
   using Observer = NativeSystemUiNotifications;
   static std::shared_ptr<Observer> Queue(
-      std::function<void(const NativeSystemUiVisibilityEvent&)> deliver,
+      std::function<void(const Observer::Broadcast&)> deliver,
       std::function<void()> revoked = {}) {
     return Observer::CreateQueueForTest(std::move(deliver), std::move(revoked));
   }
@@ -30,9 +30,13 @@ class NativeSystemUiNotificationTestAccess {
       std::shared_ptr<void> lifetime = {}) {
     // Only host ordering/rundown is modeled. No Kernel, native body, module,
     // guest listener, foreground runtime or GPU authority is represented.
-    NativeSystemUiVisibilityEvent event;
-    event.visible_ = visible;
+    Observer::Broadcast event{kXNotificationSystemUI, uint32_t(visible)};
+    event.visibility.emplace().visible_ = visible;
     return observer->Reserve(std::move(event), std::move(lifetime));
+  }
+  static Observer::UnlockObservation ReserveSignIn(
+      const std::shared_ptr<Observer>& observer, uint32_t mask) {
+    return observer->Reserve({kXNotificationSystemSignInChanged, mask}, {});
   }
 };
 namespace {
@@ -42,7 +46,7 @@ TEST_CASE("Native visibility delivery follows native lock reservation order",
           "[native_notify][host_transport]") {
   std::vector<std::pair<uint64_t, bool>> events;
   auto observer = Access::Queue([&](const auto& event) {
-    events.emplace_back(event.sequence(), event.visible());
+    events.emplace_back(event.sequence, event.visibility->visible());
   });
   auto first = Access::Reserve(observer, true);
   auto second = Access::Reserve(observer, false);
@@ -67,13 +71,46 @@ TEST_CASE("Native visibility publishes state before entering host sinks",
   bool saw_current = false;
   observer = Access::Queue([&](const auto& event) {
     const auto state = observer->snapshot();
-    saw_current = state.known && state.visible == event.visible() &&
-                  state.last_sequence == event.sequence();
+    saw_current = state.known && state.visible == event.visibility->visible() &&
+                  state.last_sequence == event.sequence;
   });
   auto first = Access::Reserve(observer, true);
   CHECK_FALSE(observer->snapshot().known);
   first.Complete();
   CHECK(saw_current);
+}
+
+TEST_CASE("Native sign-in keeps its DWORD and does not change UI ownership",
+          "[native_notify][host_transport]") {
+  using Receipt = std::pair<XNotificationID, uint32_t>;
+  std::vector<Receipt> events;
+  std::shared_ptr<NativeSystemUiNotifications> observer;
+  observer = Access::Queue([&](const auto& event) {
+    events.emplace_back(event.id, event.data);
+    if (event.id == kXNotificationSystemSignInChanged) {
+      CHECK_FALSE(event.visibility.has_value());
+      const auto state = observer->snapshot();
+      CHECK(state.known);
+      CHECK(state.visible);
+      CHECK(state.last_sequence == 1);
+    }
+  });
+  auto show = Access::Reserve(observer, true);
+  auto sign_in = Access::ReserveSignIn(observer, 0b1010);
+  auto sign_out = Access::ReserveSignIn(observer, 0);
+  auto hide = Access::Reserve(observer, false);
+  sign_out.Complete();
+  hide.Complete();
+  CHECK(events.empty());
+  show.Complete();
+  CHECK(events == std::vector<Receipt>{{kXNotificationSystemUI, 1}});
+  sign_in.Complete();
+  CHECK(events == std::vector<Receipt>{{kXNotificationSystemUI, 1},
+                                       {kXNotificationSystemSignInChanged, 10},
+                                       {kXNotificationSystemSignInChanged, 0},
+                                       {kXNotificationSystemUI, 0}});
+  CHECK_FALSE(observer->snapshot().visible);
+  CHECK(observer->snapshot().last_sequence == 4);
 }
 
 TEST_CASE("Native visibility ring is bounded and never replays overflow",

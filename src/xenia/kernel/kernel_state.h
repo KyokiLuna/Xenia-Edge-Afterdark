@@ -438,6 +438,7 @@ class KernelState {
   }
 
   X_RESULT ApplyTitleUpdate(const object_ref<UserModule> title_module);
+  X_RESULT ApplyMountedTitleUpdate(const object_ref<UserModule>& module);
   // Terminates a title: Unloads all modules, and kills all guest threads.
   // This DOES NOT RETURN if called from a guest thread!
   void TerminateTitle();
@@ -483,9 +484,10 @@ class KernelState {
   void RegisterNotifyListener(XNotifyListener* listener);
   void UnregisterNotifyListener(XNotifyListener* listener);
   void BroadcastNotification(XNotificationID id, uint32_t data);
-  // Native XAM already delivered to its own native listeners. Mirror this
-  // actual SYS_UI event only into emulator TITLE listener objects.
-  void BroadcastNativeSystemUiNotification(bool visible);
+  // Native XAM already delivered to its own listeners. Mirror a verified
+  // broadcast to the HLE listener cohort of its foreground title.
+  void BroadcastNativeTitleNotification(XNotificationID id, uint32_t data,
+                                        uint64_t foreground_generation);
 
   util::NativeList* dpc_list() { return &dpc_list_; }
 
@@ -604,16 +606,14 @@ class KernelState {
                          int tls_static_data_address);
   void InitializeKernelGuestGlobals();
 
-  std::vector<xam::XCONTENT_AGGREGATE_DATA> FindTitleUpdate(
-      const uint32_t title_id) const;
-  const object_ref<UserModule> LoadTitleUpdate(
-      const xam::XCONTENT_AGGREGATE_DATA* title_update,
-      const object_ref<UserModule> module);
+  object_ref<UserModule> LoadTitleUpdate(vfs::Entry* entry);
   bool IsPatchSignatureProper(const object_ref<UserModule> title_module,
                               const object_ref<UserModule> patch_module) const;
 
   X_RESULT ApplyTitleUpdate(const object_ref<UserModule> title_module,
                             const object_ref<UserModule> patch_module);
+  std::weak_ptr<vfs::Device> title_update_device_;
+  std::string title_update_root_;
 
   Emulator* emulator_;
   Memory* memory_;

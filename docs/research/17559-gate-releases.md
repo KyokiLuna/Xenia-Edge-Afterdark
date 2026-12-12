@@ -23,6 +23,44 @@ follow the release contract below.
 
 ## Current HDD pre-closure review
 
+The December 12 [HDD native profile and Avatar Editor checkpoint](https://github.com/KyokiLuna/Xenia-Edge-Afterdark/releases/tag/hdd-local-profile-avatar-20261212)
+is a Linux prerelease. It includes the exact tested AppImage, matching
+`source.zip`, fallback launcher, checksums, acceptance and controller
+checklist. The synced source commit is `6c7d7eff11266ccac4ce0cc16c07f04c4eaa6b7f`.
+Exact-image tests passed for fresh native onboarding, a signed stock preset,
+Guide opening and Dashboard-to-Editor handoff, a saved edit and cold reopen,
+Xbox Home from Editor, and fallback startup. Five direct Release suites and
+three focused runs passed. The original shorter controller Start pulse could
+be missed on the fresh keyboard. A held press completed the verified run.
+
+Two later private AppImages extended that coverage. The profile-read build
+reached a playable Doritos Crash Course race with the saved outfit, including
+walking and jumping. The Gamerscore repair build showed the same outfit in the
+native Dashboard Social Me tile and repeated the render after a cold restart.
+The first Dashboard run added the missing score to the isolated profile. The
+second left the repaired header and GPD byte-identical. The launch recordings
+and exact image identities are in the
+[avatar lifecycle notes](17559-metro-avatar-lifecycle.md#dashboard-social-with-the-same-signed-profile).
+The same repair AppImage passed Xbox Home from an active Doritos race.
+Cancel kept the game loaded. Confirm launched the installed Dashboard in
+the same process, where the native Guide reopened and returned input to
+Dashboard. The full repair kernel suite passed 2,142 cases. The unchanged
+base, network, VFS and UI executables matched their direct passing runs.
+On the same AppImage, an empty isolated HDD passed native profile creation
+through the stock Guide, HDD picker, keyboard and MiniCreator. The original
+manifest call and the signed profile on disk verified the selected female
+preset and the new numeric score. The older harness had marked the preset
+unconfirmed while waiting for a separate sync callback. The fallback launcher
+also passed startup and normal close from fresh isolated state.
+The fresh profile also completed a stock Avatar Editor edit and Save & Exit
+on that image. The original profile sync worker completed, Account bytes
+were preserved, and a cold Editor launch rendered the saved hair swatch at
+the same selection and color. Crash Course acceptance requires a timed race
+with the saved appearance, walking and jumping on the exact integrated
+AppImage. The Xbox Home replay and the earlier verified gameplay replay
+cover different checks and keep their respective image identities.
+Complete media playback and cache-based title update acceptance remain open.
+
 After the local profile and stock avatar acceptance passes, package one build
 containing the completed HDD work, Guide and onscreen keyboard, profiles,
 avatars and all other verified changes. Exercise the shared paths in that

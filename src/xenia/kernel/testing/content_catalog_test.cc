@@ -2973,6 +2973,77 @@ TEST_CASE("Host import validates original header destination and commits retaine
   }
 }
 
+TEST_CASE("Installed cache-named title update is private until mounted",
+          "[kernel][content][host_import][title_update][restart]") {
+  ContentRestartRuntime runtime;
+  constexpr std::string_view name = "TU_0938LJO_0000008000000.0000000000182";
+  const std::array<uint8_t, 5> payload{1, 0, 0x80, 0xFF, 7};
+  const auto input = WriteHostImportPackage(runtime, name, payload,
+                                            XContentType::kInstaller, 2);
+  std::error_code error;
+  auto operation = runtime.emulator->TryBeginHostContentImport(error);
+  REQUIRE(operation);
+  Emulator::ContentInstallEntry entry(input);
+  REQUIRE(operation->Prepare(input, entry) == X_STATUS_SUCCESS);
+  REQUIRE(operation->Install(entry) == X_STATUS_SUCCESS);
+  operation.reset();
+  runtime.emulator->Shutdown();
+  runtime.Setup();
+
+  auto& content = runtime.content();
+  auto* file_system = runtime.emulator->kernel_state()->file_system();
+  const auto list =
+      content.ListContent(1, 0, 0x12345678, XContentType::kInstaller);
+  REQUIRE(list.size() == 1);
+  REQUIRE(list.front().file_name() == name);
+  auto update = content.PrepareTitleUpdate(list.front(), uint32_t(-1));
+  REQUIRE(update);
+  REQUIRE(update->ResolveMember("payload.bin"));
+  REQUIRE(update->ResolveMember("payload.bin")->size() == payload.size());
+  REQUIRE_FALSE(file_system->IsSymbolicLinkRegistered("UPDATE:"));
+
+  std::shared_ptr<vfs::Device> mounted;
+  std::string mount_root;
+  REQUIRE(content.MountTitleUpdate(std::move(update), mounted, mount_root) ==
+          X_ERROR_SUCCESS);
+  REQUIRE(mounted);
+  REQUIRE(mount_root.empty());
+  const auto* member = file_system->ResolvePath("UPDATE:\\payload.bin");
+  REQUIRE(member);
+  REQUIRE(member->device() == mounted.get());
+
+  auto competing_update =
+      content.PrepareTitleUpdate(list.front(), uint32_t(-1));
+  REQUIRE(competing_update);
+  std::shared_ptr<vfs::Device> competing_mount;
+  REQUIRE(content.MountTitleUpdate(std::move(competing_update), competing_mount,
+                                   mount_root) == X_ERROR_ALREADY_EXISTS);
+  REQUIRE_FALSE(competing_mount);
+  REQUIRE(file_system->ResolvePath("UPDATE:\\payload.bin") == member);
+  REQUIRE(content.CloseContent("UPDATE", mounted.get()) == X_ERROR_SUCCESS);
+  REQUIRE_FALSE(file_system->IsSymbolicLinkRegistered("UPDATE:"));
+  REQUIRE(std::filesystem::exists(input));
+}
+
+TEST_CASE("Normal installer rejects a contradictory cache title update name",
+          "[kernel][content][host_import][title_update][legacy_cache]") {
+  ContentRestartRuntime runtime;
+  const std::array<uint8_t, 5> payload{1, 0, 0x80, 0xFF, 7};
+  const auto input = WriteHostImportPackage(
+      runtime, "TU_16L62K7_0000008000000.0000000000182", payload,
+      XContentType::kInstaller, 2);
+  const auto original = filesystem::ReadAllBytes(input);
+  std::error_code error;
+  auto operation = runtime.emulator->TryBeginHostContentImport(error);
+  REQUIRE(operation);
+  Emulator::ContentInstallEntry entry(input);
+  CHECK(operation->Prepare(input, entry) != X_STATUS_SUCCESS);
+  CHECK(runtime.content()
+            .ListContent(1, 0, 0x12345678, XContentType::kInstaller)
+            .empty());
+  CHECK(filesystem::ReadAllBytes(input) == original);
+}
+
 TEST_CASE("Host native content import retains actual aligned Header bytes from the opened packed source",
           "[kernel][content][host_import][folder_con][native_header_alignment]") {
   ContentRestartRuntime runtime;

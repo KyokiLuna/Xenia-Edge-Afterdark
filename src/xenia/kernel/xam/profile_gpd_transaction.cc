@@ -30,21 +30,24 @@ std::error_code Error(std::errc code) { return std::make_error_code(code); }
 // Scalar-only optional observation. Declare first in each observed function,
 // so every model/cache/filesystem/native guard is destroyed before emission.
 // No ProfileManager, Kernel, model, account, path or native owner is retained.
-class GpdLoadRefusal final {
+class GpdOperationRefusal final {
  public:
-  explicit GpdLoadRefusal(bool repair) noexcept
-      : enabled_(cvars::native_system_ui_trace), repair_(repair) {}
-  ~GpdLoadRefusal() {
+  enum class Operation : uint8_t { kReload, kRepair, kMutation, kCanonical };
+  explicit GpdOperationRefusal(Operation operation) noexcept
+      : enabled_(cvars::native_system_ui_trace), operation_(operation) {}
+  ~GpdOperationRefusal() {
     // An inherited caller GCRC is not ours to release. Keep that real refusal
     // unchanged and do not format/log under it (as for admission diagnostics).
     if (!enabled_ || !stage_ ||
         global_critical_region::is_held_by_current_thread())
       return;
-    static NativeSystemUiTraceLimiter trace;
-    trace.EmitTransition(
-        (uint64_t(repair_) << 63) | (uint64_t(cache_refusal_ & 3u) << 56) |
+    constexpr std::array events{"gpd_reload_refusal", "gpd_repair_refusal",
+                                "gpd_mutation_refusal", "gpd_canonical_refusal"};
+    trace_.EmitTransition(
+        (uint64_t(operation_) << 60) |
+            (uint64_t(cache_refusal_ & 3u) << 56) |
             (uint64_t(stage_) << 32) | error_,
-        "profile", repair_ ? "gpd_repair_refusal" : "gpd_reload_refusal",
+        "profile", events[size_t(operation_)],
         {{"stage", stage_},
          {"source_line", line_},
          {"error", error_},
@@ -72,8 +75,9 @@ class GpdLoadRefusal final {
   }
 
  private:
+  inline static NativeSystemUiTraceLimiter trace_;
   const bool enabled_;
-  const bool repair_;
+  const Operation operation_;
   uint32_t stage_ = 0, line_ = 0, error_ = 0, category_ = 0, cache_refusal_ = 0;
 };
 GpdSnapshotLoad LoadCurrentFile(const std::shared_ptr<ProfileStorageLease>& lease,
@@ -171,7 +175,7 @@ std::optional<std::pair<std::u16string, std::array<uint32_t, 3>>> LegacyLittleEn
 std::error_code ProfileGpdWriter::RepairDashboardMetadata(
     std::shared_ptr<const vfs::InstalledSystemSource::Snapshot> installed,
     const ProfilePreparationProgress* progress) const {
-  GpdLoadRefusal diagnostic(true);
+  GpdOperationRefusal diagnostic(GpdOperationRefusal::Operation::kRepair);
   if (xe::global_critical_region::is_held_by_current_thread()) {
     return diagnostic.Result(1, Error(std::errc::operation_would_block));
   }
@@ -189,6 +193,10 @@ std::error_code ProfileGpdWriter::RepairDashboardMetadata(
   command.kind = initialize_sync ? ProfileGpdMutationKind::kRepairDashboardMetadata
                                  : ProfileGpdMutationKind::kSetSettings;
   command.title_id = kDashboardID;
+  if (const auto gamercard =
+          captured->models->dashboard.AppendMissingGamerscore(command.settings)) {
+    return diagnostic.Result(9, gamercard);
+  }
   std::vector<uint32_t> indexes;
   for (const auto id : {UserSettingId::XPROFILE_GAMERCARD_PICTURE_KEY,
                         UserSettingId::XPROFILE_GAMERCARD_PERSONAL_PICTURE}) {
@@ -255,7 +263,7 @@ std::error_code ProfileGpdWriter::RepairDashboardMetadata(
   }
 }
 std::error_code ProfileGpdWriter::Reload(const ProfilePreparationProgress* progress) const {
-  GpdLoadRefusal diagnostic(false);
+  GpdOperationRefusal diagnostic(GpdOperationRefusal::Operation::kReload);
   if (xe::global_critical_region::is_held_by_current_thread()) {
     return diagnostic.Result(1, Error(std::errc::operation_would_block));
   }
@@ -588,6 +596,7 @@ std::error_code ProfileGpdTransaction::PrepareOrdinaryCanonicalArtifacts(
     std::vector<filesystem::ProfileArtifactExpected> expected,
     std::vector<filesystem::ProfileArtifactMutation>& edits,
     const ConsoleSigningIdentity& signer) {
+  GpdOperationRefusal diagnostic(GpdOperationRefusal::Operation::kCanonical);
   using Action = filesystem::ProfileArtifactAction;
   using Kind = filesystem::ProfileArtifactKind;
   std::vector<FreshProfileConEpoch::Overlay> overlays;
@@ -615,15 +624,21 @@ std::error_code ProfileGpdTransaction::PrepareOrdinaryCanonicalArtifacts(
   artifact_admission_ = GpdDurableIntentStore::AcquireHeaderArtifacts(
       owner_, recovery_, metadata_, Binding(lease, *owner_),
       std::move(expected), std::move(before), error);
-  if (error || !artifact_admission_) return error ? error : Error(std::errc::io_error);
+  if (error || !artifact_admission_) {
+    return diagnostic.Result(1, error ? error : Error(std::errc::io_error));
+  }
   auto live = FreshProfileConEpoch::BindCurrent(
       {volume, artifact_admission_->members(),
        ProfileStorageLease::ProfileRelative(lease.xuid())},
       artifact_admission_, signer.certificate(), error);
-  if (!live) return error ? error : Error(std::errc::io_error);
+  if (!live) {
+    return diagnostic.Result(2, error ? error : Error(std::errc::io_error));
+  }
   auto header = FreshProfileConEpoch::SealOrdinaryMemberChanges(
       *live, std::move(overlays), signer, error);
-  if (!header) return error ? error : Error(std::errc::io_error);
+  if (!header) {
+    return diagnostic.Result(3, error ? error : Error(std::errc::io_error));
+  }
   const bool changed = !std::ranges::equal(
       *header, artifact_admission_->header()->expected()->bytes());
   edits.push_back({Kind::kPackageHeader, 0,
@@ -645,6 +660,7 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::AttemptImpl(
     std::shared_ptr<const ::xe::kernel::NativeProfileSavePublication> native_owner,
     bool attempted_recovery_only, const ConsoleSigningIdentity* signer,
     const std::shared_ptr<const filesystem::ManagedVolumeAuthority>& volume) {
+  GpdOperationRefusal diagnostic(GpdOperationRefusal::Operation::kMutation);
   using State = ProfileGpdTransactionAttempt::State;
   ProfileGpdTransactionAttempt out;
   if (pending_->native_issued() && !pending_->NativeOwnedBy(native_owner)) {
@@ -705,6 +721,7 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::AttemptImpl(
   }
   auto plan = pending_->BuildPlan(out.error);
   if (!plan || out.error) {
+    diagnostic.Result(1, out.error);
     if (!store_ && attempted_journal_.empty() && !native_owner) model->DiscardUnpublished(pending_, this);
     return out;
   }
@@ -861,11 +878,12 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::AttemptImpl(
           } else if (!out.error && canonical_header) {
             if (!signer || !volume || volume->mutations() != metadata_ ||
                 volume->identity() != lease->managed_identity() || thumbnail) {
-              out.error = Error(std::errc::operation_not_supported);
+              out.error = diagnostic.Result(2, Error(std::errc::operation_not_supported));
             } else {
               out.error = PrepareOrdinaryCanonicalArtifacts(
                   *lease, volume, std::move(canonical_header),
                   std::move(expected), edits, *signer);
+              diagnostic.Result(3, out.error);
             }
           } else if (!out.error && !artifact_admission_) {
             artifact_admission_ = GpdDurableIntentStore::AcquireArtifacts(
@@ -893,6 +911,7 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::AttemptImpl(
       }
       out.attempted_journal = attempted_journal_;
       if (!store_) {
+        diagnostic.Result(4, out.error);
         preparation_uncertain_ = !attempted_journal_.empty();
         if (preparation_uncertain_) {
           out.state = State::kPreparationUncertain;

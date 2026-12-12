@@ -156,6 +156,7 @@ TEST_CASE("Installed profile defaults preserve authentic presets complete Accoun
     CHECK_FALSE(view->Find(id, 0x100000000ull));
   }
   GpdInfoProfile gpd(wire);
+  CHECK(Scalar(gpd,UserSettingId::XPROFILE_GAMERCARD_CRED)==0);
   CHECK(Scalar(gpd,UserSettingId::XPROFILE_GAMER_TIER)==0);
   CHECK(Scalar(gpd,UserSettingId::XPROFILE_OPTION_VOICE_VOLUME)==100);
   CHECK(Scalar(gpd,UserSettingId::XPROFILE_OPTION_CONTROLLER_VIBRATION)==3);

@@ -185,7 +185,10 @@ static uint32_t LoadImageReference(
     }
     hmodule = module->hmodule_ptr();
   } else if (auto user_module = load_callback()) {
-    kernel_state()->ApplyTitleUpdate(user_module);
+    if (XFAILED(kernel_state()->ApplyMountedTitleUpdate(user_module))) {
+      kernel_state()->UnloadUserModule(user_module, false);
+      return 0;
+    }
     kernel_state()->FinishLoadingUserModule(user_module);
     // Give up object ownership, this reference will be released by the last
     // XexUnloadImage call

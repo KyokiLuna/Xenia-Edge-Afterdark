@@ -31,6 +31,8 @@ class GpdInfoProfile : public GpdInfo {
 
   bool NeedsLocalSyncData() const;
   void InitializeMissingLocalSyncData();
+  std::error_code AppendMissingGamerscore(
+      std::vector<UserSetting>& settings) const;
 
   void AddNewTitle(const SpaInfo* title_data);
   // SPA-less overload. achievement_count / total_gamerscore default to 0

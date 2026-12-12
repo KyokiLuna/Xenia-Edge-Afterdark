@@ -325,6 +325,12 @@ class ProfileManager {
   // protects the selected envelope while its roster shared pointer is cloned;
   // this grants no Account/model/storage access or fixed/following read scope.
   std::shared_ptr<const HostRoster> CaptureCurrentUserMetadata() const;
+  enum class NativeTitleSignInRoute { kStale, kDeferred, kReady };
+  // Forward a stock sign-in event only after its selected roster is readable
+  // by ordinary settings consumers. The supplied snapshot carries identity.
+  NativeTitleSignInRoute ObserveNativeTitleSignIn(
+      const std::shared_ptr<const HostRoster>& roster, uint32_t data,
+      uint64_t foreground_generation);
   // The console's current scalar identity cache is independent of profile data
   // admission. Values own no Account blob, GPD/model, mount or native scope.
   struct CurrentUserIdentity {

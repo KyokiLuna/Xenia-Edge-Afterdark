@@ -53,12 +53,347 @@ bindings in the staged V28 plan. The code ranges, lengths and hashes for
 initialization, shutdown, local and signed-out metadata, asset sizing and
 loading, random metadata and animation matched the 17559 XAM image. The
 game's local read uses `5DE`; the retained import table has neither `5DF`
-nor `5E2`. The signed manifest, output buffer, model and animation must still
-be checked inside a running game. The known package path is on external
-storage, and the internal search found no matching filename or byte length.
-The runtime case remains blocked until an internal copy is available. See
+nor `5E2`. After the native sign-in notification bridge recovered the game's
+user refresh, the sealed package reached offline Single Player and entered
+USA 1, Safety First. The race HUD showed Player1. The virtual controller
+moved the player forward and triggered a jump, both captured in
+`doritos-native-course-full-qa`.
+
+The player's orange hair, blue shirt and pants differ from the same profile's
+saved brown hair and blue dress in Avatar Editor. The 1,000-byte
+`63E80044` setting matches the post-Editor snapshot byte for byte and was
+unchanged across the course run. A cold start reached the same course and
+rendered a different character, this time in a pink shirt.
+
+The cold trace in `doritos-native-course-cold-manifest-qa` pinpoints an
+ordering gap. Stock F3 copied a 1,000-byte setting to the game's
+`5DE` buffer at frame 2855. The next sign-in notification was mirrored
+at frame 3013. Doritos reissued `5DE` immediately while host roster
+admission was still closed. The wrapper queued the request successfully,
+but `CaptureProfileSettingsRead` returned busy for the explicit XUID
+read and F3 finished with `0x8007065B` at frame 3014. The saved setting
+was intact on disk across both runs.
+
+The stock cache publisher makes the new scalar roster visible before it
+broadcasts `0xA`. Host settings also require the selected profile's data
+ownership. The bridge now captures the selected roster's identity at the
+native broadcast. The corresponding profile publication keeps the stock
+mask until the profile map and ordinary reads are available. The title
+listener receives that payload after settlement releases the profile
+metadata lock. Old roster snapshots cannot apply to a new selection,
+even when their numeric epochs match. The foreground check still
+applies when the event reaches TITLE.
+
+A private AppImage exercised this ordering in
+`doritos-native-course-ready-signin-qa`. XAM broadcast at frame 3378,
+the host map and ordinary reads became available at frame 3394, and
+the game's `5DE` request followed. The stock F3 worker still reported
+`0x8007065B` at frame 3396, this time after ordinary admission opened.
+The game remained playable and showed a different character again.
+
+A bounded settings-reader trace in
+`doritos-native-course-settings-refusal-capture-qa` located the second
+refusal in `ReplayBeforeLoad`, after obtaining the mounted profile's
+Account. The settings provider now tries the exact signed-in model's
+published dashboard and requested title snapshots. It validates those
+file tokens together with the Account and checks the model version
+before using the captured bytes. Signed-out profiles and files without
+a current model baseline continue through recovery and a fresh load.
+
+The next packaged run, `doritos-native-course-settings-snapshot-qa`,
+recorded full 1,000-byte copies and successful stock F3 worker returns
+at frames 2926 and 3038. The second completion followed the delayed
+native sign-in notification. That run returned to the title prompt
+without a recorded native hide receipt. The harness stopped before
+entering a course, so the successful reads establish the settings
+handoff only.
+
+The cold replay `doritos-native-course-settings-snapshot-cold-qa` used
+the same private AppImage. It recorded the native picker hiding at
+frame 3142 and reached USA 1, Safety First from the offline Single
+Player menu. The Player1 race HUD, forward movement and jump were
+captured. The blue dress and strappy sandals visible during the jump
+match the saved Avatar Editor outfit. The game's warmer shading leaves
+exact hair color unverified. Both stock F3 copies and successful
+completions are recorded at frames 3019 and 3140. The 1,000-byte
+appearance setting had the same SHA-256 before and after the run, and
+the emulator exited normally. See `gameplay-appearance-observation.json`
+in the replay directory for the package hash and frame references.
+
+The game calls `5DE` at `0x825EF018` and expects pending completion
+when it supplies an overlap. The native worker at `0x81982518` resolves
+the slot's current XUID and calls `0x819823C0`. That helper explicitly
+requests `FFFE07D1:63E80044` through `0x816B16A8` and copies a validated
+`0x3E8`-byte binary setting at `0x819824C0`. An early error skips the
+copy. For host admission, the cache publisher selects the roster at
+`0x816DC814`, then `PublishNativeRosterProtocol` makes it eligible for
+ordinary read projection and `SettleRoster` settles the selected
+Account and profile map. Those are distinct transitions. A traced
+wrapper return of zero verifies queue admission only.
+
+The December 12 integrated candidate saved a dark-brown hair swatch and
+restored it in a cold Editor process on the same profile. In the subsequent
+Crash Course run, the profile picker completed and the Player1 avatar entered
+a timed Safety First race. The outfit and sandals matched; the race avatar's
+skin appeared lighter and its hair looked blonde. The saved manifest and
+Account remained intact. The appearance comparison fails on this evidence.
+The private race build and both screenshots are identified in
+`integrated-checkpoint-20261212-pg60UN/doritos-player1-appearance-comparison.json`.
+
+The private roster trace captured slot 0 twice, before and after reselecting
+Player1. Both original `5DE` completions returned success and contained the
+correct XUID and the exact 1,000 bytes from the cold-reopened dashboard
+setting. Both corresponding `5E1` requests used the same buffer and digest.
+For this run the roster and title-side manifest handoff passed. The next
+unverified boundary is the native asset result and the game's use of its
+material data. See the full digest and caller frames in
+`integrated-checkpoint-20261212-pg60UN/doritos-verified-roster-manifest-handoff.json`.
+
+The next private probe captured original `5E1` completion before the overlap
+status was published. Avatar Editor and both Crash Course requests matched
+the saved manifest, coordinate value 4, options 0, component mask `0x1FFF`
+and flags 0. The full `0xED000`-byte GPU output was identical in all three
+captures. The `0x3787C`-byte CPU results retained 28 and 33 differing bytes
+after normalizing addresses into the two output ranges. In the 71 observed
+`0x60`-byte CPU records, every changed word was at record `+0x0C`. The other
+record words matched exactly. The meaning of the changed word and the sparse
+differences outside that table still need consumer evidence.
+
+The Editor closed normally with the saved appearance visible. This Crash
+Course comparison captured both asset outputs before the picker stalled.
+It therefore establishes the original asset output boundary independently
+of an in-race visual result. Title-side mip generation, texture bindings and
+material shader inputs are the next boundaries to compare. See
+`integrated-checkpoint-20261212-pg60UN/avatar-native-output-comparison-20261212/asset-output-comparison.json`.
+
+The paired draw diagnostic then reached a timed Safety First race with
+Player1. It recorded 38 distinct draws referring to the GPU allocation
+returned by the second F2 completion, after Player1's picker closed.
+All six geometry groups from the cold Editor matched the race draws
+by index count and vertex-buffer offset within the generated asset.
+The two matched 1,269-index groups also used identical values for
+eight nonzero pixel-shader color constants. The corresponding
+microcode consumes those values alongside the material textures.
+The raced model retained the saved outfit and hairstyle. The lighter
+skin and blonde-looking hair remained visible. The race draw bindings
+used different pixel shaders and base-level textures for the groups
+where the Editor bound additional mip levels. The comparison narrows
+the difference to the drawing path and leaves the cause open. Both
+guest processes exited normally and preserved the Account and saved
+appearance. See
+`integrated-checkpoint-20261212-pg60UN/avatar-draw-consumer-comparison-20261212/paired-draw-comparison.json`.
+
+The six captured pixel shaders implement two material equations. Expanding
+their Xenos instructions through the material output, before vertex tint and
+scene lighting, gave the same equation for each corresponding Editor and
+race shader. The expansion accounts for register swizzles and instruction
+co-issue. It compares the algebra over symbolic texture samples and color
+constants. Floating-point rounding and texture coordinates are outside
+that comparison.
+
+For each Editor draw and its first matching race draw, all color constants
+read by that equation matched. The texture slots used at the same cut
+pointed to identical offsets in the returned avatar GPU allocation. Their
+fetch words matched after masking the relocated base address and the
+explicit mip storage and level-range fields. Both 1,269-index groups also
+matched the mip fields. Other groups sometimes had additional Editor mip
+levels. The comparison covers the declared bindings of the first draw
+in each pair. The shaders use different downstream lighting equations and the
+captured `c4.rgb` values were approximately 0.55 in the Editor and 0.024 in
+the race. The two receipts are `native-material-equivalence.json` and
+`base-fetch-equivalence.json` under
+`integrated-checkpoint-20261212-pg60UN/avatar-material-and-lighting-20261212`.
+
+The private Vulkan replay displayed the RGB at that material boundary
+in the cold Editor and a timed Safety First race. All six cuts executed
+in their respective surfaces. The dominant hair RGB was `(96, 68, 22)`
+in the Editor and `(95, 67, 22)` in the race. Two exposed skin regions
+gave `(141, 87, 31)` and `(141, 86, 31)` respectively. The maximum
+dominant-channel difference was one in all three comparisons. Both
+processes exited normally and preserved the same Account, saved manifest
+and 174 installed System files.
+
+This verifies the saved palette in gameplay before tint and lighting.
+The earlier lighter result occurs after the material boundary, where
+the race uses its own shading and presentation. Exact retail lighting
+remains unverified. The probe was isolated from the production shaders.
+See `runtime-material-color-comparison.json` and both run receipts in
+the same evidence directory.
+
+Two cold picker replays with the same private diagnostic and profile
+isolated a separate intermittent failure. The first moved the current
+read owner to source 4, entered prepared render idle and received the
+native hide. The second published source 4 and reached the same original
+final-readiness predicates. Its current read owner stayed at source 3
+and the render gate remained in HiddenRefresh until teardown. Its
+profile publication reported committed maps and available writers.
+The first unverified transition is the fixed read ticket and data
+handoff between publication and render closure. See
+`integrated-checkpoint-20261212-pg60UN/doritos-prepared-consumer-probe-20261212/picker-only-results.json`.
+
+A follow-up diagnostic captured a second wait with source 4's fixed
+read handoff complete. It held the same admitted native frame iteration
+at `0x816CD6E8` from frame 3400 through frame 4053. The iteration still
+owned its read scope and had yet to reach the normal `0x816CD920`
+retirement boundary. The picker timed out. That replay places its wait
+after the profile handoff and inside render ownership. See
+`integrated-checkpoint-20261212-pg60UN/doritos-prepared-handoff-probe-20261212/handoff-vs-render-result.json`.
+
+The installed XAM function body shows that both Query outcomes converge
+on the same frame retirement cut. A nonzero return at `0x816CD70C` allows
+the call to the original draw body at `0x816CCF00`. A zero return skips
+that call and still runs the state-machine work before `0x816CD920`. The
+intermittent wait can therefore involve a native frame with a read scope
+even after the last GPU publication.
+
+A private build sampled matched native instructions on the actual frame
+context. All three cold picker runs received the native hide and exited
+cleanly. In run two, a live `0x816CD6E8` iteration on the operation's
+read pool temporarily prevented data handoff. The iteration retired and
+the handoff completed two frames later. Together with the prior stalled
+run, this demonstrates that this render iteration can delay either
+data handoff or final closure depending on which read pool it holds.
+The three passing trials leave the stalled instruction unobserved.
+See `integrated-checkpoint-20261212-pg60UN/doritos-render-return-trace-20261212/render-return-results.json`
+and `native-frame-target-map.json` beside it.
+
+The lower-overhead scheduler probe reproduced the picker stall. Guest
+thread 8 repeatedly parked on synchronization event `0x010002D8`
+while frame work 206577 still held an operation read scope. The return
+address was `0x9011559C` in the installed `signin.xex`. The mapped
+body passes the sign-in object's lock at offset `0x50` to
+`ExAcquireReadWriteLockExclusive` and releases the same lock at
+`0x90115700`. With the frame parked, the profile handoff kept waiting
+for its read scope to drain.
+
+The shared kernel release code decremented the reader count on the
+exclusive handoff path when the count was zero and only writers were
+queued. The resulting `UINT32_MAX` skipped the writer event signal.
+The correction decrements the count only on a shared release. The
+dispatcher regression reproduced the wrapped count and missed event
+with the original archive, then passed both the writer-only handoff and
+the reader-group-to-writer handoff with the corrected archive. The
+focused kernel lifecycle run passed 157 cases with 18,692 assertions.
+See `integrated-checkpoint-20261212-pg60UN/erwlock-writer-handoff-20261212/root-cause.json`.
+
+The corrected Release executable completed an isolated Crash Course
+replay. It settled Player1's roster, received the original native picker
+hide at frame 3023, entered a timed Safety First race, handled movement
+and jump input, and exited normally. The manifest and Account matched
+their before-images, and all 174 installed System files passed their
+preservation checks. The in-game skin and hair still appeared lighter
+than the cold Editor model. This runtime pass covers the sign-in and
+playable race path. Appearance fidelity remains open. See
+`integrated-checkpoint-20261212-pg60UN/erwlock-writer-handoff-20261212/doritos-gameplay/acceptance.json`.
+
+See
 `ordinary-signed-profile-20261211-v1/cold-package-native-task-worker-v28/game-avatar-contract.json`
-for the exact static receipts.
+for the exact static receipts and the
+[native sign-in replay](17559-native-signin-lifecycle-20261126.md#doritos-crash-course-with-a-remembered-local-profile)
+for the current runtime result.
+
+### Dashboard Social with the same signed profile
+
+The same private AppImage opened Social twice through Dashboard Home and
+RB. `dashboard-social-current-profile-qa` and
+`dashboard-social-local-owner-and-guide-qa` both showed Player1's native
+account header and gamer picture. The four Social controls and offline
+message were visible, but no Me tile or avatar appeared. Guide opened
+over the second settled Social page and B returned to it. Both guest
+processes closed with exit zero. The sealed System and profile bytes
+matched before and after the second run.
+
+The original Dashboard publisher at `0x927BDBB0` passed the selected
+local XUID, sign-in state 1 and change bit 1 during startup. The original
+Lua `GetSignedInUser` bridge returned success from ordinal `0x227`. A
+probe placed only at `0x92901674`, the native state-1 branch, ran eleven
+times, including three calls while entering Social at frame 121.
+The two monitored manifest wrapper returns and stock F3 were unobserved
+in this run. The account label now has independent proof from the
+actual Dashboard owner and bridge. A signed-out owner cannot explain
+those reads, and the retained receipts do not establish Me construction.
+
+The supplied Dashboard's Lua method tables bind scene `Create` to
+`0x92911C48` and `GetCurrentUserAvatarMetadata` to `0x927DCC38`.
+The Me slot creates `social#MeAvatarSlotScene.xur`, present in the
+embedded `socxzp` archive. The corresponding metadata call reads the
+Dashboard's own cache through `0x9225C158` and `0x9225B718`. It can return
+pending from that cache before any manifest import is involved. The
+cache's explicit-XUID profile-read helper requests six settings at
+`0x9225ADE4` and `0x9225AE28`, including `63E80044`. A scene-creation
+failure, a pending/failed cache read and no attempted Me construction
+have different observable boundaries. The current receipts narrow the
+follow-up to those boundaries without changing local or Live state.
+
+The next cold run, `dashboard-social-scene-and-settings-qa`, used the
+same signed profile and AppImage. The original Dashboard cache worker
+received `0x7A` on the size query and zero on the fill call at frame
+0. Ten calls to the shared Lua scene factory returned zero before the
+Social capture. Those return values do not identify individual scene
+resources. The settled Social page still lacked Me. No call to the
+probed Lua avatar-cache consumer was recorded through frame 805.
+The profile and System seal matched after normal close. The observed
+settings calls qualify the initial cache submission and fill. They do
+not establish which slot provider ran or whether it consumed the cache.
+
+The focused `[dashboard_avatar_cache]` test calls the actual ordinal
+`0x219` in the original register and stack layout, with a signed-in
+offline XUID, all six setting IDs in stock order, and the Dashboard
+title ID. It verifies the size negotiation and the fourth result row's
+length and pointer at the original consumer's offsets. Its profile
+contains a known 1,000-byte `63E80044`; the returned bytes match
+exactly. The case passed 61 assertions and the broader
+`[read_provider]` run passed 14 cases and 907 assertions on the same
+test build. This qualifies the ABI fixture independently of the
+unreached Social consumer.
+
+The synchronous factory witness recorded the exact resource leaf
+`meavatarslotscene.xur` and a successful return on frame 27 in
+`dashboard-social-synchronous-factory-qa`. The earlier delayed read
+of guest scene-name pointers yielded no identity and could not rule out
+creation. The witness is a private diagnostic and does not change the
+factory, renderer or shipping executable.
+
+The matching coroutine trace in `dashboard-social-profile-coroutine-qa`
+places the fault after scene creation. `MeSlotScene.UpdatePanel` asks
+`Xbox.User.GetProfileInfo` for `GamercardCred` before consulting the
+avatar cache. The original XAM request for `10040006` completed through
+the native overlap. The published row had source 0 and type 255 because
+the authenticated profile's dashboard database lacked the score. The
+stock Lua result builder skips unprovided setting rows, then the Me
+update concatenates the absent score with the Gamerscore icon. The
+original avatar-cache call was unobserved.
+
+The profile recipe now writes the score for a fresh local profile.
+The repair writer recovers a missing score from the existing
+dashboard title summaries and journals it with other metadata repairs.
+The shared rule retains existing records and invalidates no avatar,
+Account or title history. The profile settings ABI continues to report
+actual absence for settings it does not own.
+
+The repaired AppImage rendered Player1's saved avatar in the Me slot in
+`dashboard-social-gamerscore-repair-qa`. The completed local profile
+read published the score as an integer and the stock cache accessor
+returned zero. The native size, asset, mip and animation calls also
+returned zero. The isolated profile acquired one new setting,
+`10040006 = 0`. Every existing GPD record byte, including the
+1,000-byte avatar manifest, matched the original. The native package
+member and block-hash check passed against the updated header.
+
+A second cold process using the same AppImage and profile repeated
+the visible Me slot and native avatar render in
+`dashboard-social-gamerscore-repair-cold-qa`. Both processes exited
+normally, the Account and all 174 System files were preserved, and the
+second run left the repaired header and GPD unchanged. This verifies
+the Social tile and durable local repair with the pictured profile.
+The separate Social-to-Editor action and other acceptance paths
+retain their own requirements.
+
+All five direct Release suites passed for the production overlay
+before the Gamerscore repair. The isolated results cover 476 base, 126 networking,
+2,140 kernel, 243 VFS and 131 UI cases. The source, products and
+JUnit reports are recorded in
+`native-settings-snapshot-standard-direct/direct-results.json`.
 
 ### Installed preset and render assets
 

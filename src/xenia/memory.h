@@ -38,7 +38,10 @@ class BaseHeap;
 namespace kernel {
 class NativeAvatarService;
 class NativeProfileIdentityOwner;
+class NativeProfileCreationWorker;
 class NativeMediaService;
+class NativeSystemContent;
+class NativeSystemUiService;
 namespace test { class NativeAvatarServiceTestAccess; }
 }  // namespace kernel
 
@@ -63,6 +66,24 @@ class NativeAvatarBackingLease final {
   };
   NativeAvatarBackingLease() = default;
   std::vector<Range> ranges_;
+  std::atomic<bool> current_{true};
+};
+
+// Observes one ordinary guest physical allocation without pinning it. The
+// witness expires on release or decommit, including through a guest alias.
+class NativeAvatarPhysicalAllocation final {
+ public:
+  uint64_t generation() const { return generation_; }
+  uint32_t base() const { return base_; }
+  uint32_t bytes() const { return bytes_; }
+  bool current() const { return current_.load(std::memory_order_acquire); }
+
+ private:
+  friend class Memory;
+  NativeAvatarPhysicalAllocation() = default;
+  const Memory* memory_ = nullptr;
+  uint64_t generation_ = 0;
+  uint32_t base_ = 0, physical_ = 0, bytes_ = 0;
   std::atomic<bool> current_{true};
 };
 
@@ -1203,12 +1224,20 @@ class Memory {
   friend class PhysicalHeap;
   friend class kernel::NativeAvatarService;
   friend class kernel::NativeProfileIdentityOwner;
+  friend class kernel::NativeProfileCreationWorker;
   friend class kernel::NativeMediaService;
+  friend class kernel::NativeSystemContent;
+  friend class kernel::NativeSystemUiService;
   friend class kernel::test::NativeAvatarServiceTestAccess;
   // Private exact native-avatar ingress only. No foreign allocation is tagged
   // or adopted, and no caller boolean supplies a SYSTEM allocation owner.
   std::shared_ptr<const NativeAvatarBackingLease> BorrowNativeAvatarBacking(
       std::span<const NativeAvatarBackingRange> ranges);
+  std::shared_ptr<const NativeAvatarBackingLease> BorrowNativeAvatarBacking(
+      std::span<const NativeAvatarBackingRange> ranges,
+      const NativeAvatarPhysicalAllocation* witness);
+  std::shared_ptr<const NativeAvatarPhysicalAllocation>
+  ObserveNativeAvatarPhysicalAllocation(uint32_t guest_base);
   std::shared_ptr<const NativeServiceBackingLease> BorrowNativeServiceBacking(
       std::span<const NativeServiceBackingRange> ranges);
   bool HasNativeAvatarBackingLocked() const;
@@ -1236,6 +1265,8 @@ class Memory {
   // Held shared across read callbacks called without the global lock, so
   // unregistering waits for them to return.
   std::shared_mutex physical_memory_read_callback_calls_mutex_;
+  uint64_t native_avatar_physical_generation_ = 1;
+  std::vector<std::weak_ptr<NativeAvatarPhysicalAllocation>> native_avatar_physical_;
 };
 
 }  // namespace xe

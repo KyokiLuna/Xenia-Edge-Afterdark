@@ -1,8 +1,12 @@
 /** Xenia : Xbox 360 Emulator Research Project; BSD license, see LICENSE. */
 #include "xenia/kernel/xam/profile_gpd_transaction.h"
 #include "xenia/base/mutex.h"
+#include "xenia/base/clock.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/managed_volume_authority.h"
 #include "xenia/base/native_system_ui_trace.h"
+#include "xenia/kernel/xam/folder_content_header.h"
+#include "xenia/kernel/xam/fresh_profile_con_epoch.h"
 #include "xenia/kernel/xam/tile_service.h"
 #include <algorithm>
 #include <array>
@@ -164,7 +168,7 @@ std::optional<std::pair<std::u16string, std::array<uint32_t, 3>>> LegacyLittleEn
   return std::pair{std::move(key), fields};
 }
 }  // namespace
-std::error_code ProfileGpdWriter::RepairLegacyPictureKeys(
+std::error_code ProfileGpdWriter::RepairDashboardMetadata(
     std::shared_ptr<const vfs::InstalledSystemSource::Snapshot> installed,
     const ProfilePreparationProgress* progress) const {
   GpdLoadRefusal diagnostic(true);
@@ -180,7 +184,10 @@ std::error_code ProfileGpdWriter::RepairLegacyPictureKeys(
     return diagnostic.Result(3, error);
   }
   ProfileGpdMutation command;
-  command.kind = ProfileGpdMutationKind::kSetSettings;
+  const bool initialize_sync = captured->models->dashboard.NeedsLocalSyncData() &&
+                               installed && installed->available();
+  command.kind = initialize_sync ? ProfileGpdMutationKind::kRepairDashboardMetadata
+                                 : ProfileGpdMutationKind::kSetSettings;
   command.title_id = kDashboardID;
   std::vector<uint32_t> indexes;
   for (const auto id : {UserSettingId::XPROFILE_GAMERCARD_PICTURE_KEY,
@@ -206,21 +213,22 @@ std::error_code ProfileGpdWriter::RepairLegacyPictureKeys(
     command.settings.emplace_back(id, corrected->first);
     indexes.push_back(index);
   }
-  // Valid BE, custom and unknown metadata need no source and no write.
-  if (command.settings.empty()) { return {}; }
-  X_HRESULT status;
-  const auto stock = TileService::CaptureStockSource(std::move(installed), status);
-  if (!stock || status != X_E_SUCCESS) {
-    return diagnostic.Result(4, Error(std::errc::no_such_device));
-  }
   // Revalidate the actual tuple against genuine installed resources. Repair
   // changes only its proven byte order; it does not create/replace any image.
-  for (const auto index : indexes) {
-    for (bool small : {false, true}) {
-      const auto picture = TileService::ReadStock(*stock, {index, small});
-      if (picture.status != X_E_SUCCESS || picture.bytes.empty()) {
-        return diagnostic.Result(5,
-                                 Error(std::errc::no_such_file_or_directory));
+  if (command.settings.empty() && !initialize_sync) return {};
+  if (!indexes.empty()) {
+    X_HRESULT status;
+    const auto stock = TileService::CaptureStockSource(std::move(installed), status);
+    if (!stock || status != X_E_SUCCESS) {
+      return diagnostic.Result(4, Error(std::errc::no_such_device));
+    }
+    for (const auto index : indexes) {
+      for (bool small : {false, true}) {
+        const auto picture = TileService::ReadStock(*stock, {index, small});
+        if (picture.status != X_E_SUCCESS || picture.bytes.empty()) {
+          return diagnostic.Result(5,
+                                   Error(std::errc::no_such_file_or_directory));
+        }
       }
     }
   }
@@ -337,7 +345,10 @@ ProfileGpdWriter::CaptureCurrentOrigin(const ProfileGpdMutation &command,
     return {};
   }
   if (pending) {
-    if (!pending->Matches(command)) {
+    // Host callers cannot retry a native mutation while its original save
+    // owner still owns the pending slot, including after model publication
+    // advances the version and before the native cache handoff completes.
+    if (pending->native_issued() || !pending->Matches(command)) {
       error = Error(std::errc::device_or_resource_busy);
       return {};
     }
@@ -487,7 +498,7 @@ ProfileGpdTransactionAttempt ProfileGpdWriter::ExecutePending(
     return out;
   }
   auto transaction = model->AcquireTransaction(owner, recovery, out.error, metadata);
-  return transaction ? transaction->Attempt() : out;
+  return transaction ? transaction->Attempt(signer.get(), volume) : out;
 }
 DurableAchievementEvent::DurableAchievementEvent(
     std::shared_ptr<const ProfileGpdPendingMutation> pending,
@@ -516,7 +527,20 @@ std::shared_ptr<ProfileGpdTransaction> ProfileGpdTransaction::Create(
     std::shared_ptr<const filesystem::ProfileIntentOwner> owner,
     std::shared_ptr<const filesystem::SnapshotRecoveryOwner> recovery,
     std::error_code& error, std::shared_ptr<filesystem::ContentMutationOwner> metadata) {
+  return CreateImpl(std::move(model), std::move(pending), std::move(owner),
+                    std::move(recovery), error, std::move(metadata), {});
+}
+std::shared_ptr<ProfileGpdTransaction> ProfileGpdTransaction::CreateImpl(
+    std::shared_ptr<ProfileGpdModelAuthority> model,
+    std::shared_ptr<ProfileGpdPendingMutation> pending,
+    std::shared_ptr<const filesystem::ProfileIntentOwner> owner,
+    std::shared_ptr<const filesystem::SnapshotRecoveryOwner> recovery,
+    std::error_code& error, std::shared_ptr<filesystem::ContentMutationOwner> metadata,
+    std::shared_ptr<const ::xe::kernel::NativeProfileSavePublication> native_owner) {
   error.clear();
+  if (pending && pending->native_issued() && !pending->NativeOwnedBy(native_owner)) {
+    error = Error(std::errc::device_or_resource_busy); return {};
+  }
   if (!model || !pending || !owner || !recovery ||
       pending->origin().owner.lock() != model ||
       owner->source() != pending->origin().storage->source() ||
@@ -544,9 +568,88 @@ std::shared_ptr<ProfileGpdTransaction> ProfileGpdTransaction::Create(
   result->metadata_ = std::move(metadata);
   return result;
 }
-ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt() {
+ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt(
+    const ConsoleSigningIdentity* signer,
+    const std::shared_ptr<const filesystem::ManagedVolumeAuthority>& volume) {
+  return AttemptImpl({}, false, signer, volume);
+}
+ProfileGpdTransactionAttempt ProfileGpdTransaction::AttemptNative(
+    std::shared_ptr<const ::xe::kernel::NativeProfileSavePublication> owner) {
+  return AttemptImpl(std::move(owner));
+}
+ProfileGpdTransactionAttempt ProfileGpdTransaction::AttemptNativeRecovery(
+    std::shared_ptr<const ::xe::kernel::NativeProfileSavePublication> owner) {
+  return AttemptImpl(std::move(owner), true);
+}
+std::error_code ProfileGpdTransaction::PrepareOrdinaryCanonicalArtifacts(
+    const ProfileStorageLease& lease,
+    const std::shared_ptr<const filesystem::ManagedVolumeAuthority>& volume,
+    std::shared_ptr<const filesystem::HostStorageSnapshotToken> before,
+    std::vector<filesystem::ProfileArtifactExpected> expected,
+    std::vector<filesystem::ProfileArtifactMutation>& edits,
+    const ConsoleSigningIdentity& signer) {
+  using Action = filesystem::ProfileArtifactAction;
+  using Kind = filesystem::ProfileArtifactKind;
+  std::vector<FreshProfileConEpoch::Overlay> overlays;
+  const auto now = Clock::QueryGuestSystemTime();
+  for (size_t i = 0; i < edits.size(); ++i) {
+    auto& edit = edits[i];
+    const auto& token = expected[i].token;
+    if (edit.action == Action::kReplace &&
+        std::ranges::equal(token->bytes(), edit.intended)) {
+      edit.action = Action::kObserve;
+      edit.intended.clear();
+    }
+    if (edit.action == Action::kObserve) continue;
+    auto& overlay = overlays.emplace_back();
+    overlay.before = token;
+    overlay.remove = edit.action == Action::kDelete;
+    if (overlay.remove) continue;
+    overlay.bytes = std::make_shared<const std::vector<uint8_t>>(edit.intended);
+    if (edit.action == Action::kCreate) overlay.new_creation_filetime = now;
+    overlay.actual_write_filetime = now;
+    overlay.write_time_changed = true;
+  }
+
+  std::error_code error;
+  artifact_admission_ = GpdDurableIntentStore::AcquireHeaderArtifacts(
+      owner_, recovery_, metadata_, Binding(lease, *owner_),
+      std::move(expected), std::move(before), error);
+  if (error || !artifact_admission_) return error ? error : Error(std::errc::io_error);
+  auto live = FreshProfileConEpoch::BindCurrent(
+      {volume, artifact_admission_->members(),
+       ProfileStorageLease::ProfileRelative(lease.xuid())},
+      artifact_admission_, signer.certificate(), error);
+  if (!live) return error ? error : Error(std::errc::io_error);
+  auto header = FreshProfileConEpoch::SealOrdinaryMemberChanges(
+      *live, std::move(overlays), signer, error);
+  if (!header) return error ? error : Error(std::errc::io_error);
+  const bool changed = !std::ranges::equal(
+      *header, artifact_admission_->header()->expected()->bytes());
+  edits.push_back({Kind::kPackageHeader, 0,
+                   changed ? Action::kReplace : Action::kObserve,
+                   changed ? *header : std::vector<uint8_t>{}});
+  return {};
+}
+
+struct ProfileGpdTransaction::PreparedModelJoin {
+  std::unique_ptr<ProfileGpdModelAuthority::PreparedCommit> model;
+  std::shared_ptr<vfs::HostPathDevice::PreparedSnapshotCache> cache;
+  std::shared_ptr<const DurableAchievementEvent> event;
+  GpdIntentAttempt durable;
+  bool already_unlocked = false;
+  bool native_artifacts = false;
+};
+
+ProfileGpdTransactionAttempt ProfileGpdTransaction::AttemptImpl(
+    std::shared_ptr<const ::xe::kernel::NativeProfileSavePublication> native_owner,
+    bool attempted_recovery_only, const ConsoleSigningIdentity* signer,
+    const std::shared_ptr<const filesystem::ManagedVolumeAuthority>& volume) {
   using State = ProfileGpdTransactionAttempt::State;
   ProfileGpdTransactionAttempt out;
+  if (pending_->native_issued() && !pending_->NativeOwnedBy(native_owner)) {
+    out.error = Error(std::errc::device_or_resource_busy); return out;
+  }
   if (xe::global_critical_region::is_held_by_current_thread()) {
     out.error = Error(std::errc::operation_would_block);
     return out;
@@ -554,6 +657,14 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt() {
   std::unique_lock serial(mutex_, std::try_to_lock);
   if (!serial.owns_lock()) {
     out.error = Error(std::errc::device_or_resource_busy);
+    return out;
+  }
+  // Inspect the ACTUAL store/attempted path/uncertainty under the SAME
+  // transaction serial that owns first preparation and cancellation. Caller
+  // outcome flags or a sealed payload alone cannot authorize recovery writes.
+  if (attempted_recovery_only && !store_ && attempted_journal_.empty() &&
+      !preparation_uncertain_ && !committed_) {
+    out.error = Error(std::errc::operation_not_permitted);
     return out;
   }
   if (committed_) {
@@ -576,16 +687,45 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt() {
     }
     return out;
   }
+  if (attempted_recovery_only) {
+    // Rundown can arrive much later. Reobserve the journal and completed
+    // files through the recovery path rather than resuming the live cut.
+    native_model_join_.reset();
+  } else if (native_owner && native_model_join_) {
+    out.state = State::kDurablePendingCommit;
+    out.storage = native_model_join_->durable;
+    out.attempted_journal = attempted_journal_;
+    JoinPreparedModel(*model, *lease, *native_model_join_, true, out);
+    if (!out.namespace_contended) native_model_join_.reset();
+    return out;
+  }
   const auto original = model->Dependencies(pending_, out.error);
   if (!original) {
     return out;
+  }
+  auto plan = pending_->BuildPlan(out.error);
+  if (!plan || out.error) {
+    if (!store_ && attempted_journal_.empty() && !native_owner) model->DiscardUnpublished(pending_, this);
+    return out;
+  }
+  if (plan->native_artifacts || plan->package_header) {
+    if (!native_owner || !pending_->NativeOwnedBy(native_owner) || !plan->native_artifacts ||
+        !plan->native_artifacts->Matches(owner_, recovery_, Binding(*lease, *owner_)) ||
+        !plan->native_artifacts->members() || plan->native_artifacts->members()->base() != lease->view() ||
+        bool(plan->native_artifacts->header()) != bool(plan->package_header) ||
+        (artifact_admission_ && artifact_admission_ != plan->native_artifacts)) {
+      out.error = Error(std::errc::permission_denied); return out;
+    }
+    // Transfer the actual early-issued reservation/session. Re-acquiring here
+    // would conflict with our own native stage and lose its original owner.
+    artifact_admission_ = plan->native_artifacts;
   }
   std::vector<std::shared_ptr<const filesystem::HostStorageSnapshotToken>>
       original_tokens;
   for (const auto &[title, load] : *original) {
     original_tokens.push_back(load.token);
   }
-  if (pending_->command().kind == ProfileGpdMutationKind::kSetPictures && pending_->pictures_before()) {
+  if (!plan->pictures.empty() && pending_->pictures_before()) {
     for (const auto& [name, token] : *pending_->pictures_before()) { original_tokens.push_back(token); }
   }
   if (!store_ && attempted_journal_.empty()) {
@@ -600,16 +740,9 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt() {
       }
     }
     if (!current) {
-      model->DiscardUnpublished(pending_, this);
+      if (!native_owner) { model->DiscardUnpublished(pending_, this); }
       return out;
     }
-  }
-  auto plan = pending_->BuildPlan(out.error);
-  if (!plan || out.error) {
-    if (!store_ && attempted_journal_.empty()) {
-      model->DiscardUnpublished(pending_, this);
-    }
-    return out;
   }
   std::vector<GpdIntentMutation> mutations;
   for (const auto& [title, file] : plan->files) {
@@ -633,10 +766,27 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt() {
     }
     mutations.push_back({action, file.before, file.intended});
   }
-  if (!mutations.empty() || !plan->pictures.empty()) {
+  if (!mutations.empty() || !plan->pictures.empty() || plan->native_artifacts) {
     if (!store_) {
       try {
-        if (!plan->pictures.empty()) {
+        std::shared_ptr<const filesystem::HostStorageSnapshotToken> canonical_header;
+        if (!native_owner && metadata_) {
+          // A selected profile can be writable before its native raw package
+          // projection is mounted. Observe the exact managed sidecar through
+          // its storage owner before choosing the ordinary journal format.
+          const auto package = ProfileStorageLease::ProfileRelative(lease->xuid());
+          using Metadata = filesystem::ContentMutationOwner;
+          auto header = metadata_->CaptureMetadata(
+              Metadata::Kind::kHeader, package,
+              folder_content_detail::PackageHeaderPath(package), out.error,
+              Metadata::HeaderParents::kExistingOnly);
+          if (out.error == std::errc::no_such_file_or_directory) out.error.clear();
+          if (header && FreshProfileConEpoch::HasCanonicalMapMarker(header->bytes())) {
+            canonical_header = std::move(header);
+          }
+        }
+        if (!out.error &&
+            (!plan->pictures.empty() || plan->native_artifacts || canonical_header)) {
           using Kind = filesystem::ProfileArtifactKind;
           using Action = filesystem::ProfileArtifactAction;
           std::vector<filesystem::ProfileArtifactExpected> expected;
@@ -668,7 +818,56 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt() {
             else { expected.push_back({edit.kind, 0, pending_->pictures_before()->at(names[size_t(index)])}); }
             edits.push_back(edit);
           }
-          if (!out.error && !artifact_admission_) {
+          if (!out.error && plan->native_artifacts) {
+            // An early participant may include an unchanged GPD specifically
+            // for this request. Preserve it as an observed dependency; never
+            // drop a changed output simply because it was not admitted.
+            std::vector<filesystem::ProfileArtifactMutation> joined;
+            for (const auto& member : artifact_admission_->expected()) {
+              if (member.kind == Kind::kPackageHeader) {
+                if (!plan->package_header) { out.error = Error(std::errc::invalid_argument); break; }
+                joined.push_back(*plan->package_header); continue;
+              }
+              const auto edit = std::find_if(edits.begin(), edits.end(), [&](const auto& value) {
+                return value.kind == member.kind && value.title_id == member.title_id;
+              });
+              if (member.kind == Kind::kGpd) {
+                const auto file = plan->files.find(member.title_id);
+                if (file == plan->files.end() || file->second.before.token != member.token) {
+                  out.error = Error(std::errc::invalid_argument); break;
+                }
+                if (edit == edits.end()) {
+                  if (file->second.action != ProfileGpdFileAction::kUnchanged) {
+                    out.error = Error(std::errc::invalid_argument); break;
+                  }
+                  joined.push_back({Kind::kGpd, member.title_id, Action::kObserve, {}});
+                } else joined.push_back(*edit);
+              } else {
+                const auto index = uint64_t(member.kind) - uint64_t(Kind::kPublic64);
+                if (index >= names.size() || !pending_->pictures_before() ||
+                    pending_->pictures_before()->at(names[size_t(index)]) != member.token) {
+                  out.error = Error(std::errc::invalid_argument); break;
+                }
+                joined.push_back(edit == edits.end()
+                    ? filesystem::ProfileArtifactMutation{member.kind, 0, Action::kObserve, {}} : *edit);
+              }
+            }
+            for (const auto& edit : edits) {
+              if (std::none_of(joined.begin(), joined.end(), [&](const auto& value) {
+                    return value.kind == edit.kind && value.title_id == edit.title_id;
+                  })) { out.error = Error(std::errc::invalid_argument); break; }
+            }
+            if (!out.error) edits = std::move(joined);
+          } else if (!out.error && canonical_header) {
+            if (!signer || !volume || volume->mutations() != metadata_ ||
+                volume->identity() != lease->managed_identity() || thumbnail) {
+              out.error = Error(std::errc::operation_not_supported);
+            } else {
+              out.error = PrepareOrdinaryCanonicalArtifacts(
+                  *lease, volume, std::move(canonical_header),
+                  std::move(expected), edits, *signer);
+            }
+          } else if (!out.error && !artifact_admission_) {
             artifact_admission_ = GpdDurableIntentStore::AcquireArtifacts(
                 owner_, recovery_, metadata_, Binding(*lease, *owner_), std::move(expected), thumbnail, out.error);
           }
@@ -676,7 +875,7 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt() {
             store_ = GpdDurableIntentStore::PrepareArtifacts(artifact_admission_, std::move(edits),
                 out.error, attempted_journal_, original_tokens);
           }
-        } else {
+        } else if (!out.error) {
           store_ = GpdDurableIntentStore::Prepare(
               owner_, recovery_, Binding(*lease, *owner_), std::move(mutations),
               out.error, attempted_journal_, original_tokens);
@@ -688,7 +887,7 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt() {
         if (preparation_uncertain_) {
           out.state = State::kPreparationUncertain;
         } else {
-          model->DiscardUnpublished(pending_, this);
+          if (!native_owner) { model->DiscardUnpublished(pending_, this); }
         }
         return out;
       }
@@ -698,7 +897,7 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt() {
         if (preparation_uncertain_) {
           out.state = State::kPreparationUncertain;
         } else {
-          model->DiscardUnpublished(pending_, this);
+          if (!native_owner) { model->DiscardUnpublished(pending_, this); }
         }
         return out;
       }
@@ -733,17 +932,20 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt() {
   auto pictures = CaptureProfilePictures(lease->view(), out.error, members);
   if (!pictures) { return out; }
   auto prepared_model =
-      model->PrepareCommit(pending_, std::move(*current), out.error, std::move(pictures));
+      model->PrepareCommitImpl(pending_, std::move(*current), out.error, std::move(pictures), native_owner);
   if (!prepared_model) {
     if (!store_ && attempted_journal_.empty()) {
-      model->DiscardUnpublished(pending_, this);
+      if (!native_owner) { model->DiscardUnpublished(pending_, this); }
     }
     return out;
   }
   tokens = prepared_model->tokens();  // Include unchanged model dependencies in
                                       // final currentness proof.
-  auto prepared_cache =
-      lease->device()->PrepareSnapshotCache(tokens, out.error);
+  using CachePreparation = vfs::HostPathDevice::SnapshotCachePreparation;
+  auto prepared_cache = lease->device()->PrepareSnapshotCache(
+      tokens, out.error,
+      native_owner ? CachePreparation::kDeferNamespace
+                   : CachePreparation::kWaitForNamespace);
   if (!prepared_cache) {
     return out;
   }
@@ -757,39 +959,139 @@ ProfileGpdTransactionAttempt ProfileGpdTransaction::Attempt() {
     event = std::shared_ptr<const DurableAchievementEvent>(
         new DurableAchievementEvent(pending_, std::move(origin)));
   }
-  {
-    auto checked = members ? members->Validate(std::move(tokens), out.error)
-                           : lease->view()->ValidateSnapshotBatch(std::move(tokens), out.error);
+  PreparedModelJoin prepared{std::move(prepared_model), std::move(prepared_cache),
+                            std::move(event), {}, plan->already_unlocked,
+                            bool(plan->native_artifacts)};
+  JoinPreparedModel(*model, *lease, prepared, bool(native_owner), out);
+  if (out.namespace_contended) {
+    // The actual journal is already durable. Keep the detached work through
+    // the native caller's unlocked handoff. Only the final currentness batch
+    // and guarded model/namespace join need to be run again.
+    prepared.durable = out.storage;
+    native_model_join_ = std::make_shared<PreparedModelJoin>(std::move(prepared));
+  }
+  return out;
+}
+
+void ProfileGpdTransaction::JoinPreparedModel(
+    ProfileGpdModelAuthority& model, const ProfileStorageLease& lease,
+    PreparedModelJoin& prepared, bool native, ProfileGpdTransactionAttempt& out) {
+  using State = ProfileGpdTransactionAttempt::State;
+  const auto& tokens = prepared.model->tokens();
+  const auto members = artifact_admission_ ? artifact_admission_->members() : nullptr;
+  bool native_cache_pending = false;
+  std::optional<std::chrono::steady_clock::time_point> namespace_deadline;
+  for (;;) {
+    auto checked = store_ ? store_->ValidatePublishedModelBatch(tokens, out.error)
+        : members ? members->Validate(tokens, out.error)
+                  : lease.view()->ValidateSnapshotBatch(tokens, out.error);
     if (!checked) {
-      return out;
+      return;
     }
+    // External Header is outside the profile-only token batch. Keep the SAME
+    // CM participant/receipt under this actual final publication guard, before
+    // acquiring model/GCRC cache guards and their nonfallible Apply boundary.
+    if (store_ && (out.error = store_->CheckPublishedArtifactsWithSnapshotGuard(*checked))) return;
     std::shared_ptr<const filesystem::HostStorageSnapshotBatch> batch(
         std::move(checked));
-    auto model_commit =
-        model->TryCommit(std::move(prepared_model), batch, out.error);
+    auto model_commit = model.TryCommitPreserving(prepared.model, batch, out.error);
     if (!model_commit) {
-      return out;
+      return;
     }
-    auto cache_commit = lease->device()->TryCommitSnapshotCache(
-        std::move(prepared_cache), batch, out.error);
+    vfs::HostPathDevice::SnapshotCacheRefusal refusal;
+    auto cache_commit = lease.device()->TryCommitSnapshotCache(
+        prepared.cache, batch, out.error, &refusal);
     if (!cache_commit) {
-      return out;
+      const bool namespace_busy =
+          refusal == vfs::HostPathDevice::SnapshotCacheRefusal::kNamespaceBusy;
+      if (!namespace_busy) {
+        return;
+      }
+      prepared.model = model_commit->ReleaseUnapplied();
+      model_commit.reset();
+      batch.reset();
+      if (!prepared.model) {
+        out.error = Error(std::errc::operation_canceled);
+        return;
+      }
+      if (native) {
+        out.namespace_contended = true;
+        return;
+      }
+      if (!namespace_deadline) {
+        // Bound revalidation work under sustained guest namespace traffic.
+        namespace_deadline = std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(250);
+      }
+      // The ordinary request still owns its durable intent. Hand off to the
+      // competing namespace owner without holding the filesystem/model guards.
+      // The next iteration revalidates the same bytes and model generation.
+      {
+        auto namespace_turn = global_critical_region::AcquireDirect();
+      }
+      if (std::chrono::steady_clock::now() >= *namespace_deadline) {
+        return;
+      }
+      continue;
     }
     if (!model_commit->Apply()) {
       out.error = Error(std::errc::operation_canceled);
       out.state = State::kRetired;
-      return out;
+      return;
     }
     cache_commit->Apply();  // No IO, allocation or fallible metadata step.
+    native_cache_pending = model_commit->NativeCacheCheckpointPending();
     committed_ = true;
+    break;
   }
   out.state =
-      plan->already_unlocked ? State::kAlreadyUnlocked : State::kCommitted;
-  out.event = std::move(event);  // Recovered history never enters this path.
-  // Both model and namespace guards have dropped before actual target/CM
-  // admissions release; exact retries now use the retained committed receipt.
-  if (artifact_admission_) { store_.reset(); artifact_admission_.reset(); }
-  return out;
+      prepared.already_unlocked ? State::kAlreadyUnlocked : State::kCommitted;
+  out.event = std::move(prepared.event);  // Recovered history never enters this path.
+  // Once publication and cache commit are complete, readers can open the new
+  // tuple. Release reservations acquired here after the physical/model guards
+  // leave. An early-issued native admission belongs to the enclosing request.
+  if (artifact_admission_ && !native_cache_pending && !prepared.native_artifacts) {
+    store_.reset();
+    artifact_admission_.reset();
+  }
+}
+void ProfileGpdTransaction::ReleaseCacheCommittedMembers() {
+  std::unique_ptr<GpdDurableIntentStore> standalone_store;
+  std::shared_ptr<filesystem::SnapshotPublicationSet> members;
+  {
+    std::lock_guard lock(mutex_);
+    assert_true(committed_);
+    if (artifact_admission_) {
+      members = artifact_admission_->members();
+    } else {
+      // The standalone journal is durable and the actual cache has applied.
+      // Release its target lock after leaving the transaction mutex so the
+      // next validated producer can publish through the same retained File.
+      standalone_store = std::move(store_);
+    }
+  }
+  if (members) {
+    // Keep the durable record and parent Header/intent ownership available
+    // through native rundown. Public member reads can resume after cache Apply.
+    members->RetireMembers();
+  }
+}
+std::error_code ProfileGpdTransaction::CancelNativeUnpublished(
+    const std::shared_ptr<const ::xe::kernel::NativeProfileSavePublication>& owner) {
+  if (!pending_->NativeOwnedBy(owner)) { return Error(std::errc::operation_canceled); }
+  std::unique_lock serial(mutex_, std::try_to_lock);
+  if (!serial.owns_lock()) { return Error(std::errc::device_or_resource_busy); }
+  if (store_ || !attempted_journal_.empty() || preparation_uncertain_ || committed_) {
+    return Error(std::errc::device_or_resource_busy);
+  }
+  const auto model = model_.lock();
+  auto error = model ? model->CancelUnpublishedNative(pending_,owner,this)
+                     : Error(std::errc::operation_canceled);
+  // PrepareArtifacts may have admitted the real members but failed before any
+  // journal attempt. Release that exact admission only after model cleanup,
+  // outside its lock; never leave a successful cancel blocking other writers.
+  if (!error) { artifact_admission_.reset(); }
+  return error;
 }
 std::error_code ProfileGpdTransaction::ReleaseForRecovery() {
   if (xe::global_critical_region::is_held_by_current_thread()) {
@@ -803,6 +1105,7 @@ std::error_code ProfileGpdTransaction::ReleaseForRecovery() {
   if (model && model->IsCurrent(pending_->origin())) {
     return Error(std::errc::operation_not_permitted);
   }
+  native_model_join_.reset();
   store_.reset();  // Preserve journal/plan, release only actual target lease.
   artifact_admission_.reset();
   return {};

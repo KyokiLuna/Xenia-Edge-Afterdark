@@ -12,11 +12,47 @@
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/string_util.h"
+#include <algorithm>
+#include <array>
 #include <ranges>
 
 namespace xe {
 namespace kernel {
 namespace xam {
+namespace {
+constexpr uint64_t kSyncListId = 0x100000000ull;
+constexpr uint64_t kSyncDataId = 0x200000000ull;
+constexpr size_t kSyncDataSize = 0x18;
+constexpr std::array kLocalSyncSections{GpdSection::kSetting,
+                                       GpdSection::kTitle};
+}  // namespace
+
+bool GpdInfoProfile::CanInitializeLocalSyncData(GpdSection section) const {
+  const auto id = static_cast<uint16_t>(section);
+  if (GetEntry(id, kSyncDataId)) return false;
+  const auto* list = GetEntry(id, kSyncListId);
+  // An existing list may contain assigned counters. Keep it recoverable
+  // without restarting its sequence from the brand-new database default.
+  return !list || list->data.empty();
+}
+
+bool GpdInfoProfile::NeedsLocalSyncData() const {
+  return std::ranges::any_of(kLocalSyncSections, [this](GpdSection section) {
+    return CanInitializeLocalSyncData(section);
+  });
+}
+
+void GpdInfoProfile::InitializeMissingLocalSyncData() {
+  for (const auto section : kLocalSyncSections) {
+    if (!CanInitializeLocalSyncData(section)) continue;
+    // Stock Metro initializes Settings (819155C0) and Titles (8191FE58)
+    // with a big-endian next counter of 1 and a zeroed remainder. The
+    // native mutators create their list on the first tracked edit.
+    Entry data(kSyncDataId, static_cast<uint16_t>(section), kSyncDataSize);
+    data.data[7] = 1;
+    UpsertEntry(&data);
+  }
+}
 
 const std::vector<const X_XDBF_GPD_TITLE_PLAYED*>
 GpdInfoProfile::GetTitlesInfo() const {

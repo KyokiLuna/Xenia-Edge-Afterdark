@@ -13,10 +13,15 @@
 #include <vector>
 
 #include "xenia/base/mutex.h"
+#include "xenia/cpu/processor.h"
+#include "xenia/cpu/thread_state.h"
+#include "xenia/kernel/xthread.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/guest_io_buffer.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xfile.h"
+#include "xenia/kernel/native_profile_save_owner.h"
+#include "xenia/kernel/xam/initial_profile_stfs_mount.h"
 #include "xenia/vfs/devices/xcontent_container_device.h"
 #include "xenia/vfs/devices/xcontent_devices/stfs_container_device.h"
 #include "xenia/vfs/host_storage_errors.h"
@@ -140,6 +145,31 @@ bool XStfsDevice::retired() const {
   }
   return retired || !active || active->namespace_retiring();
 }
+bool XStfsDevice::MatchesFolderBacking(const XFile& actual,
+    const vfs::FolderContentPackage& package) const {
+  std::shared_ptr<vfs::Device> active;
+  std::shared_ptr<vfs::File> backing;
+  std::shared_ptr<vfs::FolderContentPackage> folder;
+  {
+    std::lock_guard lock(state_mutex_);
+    if (retired_ || dismounting_) { return false; }
+    active = active_device_.lock(); backing = folder_backing_file_.lock();
+    folder = folder_backend_.lock();
+  }
+  // Each retained value leaves outside the object metadata lock. Existing
+  // active mount ownership prevents pointer ABA; paths and device numbers
+  // alone cannot substitute for the original Create backing.
+  return active && !active->namespace_retiring() && backing &&
+      backing.get() == actual.file() && folder.get() == &package &&
+      !package.retiring() && backing->folder_content_package() == folder &&
+      backing->retained_device() && !backing->retained_device()->namespace_retiring();
+}
+std::shared_ptr<vfs::Device> XStfsDevice::CaptureMemberForOriginalUse(const XFile& file,
+    const vfs::FolderContentPackage& package) const {
+  if(!MatchesFolderBacking(file,package))return {};
+  std::lock_guard held(state_mutex_);
+  return !retired_ && !dismounting_?active_device_.lock():nullptr;
+}
 X_STATUS XStfsDevice::Control(uint32_t code, uint32_t output_address) const {
   if (global_critical_region::is_held_by_current_thread()) {
     return X_STATUS_INVALID_DEVICE_REQUEST;
@@ -161,31 +191,102 @@ X_STATUS XStfsDevice::Control(uint32_t code, uint32_t output_address) const {
   // Only the real recovered output shape is admitted. Unknown sector/control
   // operations stay unsupported; ignored Control0/1 are not canned success.
   if (code > 4) { return X_STATUS_INVALID_DEVICE_REQUEST; }
-  const uint32_t size = code == 3 ? 36 : 0;
-  if (size && !util::GuestIoRangeValid(*memory(), output_address, size, true)) {
+  const uint32_t output_size=code==3?36:0;
+  const uint32_t input_size=code==4?36:0;
+  const uint32_t size=output_size+input_size;
+  if (size && !util::GuestIoRangeValid(*memory(), output_address, size,output_size!=0)) {
     return X_STATUS_ACCESS_VIOLATION;
   }
   std::array<uint8_t, 36> owned{};
+  if(input_size) {
+    // Matching E60 passes its SAME36-byte descriptor as Control4 input after
+    // the real native signer/write tail. Own it before waiting; never retain
+    // a guest address or copy this input back as output.
+    const auto copied=util::ReadGuestIoBuffer(*memory(),output_address,std::span(owned).first(input_size));
+    if(XFAILED(copied))return copied;
+  }
   uint32_t transferred = 0;
   X_STATUS status = X_STATUS_UNSUCCESSFUL;
+  NativeProfileSaveOwner::ObserveControlEntry(kernel_state(),*this,code);
+  const auto checkpoint=NativeProfileSaveOwner::CaptureControlCheckpoint(kernel_state(),*this,code);
   const auto invoked = kernel_state()->RunBlockingIo([&] {
-    status = folder->Control(code, std::span(owned).first(size), &transferred);
+    // Exact native canonical operations supply their source-issued backend
+    // bracket on THIS carrier. Generic calls still execute the ordinary
+    // backend and retain its real unsupported/failure outcome.
+    status=checkpoint?checkpoint->RunOnOriginalIo(*folder,code,std::span(owned).first(size),&transferred):
+        folder->Control(code,std::span(owned).first(size),&transferred);
   }, active->supports_concurrent_io() ? GuestScheduler::BlockingCallClass::kConcurrent
                                      : GuestScheduler::BlockingCallClass::kSerial);
-  if (invoked != HostCallOutcome::kReturned) { return HostCallFailureStatus(invoked); }
-  if (status != X_STATUS_SUCCESS) { return status; }
-  if (transferred != size) { return vfs::HostStorageError(std::make_error_code(std::errc::io_error)); }
-  // This host copy owns detached bytes; no guest pointer survived the wait.
-  return size ? util::WriteGuestIoBuffer(*memory(), output_address,
-      std::span<const uint8_t>(owned).first(size)) : status;
+  if (invoked != HostCallOutcome::kReturned) {
+    status=HostCallFailureStatus(invoked);
+    if(checkpoint)checkpoint->OriginalCarrierDidNotReturn(status);
+  } else if (status==X_STATUS_SUCCESS) {
+    if(transferred!=output_size)status=vfs::HostStorageError(std::make_error_code(std::errc::io_error));
+    // This host copy owns detached bytes; no guest pointer survived the wait.
+    else if(output_size)status=util::WriteGuestIoBuffer(*memory(),output_address,
+        std::span<const uint8_t>(owned).first(output_size));
+  }
+  // Observe the ACTUAL returned kernel outcome, including short backend
+  // control output, failed caller copy and unreturned IO. A backend-success
+  // scalar before those duties is not a successful native descriptor receipt.
+  if (code == 3 && status == X_STATUS_SUCCESS) {
+    if (auto initial = std::dynamic_pointer_cast<xam::InitialProfileStfsMount>(folder)) {
+      initial->ObserveControlReturn(*active, code, status);
+    }
+  }
+  NativeProfileSaveOwner::ObserveControlReturn(kernel_state(),*this,code,status);
+  return status;
 }
 
-X_STATUS XStfsDevice::Dismount() {
+X_STATUS XStfsDevice::SynchronousDeviceControl(uint32_t code,
+    std::span<const uint8_t> input) const {
+  if (global_critical_region::is_held_by_current_thread() ||
+      !XThread::IsInThread()) { return X_STATUS_INVALID_DEVICE_REQUEST; }
+  // Matching17559 PEC BEF8 supplies this original driver request. Other
+  // device protocols are not known STFS callbacks and stay unsupported.
+  if (code != 0x00092000) { return X_STATUS_INVALID_DEVICE_REQUEST; }
+  if (input.size() != 8) { return X_STATUS_INVALID_PARAMETER; }
+  const uint32_t callback = xe::load_and_swap<uint32_t>(input.data());
+  const uint32_t callback_context = xe::load_and_swap<uint32_t>(input.data() + 4);
+  if (!callback || (callback & 3) ||
+      !util::GuestIoRangeValid(*memory(), callback, 4, false)) {
+    return X_STATUS_ACCESS_VIOLATION;
+  }
+  auto* thread = XThread::GetCurrentThread();
+  if (!thread || thread->kernel_state() != kernel_state() ||
+      !thread->thread_state()) { return X_STATUS_INVALID_DEVICE_REQUEST; }
   std::shared_ptr<vfs::Device> active;
+  {
+    std::lock_guard held(state_mutex_);
+    if (retired_ || dismounting_) { return kDisconnected; }
+    active = active_device_.lock();
+  }
+  if (!active || active->namespace_retiring()) { return kDisconnected; }
+  // The exact active mount owns the original backing/source for the entire
+  // entered callback. No device/namespace mutex or GCRC spans guest code.
+  // The existing same-thread Execute boundary supplies its real transport
+  // return; inner Stfs controls and WriteFile still execute their own native
+  // code and existing host IO carriers, with their actual statuses/counts.
+  auto* context = thread->thread_state()->context();
+  context->r[3] = callback_context;
+  const bool returned = kernel_state()->processor()->Execute(
+      thread->thread_state(), callback);
+  return returned ? X_STATUS(uint32_t(context->r[3])) : X_STATUS_UNSUCCESSFUL;
+}
+
+X_STATUS XStfsDevice::Dismount() { return DismountImpl(false); }
+X_STATUS XStfsDevice::DismountFromGuest() { return DismountImpl(true); }
+X_STATUS XStfsDevice::DismountImpl(bool guest_requested) {
+  std::shared_ptr<vfs::Device> active;
+  std::shared_ptr<xam::InitialProfileStfsMount> initial;
   {
     std::lock_guard lock(state_mutex_);
     if (retired_ || dismounting_) { return kDisconnected; }
-    dismounting_ = true; active = active_device_.lock();
+    dismounting_ = true;
+    active = active_device_.lock();
+    if (guest_requested && active) {
+      initial = std::dynamic_pointer_cast<xam::InitialProfileStfsMount>(folder_backend_.lock());
+    }
   }
   // The same closure handles native/HLE descendants. No raw Kernel callback
   // lives in a File/Device destructor, and no state mutex spans actual rundown.
@@ -195,6 +296,9 @@ X_STATUS XStfsDevice::Dismount() {
     std::lock_guard lock(state_mutex_);
     dismounting_ = false;
     if (XSUCCEEDED(status)) { retired_ = true; active_device_.reset(); }
+  }
+  if (initial) {
+    initial->ObserveDismountReturn(*active, status);
   }
   // The first explicit dismount still acknowledges a body whose old mount
   // was already withdrawn/replaced. It never chooses the replacement by name.
@@ -270,6 +374,7 @@ X_STATUS XStfsDevice::CreateInternal(KernelState& kernel, uint32_t address,
   const auto invoked = kernel.RunBlockingIo([&] {
     if (folder) {
       vfs::FolderContentPackage::MountRequest request;
+      request.backing_handle = packet.backing_handle;
       request.data_offset = packet.data_offset;
       request.logical_geometry = packet.logical_geometry;
       request.context_bytes = packet.context_bytes;
@@ -341,10 +446,8 @@ X_STATUS XStfsDevice::CreateInternal(KernelState& kernel, uint32_t address,
   auto stfs = object_ref<XStfsDevice>(new XStfsDevice(
       kernel, packet.context_bytes, name, packet.descriptor));
   stfs->backing_lifetime_ = owner;
+  if (folder) { stfs->folder_backing_file_ = shared; }
   if (!stfs->AllocateBodyAndContext()) { return X_STATUS_NO_MEMORY; }
-  if (!kernel.KeepNativeStfsDevice(stfs)) {
-    return X_STATUS_INSUFFICIENT_RESOURCES;
-  }
   std::unique_ptr<vfs::Device> prepared_device = std::move(device);
   std::error_code preparation_error;
   auto prepared = kernel.file_system()->PrepareDeviceRegistration(
@@ -361,26 +464,42 @@ X_STATUS XStfsDevice::CreateInternal(KernelState& kernel, uint32_t address,
       if (XFAILED(status)) { return status; }
     }
   }
+  if (!kernel.KeepNativeStfsDevice(stfs)) {
+    return X_STATUS_INSUFFICIENT_RESOURCES;
+  }
   std::shared_ptr<vfs::Device> registered;
   status = kernel.file_system()->RegisterPreparedDeviceExclusive(*prepared, registered);
-  if (status != X_STATUS_SUCCESS) { return status; }
+  if (status != X_STATUS_SUCCESS) {
+    kernel.DiscardUnpublishedNativeStfsDevice(*stfs);
+    return status;
+  }
   {
     std::lock_guard lock(stfs->state_mutex_);
     stfs->active_device_ = registered;
     stfs->folder_backend_ = folder;
     stfs->retired_ = false;
   }
+  const auto rollback_unpublished = [&] {
+    // If retirement could not finish, the Kernel still owes rundown of this
+    // backing. Keep its owner for the normal Kernel stop path.
+    if (XSUCCEEDED(stfs->Dismount())) {
+      kernel.DiscardUnpublishedNativeStfsDevice(*stfs);
+    }
+  };
   const auto* packed = dynamic_cast<const vfs::StfsContainerDevice*>(registered.get());
   if (registered->namespace_retiring() || (folder ? folder->retiring()
       : !packed || packed->retired())) {
-    stfs->Dismount();
+    rollback_unpublished();
     return kDisconnected;
   }
   const std::array<xe::be<uint32_t>, 2> outputs{
       stfs->guest_object(), stfs->context_};
-  status = util::WriteGuestIoBuffer(memory, output,
-      {reinterpret_cast<const uint8_t*>(outputs.data()), sizeof(outputs)});
-  if (status != X_STATUS_SUCCESS) { stfs->Dismount(); }
+  const auto output_bytes = std::span<const uint8_t>(
+      reinterpret_cast<const uint8_t*>(outputs.data()), sizeof(outputs));
+  status = folder_admission
+      ? util::WriteGuestIoBuffer(memory, output, output_bytes, *folder_admission)
+      : util::WriteGuestIoBuffer(memory, output, output_bytes);
+  if (status != X_STATUS_SUCCESS) rollback_unpublished();
   return status;
 }
 }  // namespace xe::kernel

@@ -2,8 +2,12 @@
 #include "xenia/base/media_selection.h"
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <set>
+#include "third_party/utfcpp/source/utf8.h"
+#include "xenia/base/content_package_tree.h"
+#include "xenia/base/retained_file_metadata.h"
 #include "xenia/base/mutex.h"
 #include "xenia/base/string.h"
 namespace xe::filesystem {
@@ -210,5 +214,257 @@ std::vector<MediaSelection::ReferenceInput> MediaSelection::ReferenceInputs(std:
   for(size_t n=0;n<state_->files.size();++n)
     out.push_back({{state_->entries[n].path,state_->files[n]->root,state_->files[n]->relative},state_->files[n]->info});
   return out;
+}
+
+namespace {
+
+bool CopyCanceled(const std::atomic<bool>* canceled) {
+  return canceled && canceled->load(std::memory_order_acquire);
+}
+
+std::error_code CopyError(std::errc error) {
+  return std::make_error_code(error);
+}
+
+}  // namespace
+
+struct MediaCopySource::State {
+  struct Reader {
+    std::shared_ptr<FileHandle> file;
+    RetainedFileMetadata before;
+  };
+  std::shared_ptr<const MediaSelection> selection;
+  std::unique_ptr<HostStorageContentLayout> folder_layout;
+  std::vector<Member> members;
+  // Directory rows have no reader. Member and reader indices always match.
+  std::vector<Reader> readers;
+  uint64_t logical_bytes = 0;
+
+  std::error_code AddFile(std::filesystem::path path, uint64_t bytes,
+                          std::shared_ptr<FileHandle> file) {
+    std::error_code error;
+    const auto before = QueryRetainedFileMetadata(*file, error);
+    if (!before || before->size != bytes) {
+      return error ? error : CopyError(std::errc::state_not_recoverable);
+    }
+    if (logical_bytes > UINT64_MAX - bytes) {
+      return CopyError(std::errc::value_too_large);
+    }
+    members.push_back({std::move(path), bytes, false});
+    readers.push_back({std::move(file), *before});
+    logical_bytes += bytes;
+    return {};
+  }
+};
+
+MediaCopySource::MediaCopySource(std::unique_ptr<State> state)
+    : state_(std::move(state)) {}
+
+MediaCopySource::~MediaCopySource() = default;
+
+std::unique_ptr<MediaCopySource> MediaCopySource::Capture(
+    std::shared_ptr<const MediaSelection> selection, std::error_code& error,
+    const std::atomic<bool>* canceled) {
+  error.clear();
+  if (!selection || global_critical_region::is_held_by_current_thread()) {
+    error = CopyError(std::errc::operation_not_permitted);
+    return {};
+  }
+  if (CopyCanceled(canceled)) {
+    error = CopyError(std::errc::operation_canceled);
+    return {};
+  }
+
+  auto state = std::make_unique<State>();
+  state->selection = std::move(selection);
+  std::shared_ptr<HostStorageRoot> folder;
+  std::vector<std::shared_ptr<MediaSelection::State::Native>> files;
+  std::vector<MediaSelection::Entry> file_entries;
+  {
+    std::lock_guard lock(state->selection->state_->mutex);
+    const auto& source = *state->selection->state_;
+    if (source.closed) {
+      error = Gone();
+      return {};
+    }
+    folder = source.folder_root;
+    files = source.files;
+    file_entries = source.entries;
+  }
+
+  if (folder) {
+    state->folder_layout = folder->CaptureContentLayout({}, error);
+    if (!state->folder_layout) {
+      return {};
+    }
+    const auto& layout = *state->folder_layout;
+    for (const auto& member : layout.entries()) {
+      if (CopyCanceled(canceled)) {
+        error = CopyError(std::errc::operation_canceled);
+        return {};
+      }
+      if (member.relative.empty()) {
+        continue;
+      }
+      if (!Relative(path_to_utf8(member.relative))) {
+        error = CopyError(std::errc::invalid_argument);
+        return {};
+      }
+      if (member.directory) {
+        state->members.push_back({member.relative, 0, true});
+        state->readers.emplace_back();
+        continue;
+      }
+      auto file = folder->OpenFile(member.relative, FileAccess::kGenericRead, error);
+      if (!file) {
+        return {};
+      }
+      const auto info = file->QueryInfo(error);
+      if (!info || !info->regular || info->directory || info->links != 1 ||
+          info->filesystem_id != layout.top_info().filesystem_id ||
+          info->file_id != member.file || info->size != member.bytes) {
+        if (!error) {
+          error = CopyError(std::errc::state_not_recoverable);
+        }
+        return {};
+      }
+      error = state->AddFile(member.relative, member.bytes, std::move(file));
+      if (error) {
+        return {};
+      }
+    }
+  } else {
+    if (files.empty() || files.size() != file_entries.size()) {
+      error = Gone();
+      return {};
+    }
+    std::map<std::string, std::filesystem::path> directories;
+    for (size_t i = 0; i < files.size(); ++i) {
+      if (CopyCanceled(canceled)) {
+        error = CopyError(std::errc::operation_canceled);
+        return {};
+      }
+      auto logical = file_entries[i].path;
+      std::replace(logical.begin(), logical.end(), '\\', '/');
+      if (!::utf8::is_valid(logical.begin(), logical.end())) {
+        error = CopyError(std::errc::illegal_byte_sequence);
+        return {};
+      }
+      error = MediaSelection::State::Check(*files[i]);
+      if (error) {
+        return {};
+      }
+      const auto relative = to_path(logical);
+      std::vector<std::filesystem::path> parents;
+      for (auto parent = relative.parent_path(); !parent.empty(); parent = parent.parent_path()) {
+        parents.push_back(parent);
+      }
+      for (auto parent = parents.rbegin(); parent != parents.rend(); ++parent) {
+        auto folded = path_to_utf8(*parent);
+        for (auto& c : folded) {
+          if (c >= 'A' && c <= 'Z') {
+            c += 'a' - 'A';
+          }
+        }
+        auto [registered, inserted] = directories.try_emplace(std::move(folded), *parent);
+        if (registered->second != *parent) {
+          error = CopyError(std::errc::file_exists);
+          return {};
+        }
+        if (inserted) {
+          state->members.push_back({*parent, 0, true});
+          state->readers.emplace_back();
+        }
+      }
+      error = state->AddFile(relative, file_entries[i].bytes, files[i]->file);
+      if (error) {
+        return {};
+      }
+    }
+  }
+
+  if (CopyCanceled(canceled) || !state->selection->current_cached()) {
+    error = CopyCanceled(canceled) ? CopyError(std::errc::operation_canceled) : Gone();
+    return {};
+  }
+  return std::unique_ptr<MediaCopySource>(new MediaCopySource(std::move(state)));
+}
+
+std::span<const MediaCopySource::Member> MediaCopySource::members() const {
+  return state_->members;
+}
+
+uint64_t MediaCopySource::logical_bytes() const {
+  return state_->logical_bytes;
+}
+
+FileIoResult MediaCopySource::Read(size_t member, uint64_t offset,
+                                  std::span<uint8_t> output,
+                                  const std::atomic<bool>* canceled) const {
+  if (CopyCanceled(canceled)) {
+    return {CopyError(std::errc::operation_canceled), 0};
+  }
+  if (global_critical_region::is_held_by_current_thread()) {
+    return {CopyError(std::errc::operation_would_block), 0};
+  }
+  if (!state_->selection->current_cached()) {
+    return {Gone(), 0};
+  }
+  if (member >= state_->members.size() || state_->members[member].directory) {
+    return {CopyError(std::errc::invalid_argument), 0};
+  }
+  const uint64_t length = state_->members[member].bytes;
+  if (offset > length || offset > SIZE_MAX) {
+    return {CopyError(std::errc::invalid_argument), 0};
+  }
+  const auto amount = std::min<uint64_t>(output.size(), length - offset);
+  if (amount > SIZE_MAX - size_t(offset)) {
+    return {CopyError(std::errc::value_too_large), 0};
+  }
+  if (!amount) {
+    return {{}, 0};
+  }
+  auto result = state_->readers[member].file->ReadResult(
+      size_t(offset), output.first(size_t(amount)));
+  if (!result.error && result.bytes != amount) {
+    result.error = CopyError(std::errc::io_error);
+  }
+  if (!result.error && (CopyCanceled(canceled) || !state_->selection->current_cached())) {
+    result.error = CopyCanceled(canceled) ? CopyError(std::errc::operation_canceled) : Gone();
+  }
+  return result;
+}
+
+std::error_code MediaCopySource::CheckCurrent() const {
+  if (global_critical_region::is_held_by_current_thread()) {
+    return CopyError(std::errc::operation_would_block);
+  }
+  if (!state_->selection->current_cached()) {
+    return Gone();
+  }
+  if (state_->folder_layout) {
+    if (auto error = state_->folder_layout->CheckCurrent()) {
+      return error;
+    }
+  } else {
+    const auto original = state_->selection->ProbeRetained();
+    if (!original.available) {
+      return original.error ? original.error : Gone();
+    }
+  }
+  for (const auto& reader : state_->readers) {
+    if (!reader.file) {
+      continue;
+    }
+    std::error_code error;
+    const auto current = QueryRetainedFileMetadata(*reader.file, error);
+    // An importer may read the original and change its access timestamp.
+    if (!current || current->size != reader.before.size ||
+        current->write_timestamp != reader.before.write_timestamp ||
+        current->change_timestamp != reader.before.change_timestamp) {
+      return error ? error : CopyError(std::errc::state_not_recoverable);
+    }
+  }
+  return state_->selection->current_cached() ? std::error_code{} : Gone();
 }
 }  // namespace xe::filesystem

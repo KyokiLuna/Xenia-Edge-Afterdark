@@ -470,8 +470,6 @@ struct ContentSourceRegistry::State : public std::enable_shared_from_this<State>
     }
     const auto volume = capabilities[source.id].volume;
     result.volume = volume;
-    result.profile_writable = volume && volume->profile_writable();
-    result.format_eligible = volume && volume->format_eligible();
     filesystem::HostStorageSnapshot space;
     auto& capability = capabilities[source.id];
     if (capability.root) {
@@ -501,35 +499,33 @@ struct ContentSourceRegistry::State : public std::enable_shared_from_this<State>
     }
     result.generation = capability.generation;
     result.managed_identity = capability.managed_identity;
-    if (!capability.transitioning && capability.root && space.available &&
-        (!capability.managed_identity ||
-         (!capability.managed_identity->retiring() && (!volume || volume->profile_writable())))) {
+    const auto geometry = queries.find(source.id);
+    const bool attached =
+        !capability.transitioning && capability.root && space.available &&
+        (!capability.managed_identity || !capability.managed_identity->retiring()) &&
+        (geometry == queries.end() || geometry->second.has_value());
+    result.profile_writable = attached && volume && volume->profile_writable();
+    // A prepared content transaction may temporarily withdraw write
+    // admission until commit or recovery. The physical attachment and its
+    // generation stay valid while it owns that transaction.
+    if (attached) {
       result.storage = capability.root;
       result.available = true;
       result.capacity_bytes = space.capacity_bytes;
       result.free_bytes = source.read_only ? 0 : space.usable_bytes;
-      if (const auto sampled = queries.find(source.id);
-          sampled != queries.end()) {
+      if (geometry != queries.end()) {
         // The external geometry seam was sampled outside all catalog locks.
-        const auto& info = sampled->second;
-        if (info) {
-          result.capacity_bytes = info->capacity;
-          result.free_bytes =
-              source.read_only ? 0
-                               : (info->available > source.reserved_bytes
-                                      ? info->available - source.reserved_bytes
-                                      : 0);
-        } else {
-          result.available = false;
-          result.capacity_bytes = result.free_bytes = 0;
-        }
+        const auto& info = *geometry->second;
+        result.capacity_bytes = info.capacity;
+        result.free_bytes = source.read_only ? 0 :
+            info.available - std::min(info.available, uintmax_t(source.reserved_bytes));
       }
     }
     if (capability.managed_identity && capability.managed_identity->retiring()) {
       if (capability.storage_volume) { capability.storage_volume->RetireKnownSource(); }
       capability.storage_volume.reset();
     }
-    if (result.available) {
+    if (attached) {
       if (!capability.storage_volume) {
         capability.storage_volume = std::shared_ptr<const filesystem::ConsoleStorageVolume>(
             new filesystem::ConsoleStorageVolume(source.device_type,source.device_id,
@@ -538,18 +534,19 @@ struct ContentSourceRegistry::State : public std::enable_shared_from_this<State>
       }
       result.storage_volume=capability.storage_volume;
     }
-    result.profile_writable = result.available && result.profile_writable;
-    result.format_eligible = result.available && result.format_eligible;
-    if (access == Access::kNormal && result.format_eligible &&
+    result.format_eligible = result.available && volume && volume->format_eligible();
+    if (access == Access::kNormal && attached && capability.managed_identity && volume &&
         source.kind == ContentSourceKind::kManaged && !source.read_only) {
-      // Stable object per actual capability generation, including transient
-      // observations of unavailable space. No refresh mints another proof.
+      // The physical attachment carries the same generation proof while
+      // content or recovery work is active. Format ingress checks current().
       if (!capability.managed_format_proof) {
         capability.managed_format_proof = ContentSourceRegistry::MintManagedFormatProof(
             shared_from_this(), source.id, capability.generation,
             capability.managed_identity, capability.volume);
       }
-      result.managed_format_proof = capability.managed_format_proof;
+      if (result.format_eligible) {
+        result.managed_format_proof = capability.managed_format_proof;
+      }
     }
     observed.insert_or_assign(source.id, result);
     return result;
@@ -594,12 +591,19 @@ struct ContentSourceRegistry::State : public std::enable_shared_from_this<State>
             [&](const auto& d){return d.identity==source->id && d.generation==cap->second.generation;});
         if(old!=snapshot.devices.end()) {devices.push_back(*old);continue;}
       }
+      const bool managed = source->kind == ContentSourceKind::kManaged;
+      // XAM invalidates device enumerators on a physical change. Temporary
+      // content and format refusals leave the same attachment in place.
+      const bool available = value &&
+          (managed ? value->storage_volume && value->storage_volume->available_cached()
+                   : value->available);
       devices.push_back({source->id, value ? value->generation : 0,
                          source->device_type, source->guest_volume_root,
-                         value && value->available,
-                         value ? value->managed_format_proof : nullptr,
-                         value && value->available && cap!=capabilities.end() ? cap->second.media_proof : nullptr,
-                         value && value->available ? value->storage_volume : nullptr});
+                         available,
+                         available && managed && cap != capabilities.end()
+                             ? cap->second.managed_format_proof : nullptr,
+                         available && cap != capabilities.end() ? cap->second.media_proof : nullptr,
+                         available ? value->storage_volume : nullptr});
     }
     if (devices != snapshot.devices) {
       if (snapshot.revision == UINT64_MAX) {
@@ -1647,8 +1651,17 @@ std::shared_ptr<SelectedMediaUse> ContentSourceRegistry::CaptureSelectedMediaUse
 }
 
 std::shared_ptr<SelectedMediaUse> ContentSourceRegistry::CaptureSelectedMediaUse(
-    const std::shared_ptr<const SelectedMediaSourceProof>& proof,std::error_code& error) const {
+    const std::shared_ptr<const SelectedMediaSourceProof>& proof,
+    std::error_code& error, vfs::FileOpenContext* open_context) const {
   error.clear();
+  if (open_context && global_critical_region::is_held_by_current_thread()) {
+    error = std::make_error_code(std::errc::operation_would_block);
+    return {};
+  }
+  if (open_context && open_context->managed_authority) {
+    error = std::make_error_code(std::errc::permission_denied);
+    return {};
+  }
   if(!proof || !proof->SourceCurrentCached()) {
     error=std::make_error_code(std::errc::no_such_device);return {};
   }
@@ -1656,6 +1669,8 @@ std::shared_ptr<SelectedMediaUse> ContentSourceRegistry::CaptureSelectedMediaUse
   // owns no count; admitted token destruction decrements the same atom only.
   auto result=std::shared_ptr<SelectedMediaUse>(new SelectedMediaUse(
       std::make_unique<SelectedMediaUse::Impl>()));
+  // A refusal can release this reference only outside the registry lock.
+  std::shared_ptr<vfs::Device> device;
   {
     std::unique_lock lock(state_->mutex,std::try_to_lock);
     if(!lock.owns_lock()) {error=std::make_error_code(std::errc::operation_would_block);return {};}
@@ -1670,8 +1685,33 @@ std::shared_ptr<SelectedMediaUse> ContentSourceRegistry::CaptureSelectedMediaUse
         cap->second.media_uses->load()==SIZE_MAX || !proof->SourceCurrentCached()) {
       error=std::make_error_code(std::errc::no_such_device);return {};
     }
+    if (open_context) {
+      device = cap->second.media_device.lock();
+      if (!device || proof->device_.owner_before(device) ||
+          device.owner_before(proof->device_) ||
+          device->mount_path() != proof->guest_volume_root_ ||
+          !device->is_read_only() || !device->requires_strict_read_only_open()) {
+        error = std::make_error_code(std::errc::no_such_device);
+        return {};
+      }
+      const auto& prior = open_context->expected_device;
+      if (prior && (prior != device || prior.owner_before(device) ||
+                    device.owner_before(prior))) {
+        error = std::make_error_code(std::errc::permission_denied);
+        return {};
+      }
+    }
     cap->second.media_uses->fetch_add(1,std::memory_order_acq_rel);
     result->impl_->uses=cap->second.media_uses;result->impl_->accepting=cap->second.media_accepting;
+  }
+  if (open_context) {
+    if (!result->current() || device->namespace_retiring()) {
+      error = std::make_error_code(std::errc::no_such_device);
+      return {};
+    }
+    // Actual OpenFile rechecks the exact registered device and current
+    // namespace inside its lock, including withdrawal after this capture.
+    open_context->expected_device = std::move(device);
   }
   return result;
 }
@@ -2047,7 +2087,8 @@ std::optional<ContentSourceState> ContentSourceRegistry::Source(
 std::optional<ContentSourceState> ContentSourceRegistry::WritableSource(
     uint32_t device_id) const {
   for (const auto& state : Sources(device_id)) {
-    if (state.available && !state.source.read_only) {
+    if (state.available && !state.source.read_only &&
+        (!state.volume || state.profile_writable)) {
       return state;
     }
   }

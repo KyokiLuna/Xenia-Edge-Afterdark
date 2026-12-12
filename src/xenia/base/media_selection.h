@@ -11,6 +11,7 @@
 #include "xenia/base/host_storage.h"
 namespace xe::kernel::xam { class ContentSourceRegistry; }
 namespace xe::filesystem {
+class MediaCopySource;
 // Explicit host selection, not package, profile, format or write authority.
 // File selections never expose their parent root or a path-resolution API.
 // Owned rows may escape; retirement revokes and releases native owners while
@@ -53,6 +54,7 @@ class MediaSelection final {
   bool IntersectsDirectory(const std::filesystem::path&) const;
  private:
   friend class MediaReferenceStore;
+  friend class MediaCopySource;
   friend class xe::kernel::xam::ContentSourceRegistry;
   // An actual registry lifetime issues each binding. A matching numeric ID and
   // generation in another registry cannot share this revocable authority.
@@ -65,6 +67,33 @@ class MediaSelection final {
   struct State;
   explicit MediaSelection(std::shared_ptr<State>);
   std::shared_ptr<State> state_;
+};
+// Read authority for one explicit managed copy. It retains the genuine
+// selected files and an optional bounded folder census. A copy owner must
+// call CheckCurrent after transfer and before sealing its destination.
+// This object owns neither a destination nor an authority to delete media.
+class MediaCopySource final {
+ public:
+  struct Member {
+    std::filesystem::path relative;
+    uint64_t bytes = 0;
+    bool directory = false;
+  };
+  static std::unique_ptr<MediaCopySource> Capture(
+      std::shared_ptr<const MediaSelection>, std::error_code&,
+      const std::atomic<bool>* canceled = nullptr);
+  ~MediaCopySource();
+
+  std::span<const Member> members() const;
+  uint64_t logical_bytes() const;
+  FileIoResult Read(size_t member, uint64_t offset, std::span<uint8_t> output,
+                    const std::atomic<bool>* canceled = nullptr) const;
+  std::error_code CheckCurrent() const;
+
+ private:
+  struct State;
+  explicit MediaCopySource(std::unique_ptr<State>);
+  std::unique_ptr<State> state_;
 };
 }  // namespace xe::filesystem
 #endif

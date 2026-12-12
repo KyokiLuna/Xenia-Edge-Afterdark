@@ -198,6 +198,8 @@ class Device : public std::enable_shared_from_this<Device> {
   DriveTiming& drive_timing() { return drive_timing_; }
 
  protected:
+  // A retained child inherits write refusal, not this source admission.
+  bool is_selected_media_root() const { return selected_media_read_only_; }
   // Metadata-only retirement hook after the LAST actual managed File/write
   // owner released. This never runs a guest/provider callback or observing IO.
   virtual void OnManagedFileRundown() {}
@@ -213,6 +215,20 @@ class Device : public std::enable_shared_from_this<Device> {
   bool storage_volume_frozen_ = false;
  private:
   friend class VirtualFileSystem;
+  // Prepared registration already bound the parent and froze the exact
+  // volume. Only that entry may pass the selected-media root role. Keep
+  // ordinary admission on its existing deny-by-default call.
+  bool AdmitPreparedGuestStorage(
+      std::error_code& error,
+      filesystem::HostStorageFailureObservation* diagnostic,
+      filesystem::HostStoragePreparationWait* preparation) {
+    if (!is_selected_media_root() || !is_read_only() || mount_parent_) {
+      return AdmitGuestStorage(error, diagnostic, preparation);
+    }
+    guest_storage_admission_ = filesystem::HostStorageRoot::AdmitGuestMount(
+        GuestBackings(), error, diagnostic, preparation, true);
+    return bool(guest_storage_admission_);
+  }
   friend class xe::kernel::xam::ContentSourceRegistry;
   bool BindSelectedMediaReadOnly(std::shared_ptr<std::atomic<bool>> ingress) {
     if(!ingress || selected_media_read_only_ || storage_volume_frozen_ ||
@@ -247,6 +263,18 @@ class Device : public std::enable_shared_from_this<Device> {
   }
   std::atomic<bool> namespace_retiring_{false};
   std::stop_source namespace_stop_;
+};
+
+// A logical driver's scoped file operation. Device registration still owns
+// the actual source and existing parent graph, and a typed open context still
+// supplies the access decision. Filesystem I/O executes after namespace
+// ownership is released. Ordinary devices retain their existing open paths.
+class ScopedMemberDevice : public Device {
+ public:
+  using Device::Device;
+  virtual X_STATUS OpenScopedMember(std::string_view relative,
+      FileDisposition, uint32_t access, bool directory, bool non_directory,
+      File**, FileAction*, const FileOpenContext&) = 0;
 };
 
 }  // namespace vfs

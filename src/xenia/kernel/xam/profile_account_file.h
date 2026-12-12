@@ -5,7 +5,11 @@
 #include <mutex>
 #include "xenia/kernel/xam/profile_account_snapshot.h"
 #include "xenia/vfs/managed_file_service.h"
+namespace xe::kernel {
+class NativeProfileIdentityOwner;
+}
 namespace xe::kernel::xam {
+class ProfileRosterIntent;
 class ProfileManager;
 // File handles may outlive a profile mount or title. Only this counted gate
 // grants a borrowed manager during a real operation. Teardown closes admission
@@ -53,7 +57,17 @@ class ProfileAccountFileService final : public vfs::ManagedFileService {
   X_STATUS Open(std::shared_ptr<vfs::Device>, std::string,
       vfs::FileDisposition, uint32_t, bool, vfs::File**,
       vfs::FileAction*) override;
+  X_STATUS OpenWithContext(std::shared_ptr<vfs::Device>, std::string,
+      vfs::FileDisposition, uint32_t, bool, vfs::File**, vfs::FileAction*,
+      const vfs::FileOpenContext&) override;
+
  private:
+  friend class ::xe::kernel::NativeProfileIdentityOwner;
+  struct NativeReadOpen;
+  static std::shared_ptr<const vfs::ManagedFileOpenAuthority> IssueNativeRead(
+      std::shared_ptr<const ProfileAccountFileService>,
+      std::shared_ptr<vfs::Device>, std::shared_ptr<const ProfileAccountSnapshot>,
+      std::shared_ptr<const ProfileRosterIntent>);
   std::atomic<bool> retired_{false};
   const uint64_t xuid_;
   const std::shared_ptr<const filesystem::HostStorageRoot> view_;

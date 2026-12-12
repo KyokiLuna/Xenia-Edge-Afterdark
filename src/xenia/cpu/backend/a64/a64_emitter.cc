@@ -30,13 +30,17 @@
 #include "xenia/kernel/native_notification_presentation.h"
 #include "xenia/kernel/native_content_storage_driver.h"
 #include "xenia/kernel/native_content_resolve.h"
+#include "xenia/kernel/native_system_content.h"
 #include "xenia/kernel/native_xmsg_provenance.h"
 #include "xenia/kernel/native_managed_format_frontdoor.h"
 #include "xenia/kernel/native_avatar_service.h"
 #include "xenia/kernel/native_system_ui_service.h"
 #include "xenia/kernel/native_media_service.h"
 #include "xenia/kernel/native_profile_identity_hooks.h"
+#include "xenia/kernel/native_profile_save_owner.h"
+#include "xenia/kernel/native_profile_settings_hooks.h"
 #include "xenia/kernel/native_profile_identity_owner.h"
+#include "xenia/kernel/native_profile_creation_worker.h"
 
 DECLARE_int64(a64_max_stackpoints);
 DECLARE_bool(a64_enable_host_guest_stack_synchronization);
@@ -116,6 +120,7 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
   sequence_samples_.clear();
 
   current_guest_function_ = function->address();
+  dash_import_return_offset_ = 0;
   guest_tlb_ = processor_->memory()->guest_tlbs_active();
 
   // Reset state.
@@ -147,6 +152,7 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
 
   // Emplace the code into the code cache.
   *out_code_address = Emplace(func_info, function);
+  function->set_dash_import_return_offset(dash_import_return_offset_);
   *out_code_size = func_info.code_size.total;
 
   // Copy source map.
@@ -162,6 +168,7 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
 }
 
 bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
+  const bool settings_xam = kernel::IsNativeSettingsRoot(guest_module_);
   // Count each block's incoming edges for the FPCR tracker, and note whether
   // the function touches VEC128 at all.
   function_has_vmx_ = false;
@@ -286,12 +293,26 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
     mov(x1,static_cast<uint64_t>(current_guest_function_));
     CallNative(reinterpret_cast<void*>(kernel::NativeSystemUiService::ObserveSigninEntry));
   }
+  if(kernel::NativeSystemContent::HooksIndexedLookup(current_guest_function_)){
+    mov(x1,static_cast<uint64_t>(current_guest_function_));
+    CallNative(reinterpret_cast<void*>(kernel::NativeSystemContent::GuardIndexedEntry));
+    cbz(x0,epilog_label());
+  }
+  if (kernel::NativeXmsgProvenance::HooksDashTitleCancelEntry(current_guest_function_)) {
+    // Use the saved incoming x30 before our host call overwrites live LR.
+    ldr(x1, ptr(sp, static_cast<uint32_t>(StackLayout::HOST_RET_ADDR)));
+    CallNative(reinterpret_cast<void*>(kernel::NativeXmsgProvenance::ObserveDashTitleCancelEntry));
+  }
   // Common provenance observes the real producer before the same Task
   // owner may consume a private authenticated TITLE metadata fact. No guard
   // result, register mutation or native entry denial is added by this hook.
   if(kernel::NativeXmsgProvenance::HooksFunction(current_guest_function_)){
     mov(x1,static_cast<uint64_t>(current_guest_function_));
     CallNative(reinterpret_cast<void*>(kernel::NativeXmsgProvenance::ObserveEntry));
+  }
+  if (current_guest_function_ == kernel::NativeProfileCreationWorker::kAccountWorker) {
+    CallNative(reinterpret_cast<void*>(kernel::NativeProfileCreationWorker::GuardEntry));
+    cbz(x0, epilog_label());
   }
   if(kernel::NativeContentResolve::HooksFunction(current_guest_function_)){
     mov(x1,static_cast<uint64_t>(current_guest_function_));
@@ -302,6 +323,13 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
     mov(x1,static_cast<uint64_t>(current_guest_function_));
     CallNative(reinterpret_cast<void*>(kernel::NativeMediaService::GuardEntry));
     cbz(x0,epilog_label());
+  }
+  if (settings_xam &&
+      kernel::HooksNativeSettingsFrame(current_guest_function_, false)) {
+    mov(x1, static_cast<uint64_t>(current_guest_function_));
+    mov(x2, 0);
+    CallNative(reinterpret_cast<void*>(
+        kernel::NativeProfileSaveOwner::ObserveSettingsFrame));
   }
   if(kernel::NativeAvatarService::HooksFunction(current_guest_function_)){
     mov(x1,static_cast<uint64_t>(current_guest_function_));
@@ -480,6 +508,13 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
     mov(x1,static_cast<uint64_t>(current_guest_function_));
     CallNative(reinterpret_cast<void*>(kernel::NativeMediaService::ObserveReturn));
   }
+  if (settings_xam &&
+      kernel::HooksNativeSettingsFrame(current_guest_function_, true)) {
+    mov(x1, static_cast<uint64_t>(current_guest_function_));
+    mov(x2, 1);
+    CallNative(reinterpret_cast<void*>(
+        kernel::NativeProfileSaveOwner::ObserveSettingsFrame));
+  }
   if(kernel::NativeAvatarService::HooksFunction(current_guest_function_)){
     mov(x1,static_cast<uint64_t>(current_guest_function_));
     CallNative(reinterpret_cast<void*>(kernel::NativeAvatarService::ObserveReturn));
@@ -491,6 +526,9 @@ bool A64Emitter::Emit(hir::HIRBuilder* builder, EmitFunctionInfo& func_info) {
   // The real B9A18 Task own-return above publishes its once-only scalar
   // cut after releasing State/GCRC. Consume it before original PPC resumes;
   // family duties then observe only the common authenticated provenance.
+  if (kernel::NativeXmsgProvenance::HooksDashTitleCancelEntry(current_guest_function_)) {
+    CallNative(reinterpret_cast<void*>(kernel::NativeXmsgProvenance::ClearDashTitleCancelEntry));
+  }
   if(kernel::NativeXmsgProvenance::HooksFunction(current_guest_function_)){
     mov(x1,static_cast<uint64_t>(current_guest_function_));
     CallNative(reinterpret_cast<void*>(kernel::NativeXmsgProvenance::ObserveReturn));
@@ -961,6 +999,9 @@ void A64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
       // Pass the next call's guest return address in x0.
       ldr(x0, ptr(sp, static_cast<uint32_t>(StackLayout::GUEST_CALL_RET_ADDR)));
       blr(x9);
+      if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
+        dash_import_return_offset_ = static_cast<uint32_t>(getSize());
+      }
       synchronize_stack_on_next_instruction_ = true;
     } else {
       // Tail call: pass our return address to the callee.
@@ -1015,6 +1056,9 @@ void A64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
   } else {
     ldr(x0, ptr(sp, static_cast<uint32_t>(StackLayout::GUEST_CALL_RET_ADDR)));
     blr(x9);
+    if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
+      dash_import_return_offset_ = static_cast<uint32_t>(getSize());
+    }
     synchronize_stack_on_next_instruction_ = true;
   }
 }
@@ -1228,14 +1272,23 @@ void A64Emitter::CallExtern(const hir::Instr* instr, const Function* function) {
       ldr(x9, BackendCtxPtr(thunk_offset));
       blr(x9);
     }
-  } else if (function->behavior() == Function::Behavior::kExtern) {
+  } else if (function->has_extern()) {
     auto extern_function = static_cast<const GuestFunction*>(function);
     if (extern_function->extern_handler()) {
       undefined = false;
       // GuestToHostThunk: x0=target, x1=arg0
-      mov(x0, reinterpret_cast<uint64_t>(extern_function->extern_handler()));
-      ldr(x1, ptr(GetContextReg(), static_cast<int32_t>(offsetof(
-                                       ppc::PPCContext, kernel_state))));
+      if (kernel::NativeXmsgProvenance::IsDashImportThunk(current_guest_function_) &&
+          function->address() == current_guest_function_) {
+        // Host x30/LR received by this guest extern's prolog. The thunk's
+        // guest-to-host call will replace x30, so use the saved original.
+        mov(x0, reinterpret_cast<uint64_t>(kernel::NativeXmsgProvenance::DispatchDashImportExtern));
+        mov(x1, reinterpret_cast<uint64_t>(extern_function));
+        ldr(x2, ptr(sp, static_cast<uint32_t>(StackLayout::HOST_RET_ADDR)));
+      } else {
+        mov(x0, reinterpret_cast<uint64_t>(extern_function->extern_handler()));
+        ldr(x1, ptr(GetContextReg(), static_cast<int32_t>(offsetof(
+                                         ppc::PPCContext, kernel_state))));
+      }
       ldr(x9, BackendCtxPtr(thunk_offset));
       blr(x9);
     }

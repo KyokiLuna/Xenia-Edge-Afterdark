@@ -11,12 +11,16 @@
 #include "xenia/vfs/managed_file_service.h"
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <system_error>
+#include "xenia/base/assert.h"
 #include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/kernel/xfile.h"
 #include "xenia/vfs/devices/host_path_entry.h"
+#include "xenia/vfs/host_storage_errors.h"
+#include "xenia/vfs/stfs_metadata_proof.h"
 
 namespace xe {
 namespace vfs {
@@ -27,7 +31,434 @@ bool IsPackageThumbnail(const std::filesystem::path& leaf) {
   for (auto& c : name) { if (c >= 'A' && c <= 'Z') { c += 'a' - 'A'; } }
   return name == kPackageThumbnailFileName;
 }
+bool CanonicalRowInformation(const StfsCanonicalMetadataView& view,
+    const std::filesystem::path& relative,bool read_only,File::Information& info,
+    std::error_code& error) {
+  error.clear();info={};
+  if(relative.empty()) {
+    // The synthetic root has no authenticated FileTable timestamp row.
+    info.attributes=kFileAttributeDirectory;return true;
+  }
+  const auto* row=view.Find(relative);
+  if(!row){error=std::make_error_code(std::errc::bad_message);return false;}
+  const auto times=row->metadata.FileTimes(error);if(!times)return false;
+  info.attributes=row->directory?kFileAttributeDirectory:kFileAttributeNormal;
+  if(read_only && !row->directory)info.attributes|=kFileAttributeReadOnly;
+  info.end_of_file=row->directory?0:row->size;
+  info.allocation_size=uint64_t(row->block_count)*4096;
+  info.create_timestamp=(*times)[0];info.write_timestamp=(*times)[1];
+  // Match the existing packed STFS view: no access-time word is persisted.
+  info.access_timestamp=info.change_timestamp=info.write_timestamp;
+  return true;
+}
 }  // namespace
+
+HostPathDevice::PreparedCanonicalMetadata::~PreparedCanonicalMetadata() {
+  ReleaseLocksAfterApply();
+}
+void HostPathDevice::PreparedCanonicalMetadata::ReleaseLocksAfterApply() noexcept {
+  if(namespace_lock_.owns_lock())namespace_lock_.unlock();
+  if (!released_ && previous_cache_) previous_cache_->Cancel();
+  released_=true;
+  // Keep old views/device/tree holders until the whole owner drops this token
+  // outside every model, File, stage and physical currentness guard.
+}
+bool HostPathDevice::InstallCanonicalMetadataForMount(
+    std::shared_ptr<const StfsCanonicalMetadataView> view) {
+  if(!view || !storage_ || root_entry_ || !weak_from_this().expired() || canonical_mount_ ||
+      !view->MatchesMemberSource(*storage_))return false;
+  canonical_namespace_ = std::make_shared<CanonicalNamespace>();
+  canonical_namespace_->view = std::move(view);
+  canonical_mount_ = true;
+  return true;
+}
+bool HostPathDevice::UsesCanonicalView(const StfsCanonicalMetadataView& view) const {
+  auto held = global_critical_region::AcquireDirect();
+  return !namespace_retiring() && canonical_namespace_ &&
+         canonical_namespace_->view.get() == &view;
+}
+bool HostPathDevice::InstallAvatarCacheWorkspace(std::shared_ptr<AvatarCacheWorkspace> cache) {
+  if (!cache || !canonical_namespace_ || canonical_namespace_->avatar_cache ||
+      root_entry_ || read_only_ || !weak_from_this().expired()) return false;
+  canonical_namespace_->avatar_cache = std::move(cache);
+  return true;
+}
+
+bool HostPathDevice::CanPublishAvatarCacheWorkspace() const noexcept {
+  return root_entry_ && canonical_namespace_ && canonical_namespace_->view &&
+         !canonical_namespace_->avatar_cache && !read_only_ && !namespace_retiring();
+}
+
+bool HostPathDevice::CanAttachAvatarCacheWorkspace(
+    const StfsCanonicalMetadataView& expected) const noexcept {
+  return CanPublishAvatarCacheWorkspace() && canonical_namespace_->view.get() == &expected;
+}
+
+void HostPathDevice::PublishAvatarCacheWorkspace(
+    std::shared_ptr<AvatarCacheWorkspace> cache) noexcept {
+  // The guest output writer checked the canonical mount under the same GCRC.
+  assert_true(global_critical_region::is_held_by_current_thread());
+  assert_true(CanPublishAvatarCacheWorkspace());
+  canonical_namespace_->avatar_cache = std::move(cache);
+}
+
+std::shared_ptr<HostPathDevice::AvatarCacheWorkspace> HostPathDevice::WorkingAvatarCache(
+    std::string_view relative) const {
+  if (!canonical_namespace_ || !canonical_namespace_->avatar_cache || namespace_retiring()) return {};
+  const auto parts = xe::utf8::split_path(relative);
+  return !parts.empty() && xe::utf8::equal_case(parts.front(), "AvatarAssets")
+      ? canonical_namespace_->avatar_cache : nullptr;
+}
+
+X_STATUS HostPathDevice::PublishAvatarCacheEntry(const AvatarCacheWorkspace& workspace,
+    const std::filesystem::path& relative, const File::Information& info,
+    HostPathEntry** retained) try {
+  auto held = global_critical_region::AcquireDirect();
+  if (namespace_retiring() || !canonical_namespace_ || !canonical_namespace_->view ||
+      canonical_namespace_->avatar_cache.get() != &workspace || !root_entry_) {
+    return X_STATUS_CANCELLED;
+  }
+  const auto guest = xe::utf8::fix_guest_path_separators(xe::path_to_utf8(relative));
+  const auto parts = xe::utf8::split_path(guest);
+  const bool directory = (info.attributes & kFileAttributeDirectory) != 0;
+  if (parts.empty() || !xe::utf8::equal_case(parts.front(), "AvatarAssets") ||
+      parts.size() != (directory ? 1u : 2u)) return X_STATUS_INVALID_PARAMETER;
+  auto* parent = static_cast<HostPathEntry*>(root_entry_.get());
+  if (!directory) {
+    parent = dynamic_cast<HostPathEntry*>(parent->GetChild(parts.front()));
+    if (!parent || !(parent->attributes() & kFileAttributeDirectory)) return X_STATUS_NOT_A_DIRECTORY;
+  }
+  auto* entry = static_cast<HostPathEntry*>(parent->GetChild(parts.back()));
+  if (entry) {
+    if (bool(entry->attributes() & kFileAttributeDirectory) != directory) {
+      return X_STATUS_OBJECT_NAME_COLLISION;
+    }
+    // Opening the existing cache directory retains its original native times.
+    if (!directory) entry->ApplyCanonicalInformation(canonical_namespace_->view, info);
+  } else {
+    auto prepared = std::make_unique<HostPathEntry>(this, parent, guest, host_path_ / relative);
+    prepared->ApplyCanonicalInformation(canonical_namespace_->view, info);
+    entry = prepared.get();
+    parent->children_.push_back(std::move(prepared));
+  }
+  if (retained) {
+    entry->RetainFile();
+    *retained = entry;
+  }
+  if (!directory && !canonical_namespace_->avatar_cache_withdrawn.empty()) {
+    if (const auto* original = canonical_namespace_->view->Find(relative)) {
+      canonical_namespace_->avatar_cache_withdrawn.erase(original->relative);
+    }
+  }
+  return X_STATUS_SUCCESS;
+} catch (const std::bad_alloc&) {
+  return X_STATUS_NO_MEMORY;
+}
+X_STATUS HostPathDevice::WithdrawAvatarCacheFile(const AvatarCacheWorkspace& workspace,
+    const std::filesystem::path& relative) try {
+  std::unique_ptr<Entry> released;
+  auto held = global_critical_region::AcquireDirect();
+  if (namespace_retiring() || !canonical_namespace_ || !root_entry_ ||
+      canonical_namespace_->avatar_cache.get() != &workspace) return X_STATUS_CANCELLED;
+  if (!xe::utf8::equal_case(relative.parent_path().generic_string(), "AvatarAssets")) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  auto* parent = dynamic_cast<HostPathEntry*>(root_entry_->GetChild(
+      xe::path_to_utf8(relative.parent_path())));
+  if (!parent) return X_STATUS_OBJECT_PATH_NOT_FOUND;
+  const auto leaf = xe::path_to_utf8(relative.filename());
+  auto& children = parent->children_;
+  const auto found = std::ranges::find_if(children, [&](const auto& child) {
+    return xe::utf8::equal_case(child->name(), leaf);
+  });
+  if (found == children.end()) return X_STATUS_SUCCESS;
+  if ((*found)->attributes() & kFileAttributeDirectory) return X_STATUS_FILE_IS_A_DIRECTORY;
+  const bool retained = (*found)->has_open_files();
+  auto& retired = canonical_namespace_->retired;
+  if (retained) retired.reserve(retired.size() + 1);
+  if (const auto* original = canonical_namespace_->view->Find(relative)) {
+    canonical_namespace_->avatar_cache_withdrawn.insert(original->relative);
+  }
+  if (retained) {
+    static_cast<HostPathEntry*>(found->get())->parent_ = nullptr;
+    retired.push_back(std::move(*found));
+  } else {
+    released = std::move(*found);
+  }
+  children.erase(found);
+  return X_STATUS_SUCCESS;
+} catch (const std::bad_alloc&) {
+  return X_STATUS_NO_MEMORY;
+}
+bool HostPathDevice::CanonicalInformation(const std::filesystem::path& relative,
+    File::Information& info,std::error_code& error) const {
+  if (!canonical_namespace_ || !canonical_namespace_->view) {
+    error = std::make_error_code(std::errc::operation_canceled);
+    return false;
+  }
+  return CanonicalRowInformation(*canonical_namespace_->view,relative,read_only_,info,error);
+}
+bool HostPathDevice::PopulateCanonicalEntries() {
+  if(!canonical_namespace_ || !canonical_namespace_->view || !storage_ || !canonical_namespace_->view->MatchesMemberSource(*storage_))return false;
+  auto* root=static_cast<HostPathEntry*>(root_entry_.get());std::error_code error;
+  File::Information root_info{};
+  if(!root || !CanonicalInformation({},root_info,error))return false;
+  root->ApplyCanonicalInformation(canonical_namespace_->view,root_info);
+  for(const auto& row:canonical_namespace_->view->proof()->rows()) {
+    auto* parent=static_cast<HostPathEntry*>(root->ResolvePath(xe::path_to_utf8(row.relative.parent_path())));
+    File::Information info{};
+    if(!parent || !(parent->attributes_&kFileAttributeDirectory) ||
+        parent->GetChild(xe::path_to_utf8(row.relative.filename())) ||
+        !CanonicalInformation(row.relative,info,error))return false;
+    const auto guest_path = xe::utf8::fix_guest_path_separators(
+        xe::path_to_utf8(row.relative));
+    auto entry = std::make_unique<HostPathEntry>(this, parent, guest_path,
+                                                host_path_ / row.relative);
+    entry->ApplyCanonicalInformation(canonical_namespace_->view,info);
+    parent->children_.push_back(std::move(entry));
+  }
+  return true;
+}
+std::shared_ptr<HostPathDevice::PreparedCanonicalMetadata> HostPathDevice::PrepareCanonicalMetadata(
+    std::shared_ptr<const StfsCanonicalMetadataView> next, std::error_code& error,
+    bool* namespace_contended) {
+  return PrepareCanonicalMetadataChange(std::move(next), error, namespace_contended, nullptr);
+}
+
+std::shared_ptr<HostPathDevice::PreparedCanonicalMetadata>
+HostPathDevice::PrepareCanonicalMetadataChange(
+    std::shared_ptr<const StfsCanonicalMetadataView> next, std::error_code& error,
+    bool* namespace_contended, const AvatarCacheWorkspace* aborting) {
+  error.clear();
+  if (namespace_contended) *namespace_contended = false;
+  if(!canonical_mount_ || !next || !storage_ || namespace_retiring() ||
+      !next->MatchesMemberSource(*storage_)) {
+    error=std::make_error_code(std::errc::operation_canceled);return {};
+  }
+  auto prepared=std::make_shared<PreparedCanonicalMetadata>();
+  prepared->device_=std::dynamic_pointer_cast<HostPathDevice>(shared_from_this());
+  prepared->next_=std::move(next);
+  const auto& rows=prepared->next_->proof()->rows();prepared->rows_.reserve(rows.size());
+  for(const auto& row:rows) {
+    PreparedCanonicalMetadata::Row item;item.relative=row.relative;
+    if(!CanonicalRowInformation(*prepared->next_,row.relative,read_only_,item.information,error))return {};
+    const auto guest_path = xe::utf8::fix_guest_path_separators(
+        xe::path_to_utf8(row.relative));
+    item.candidate = std::make_unique<HostPathEntry>(
+        this, nullptr, guest_path, host_path_ / row.relative);
+    // Child rows can resolve a directory that is still a detached candidate.
+    // Use its authenticated type before any entry becomes visible.
+    item.candidate->attributes_=item.information.attributes;
+    prepared->rows_.push_back(std::move(item));
+  }
+  auto held=global_critical_region::TryAcquire();
+  if (!held.owns_lock()) {
+    if (namespace_contended) *namespace_contended = true;
+    error = std::make_error_code(std::errc::device_or_resource_busy);
+    return {};
+  }
+  if(namespace_retiring() || !canonical_namespace_->view || !prepared->device_) {
+    error=std::make_error_code(std::errc::operation_canceled);return {};
+  }
+  prepared->expected_=canonical_namespace_->view;prepared->root_=static_cast<HostPathEntry*>(root_entry_.get());
+  if(!prepared->root_){error=std::make_error_code(std::errc::state_not_recoverable);return {};}
+  const auto& workspace = canonical_namespace_->avatar_cache;
+  if (aborting) {
+    if (workspace.get() != aborting || prepared->next_ != prepared->expected_) {
+      error = std::make_error_code(std::errc::operation_canceled);
+      return {};
+    }
+    prepared->aborting_cache_ = workspace;
+    // A staged directory or file can exist only in the working namespace.
+    // Restore the committed tree while retaining any already-open Entries.
+    if (auto* assets = prepared->root_->ResolvePath("AvatarAssets")) {
+      if (!prepared->next_->Find("AvatarAssets")) {
+        prepared->removals_.push_back(static_cast<HostPathEntry*>(assets));
+      } else {
+        for (const auto& child : assets->children()) {
+          auto* entry = static_cast<HostPathEntry*>(child.get());
+          if (!prepared->next_->Find(entry->host_path_.lexically_relative(host_path_))) {
+            prepared->removals_.push_back(entry);
+          }
+        }
+      }
+    }
+  } else if (workspace && !workspace->AcceptsSuccessor(*prepared->next_)) {
+    error = std::make_error_code(std::errc::device_or_resource_busy);
+    return {};
+  }
+  for (const auto& path : canonical_namespace_->avatar_cache_withdrawn) {
+    if ((!aborting && prepared->next_->Find(path)) ||
+        prepared->root_->ResolvePath(xe::path_to_utf8(path))) {
+      error = std::make_error_code(std::errc::state_not_recoverable);
+      return {};
+    }
+  }
+  // Detach only the roots of removed subtrees. The next proof already
+  // guarantees an authenticated parent for every remaining descendant.
+  for(const auto& old:canonical_namespace_->view->proof()->rows()) {
+    const auto* same=prepared->next_->Find(old.relative);
+    if (same) {
+      if (same->relative != old.relative || same->directory != old.directory) {
+        error = std::make_error_code(std::errc::operation_not_supported);
+        return {};
+      }
+      continue;
+    }
+    const auto parent_path = old.relative.parent_path();
+    if (!parent_path.empty() && !prepared->next_->Find(parent_path)) {
+      continue;
+    }
+    auto* entry = dynamic_cast<HostPathEntry*>(prepared->root_->ResolvePath(
+        xe::path_to_utf8(old.relative)));
+    if (!entry && canonical_namespace_->avatar_cache_withdrawn.contains(old.relative)) continue;
+    if (!entry || !entry->parent() || entry->canonical_view_ != prepared->expected_ ||
+        entry->host_path_.lexically_relative(host_path_) != old.relative) {
+      error = std::make_error_code(std::errc::state_not_recoverable);
+      return {};
+    }
+    prepared->removals_.push_back(entry);
+  }
+  prepared->discarded_.reserve(prepared->removals_.size());
+  canonical_namespace_->retired.reserve(canonical_namespace_->retired.size() +
+                                   prepared->removals_.size());
+  std::map<HostPathEntry*,size_t> additions;
+  for(auto& item:prepared->rows_) {
+    auto* raw=prepared->root_->ResolvePath(xe::path_to_utf8(item.relative));
+    item.entry=dynamic_cast<HostPathEntry*>(raw);
+    if(raw && (!item.entry || item.entry->host_path_.lexically_relative(host_path_)!=item.relative ||
+        bool(item.entry->attributes_&kFileAttributeDirectory)!=bool(item.information.attributes&kFileAttributeDirectory))) {
+      error=std::make_error_code(std::errc::state_not_recoverable);return {};
+    }
+    if(item.entry)continue; // Retained existing Entry/File identity survives.
+    auto* parent=prepared->root_->ResolvePath(xe::path_to_utf8(item.relative.parent_path()));
+    item.parent=dynamic_cast<HostPathEntry*>(parent);
+    if(!item.parent) {
+      const auto found=std::find_if(prepared->rows_.begin(),prepared->rows_.end(),[&](const auto& candidate) {
+        return candidate.relative==item.relative.parent_path();
+      });
+      if(found!=prepared->rows_.end())item.parent=found->entry?found->entry:found->candidate.get();
+    }
+    if(!item.parent || !(item.parent->attributes_&kFileAttributeDirectory)) {
+      // The next authenticated tree must supply a directory for this parent.
+      error=std::make_error_code(std::errc::operation_not_supported);return {};
+    }
+    item.added=true;item.entry=item.candidate.get();++additions[item.parent];
+  }
+  prepared->additions_.reserve(additions.size());
+  for(const auto& [parent,count]:additions) {
+    parent->children_.reserve(parent->children_.size()+count);prepared->additions_.emplace_back(parent,count);
+  }
+  return prepared;
+}
+
+std::error_code HostPathDevice::RestoreAvatarCacheNamespace(
+    const AvatarCacheWorkspace& workspace) {
+  std::shared_ptr<const StfsCanonicalMetadataView> view;
+  {
+    auto lock = global_critical_region::AcquireDirect();
+    if (!canonical_namespace_ ||
+        canonical_namespace_->avatar_cache.get() != &workspace) {
+      return std::make_error_code(std::errc::operation_canceled);
+    }
+    view = canonical_namespace_->view;
+  }
+  std::error_code error;
+  auto rollback = PrepareCanonicalMetadataChange(std::move(view), error, nullptr, &workspace);
+  if (!rollback || !rollback->TryLock(error)) return error;
+  rollback->Apply();
+  rollback->ReleaseLocksAfterApply();
+  return {};
+}
+
+bool HostPathDevice::PreparedCanonicalMetadata::TryLock(
+    std::error_code& error, bool* namespace_contended) {
+  error.clear();
+  if (namespace_contended) *namespace_contended = false;
+  if(applied_ || released_ || namespace_lock_.owns_lock() || !device_) {
+    error=std::make_error_code(std::errc::operation_not_permitted);return false;
+  }
+  namespace_lock_=global_critical_region::TryAcquire();
+  if (!namespace_lock_.owns_lock()) {
+    if (namespace_contended) *namespace_contended = true;
+    error = std::make_error_code(std::errc::device_or_resource_busy);
+    return false;
+  }
+  const auto fail=[&](std::errc why){error=std::make_error_code(why);namespace_lock_.unlock();return false;};
+  if(device_->namespace_retiring() || device_->root_entry_.get()!=root_ ||
+      device_->canonical_namespace_->view!=expected_ || !next_->MatchesMemberSource(*device_->storage_))
+    return fail(std::errc::operation_canceled);
+  const auto& state = *device_->canonical_namespace_;
+  if (aborting_cache_ ? state.avatar_cache != aborting_cache_
+                      : state.avatar_cache && !state.avatar_cache->AcceptsSuccessor(*next_)) {
+    return fail(std::errc::device_or_resource_busy);
+  }
+  for (const auto& path : state.avatar_cache_withdrawn) {
+    if ((!aborting_cache_ && next_->Find(path)) ||
+        root_->ResolvePath(xe::path_to_utf8(path))) {
+      return fail(std::errc::state_not_recoverable);
+    }
+  }
+  for(const auto& row:rows_) {
+    auto* actual=root_->ResolvePath(xe::path_to_utf8(row.relative));
+    if(row.added?actual!=nullptr:actual!=row.entry)return fail(std::errc::state_not_recoverable);
+  }
+  for(const auto& [parent,count]:additions_)if(parent->children_.capacity()-parent->children_.size()<count)
+    return fail(std::errc::device_or_resource_busy);
+  const auto& retired = device_->canonical_namespace_->retired;
+  if (retired.capacity() - retired.size() < removals_.size()) {
+    return fail(std::errc::device_or_resource_busy);
+  }
+  for (const auto* entry : removals_) {
+    if (root_->ResolvePath(entry->path()) != entry || !entry->parent()) {
+      return fail(std::errc::state_not_recoverable);
+    }
+  }
+  return true;
+}
+void HostPathDevice::PreparedCanonicalMetadata::Apply() noexcept {
+  if(applied_ || released_ || !namespace_lock_.owns_lock())return;
+  old_=std::move(device_->canonical_namespace_->view);device_->canonical_namespace_->view=next_;
+  previous_cache_ = std::move(device_->canonical_namespace_->avatar_cache);
+  previous_cache_withdrawn_.swap(device_->canonical_namespace_->avatar_cache_withdrawn);
+  for (auto* entry : removals_) {
+    auto& children = static_cast<HostPathEntry*>(entry->parent_)->children_;
+    auto slot = std::find_if(children.begin(), children.end(), [entry](const auto& child) {
+      return child.get() == entry;
+    });
+    auto detached = std::move(*slot);
+    children.erase(slot);
+    entry->parent_ = nullptr;
+    auto& owners = entry->has_open_files() ? device_->canonical_namespace_->retired
+                                          : discarded_;
+    owners.push_back(std::move(detached));
+  }
+  for(auto& row:rows_) {
+    if(row.added) {
+      row.candidate->parent_=row.parent;
+      row.parent->children_.push_back(std::move(row.candidate));
+    }
+    row.entry->ApplyCanonicalInformation(next_,row.information);
+  }
+  File::Information root_info{};root_info.attributes=kFileAttributeDirectory;
+  root_->ApplyCanonicalInformation(next_,root_info);applied_=true;
+}
+
+std::unique_ptr<Entry> HostPathDevice::ReleaseClosedCanonicalTree(
+    HostPathEntry& entry) {
+  auto& retired = canonical_namespace_->retired;
+  if (retired.empty()) return {};
+  Entry* root = &entry;
+  while (root->parent()) root = root->parent();
+  const auto wanted = std::find_if(retired.begin(), retired.end(),
+      [root](const auto& tree) { return tree.get() == root; });
+  if (wanted == retired.end() || root->has_open_files()) {
+    return {};
+  }
+  auto released = std::move(*wanted);
+  retired.erase(wanted);
+  return released;
+}
 
 HostPathDevice::HostPathDevice(
     const std::string_view mount_path, const std::filesystem::path& host_path,
@@ -53,11 +484,20 @@ HostPathDevice::PrepareSnapshotCache(
     std::vector<std::shared_ptr<const filesystem::HostStorageSnapshotToken>>
         tokens,
     std::error_code& error) {
+  return PrepareSnapshotCache(std::move(tokens), error,
+                              SnapshotCachePreparation::kTryNamespace);
+}
+
+std::shared_ptr<HostPathDevice::PreparedSnapshotCache>
+HostPathDevice::PrepareSnapshotCache(
+    std::vector<std::shared_ptr<const filesystem::HostStorageSnapshotToken>>
+        tokens,
+    std::error_code& error, SnapshotCachePreparation preparation) {
   error.clear();
   if(namespace_retiring()){
     error=std::make_error_code(std::errc::operation_canceled);return {};
   }
-  if (read_only_ || !storage_ || tokens.empty() ||
+  if (canonical_mount_ || read_only_ || !storage_ || tokens.empty() ||
       tokens.size() >
           filesystem::HostStorageRoot::kMaximumSnapshotBatchTokens) {
     error = std::make_error_code(std::errc::invalid_argument);
@@ -93,7 +533,13 @@ HostPathDevice::PrepareSnapshotCache(
         host_path_ / token->relative());
     result->rows.push_back({std::move(token), std::move(leaf)});
   }
-  auto lock = xe::global_critical_region::TryAcquire();
+  if (preparation == SnapshotCachePreparation::kDeferNamespace) {
+    result->deferred_namespace = true;
+    return result;
+  }
+  auto lock = preparation == SnapshotCachePreparation::kWaitForNamespace
+                  ? xe::global_critical_region::AcquireDirect()
+                  : xe::global_critical_region::TryAcquire();
   if (!lock.owns_lock()) {
     error = std::make_error_code(std::errc::device_or_resource_busy);
     return {};
@@ -210,9 +656,19 @@ HostPathDevice::TryCommitSnapshotCache(
     }
   }
   if (root->children_.capacity() - root->children_.size() < additions) {
-    if(refusal)*refusal=SnapshotCacheRefusal::kCapacityChanged;
-    error = std::make_error_code(std::errc::device_or_resource_busy);
-    return {};
+    if (!result->prepared_->deferred_namespace) {
+      if (refusal) *refusal = SnapshotCacheRefusal::kCapacityChanged;
+      error = std::make_error_code(std::errc::device_or_resource_busy);
+      return {};
+    }
+    // All entry and batch checks passed under this namespace lock. Reserve
+    // exactly what Apply will insert so Apply itself stays nonfallible.
+    try {
+      root->children_.reserve(root->children_.size() + additions);
+    } catch (const std::bad_alloc&) {
+      error = std::make_error_code(std::errc::not_enough_memory);
+      return {};
+    }
   }
   return result;
 }
@@ -262,7 +718,8 @@ bool HostPathDevice::Initialize() {
       std::vector<filesystem::GuestHostBacking>{
           storage_ ? storage_->GuestBacking()
                    : filesystem::GuestHostBacking{host_path_, true}},
-      admission_error);
+      admission_error, nullptr, nullptr,
+      is_read_only() && is_selected_media_root());
   if (!pending_admission) {
     return false;
   }
@@ -315,7 +772,9 @@ bool HostPathDevice::Initialize() {
   auto root_entry = new HostPathEntry(this, nullptr, "", host_path_);
   root_entry->attributes_ = kFileAttributeDirectory;
   root_entry_ = std::unique_ptr<Entry>(root_entry);
-  PopulateEntry(root_entry);
+  if(canonical_mount_) {
+    if(!PopulateCanonicalEntries())return false;
+  }else PopulateEntry(root_entry);
 
   return true;
 }
@@ -331,6 +790,12 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
   // some\PATH.foo
   XELOGFS("HostPathDevice::ResolvePath({})", path);
   return root_entry_->ResolvePath(path);
+}
+
+HostPathEntry* HostPathDevice::ResolveCanonicalEntry(std::string_view relative) const {
+  if (!canonical_mount_ || !root_entry_) return nullptr;
+  auto* entry = dynamic_cast<HostPathEntry*>(root_entry_->ResolvePath(relative));
+  return entry && entry->HasCanonicalNamespaceMetadata() ? entry : nullptr;
 }
 
 namespace {
@@ -434,6 +899,16 @@ bool HostPathDevice::InstallSnapshotReservation(
   return true;
 }
 void HostPathDevice::Retire() {
+  std::shared_ptr<const StfsCanonicalMetadataView> retired;
+  std::shared_ptr<AvatarCacheWorkspace> retired_cache;
+  {
+    auto held = global_critical_region::AcquireDirect();
+    if (canonical_namespace_) {
+      retired = std::move(canonical_namespace_->view);
+      retired_cache = std::move(canonical_namespace_->avatar_cache);
+    }
+  }
+  if (retired_cache) retired_cache->Cancel();
   if (storage_) {
     storage_->Retire();
     if (snapshot_reservation_ && !has_managed_files()) {
@@ -452,6 +927,202 @@ uint32_t HostPathDevice::total_allocation_units() const {
 
 uint32_t HostPathDevice::available_allocation_units() const {
   return BytesToUnits(storage_space().usable_bytes, *this);
+}
+
+std::unique_ptr<HostPathEntry> HostPathDevice::PopulateChild(
+    HostPathEntry& parent, const filesystem::FileInfo& child_info,
+    bool& descend) {
+  descend = false;
+  // Xenia bookkeeping, never part of the package the console hands out.
+  if (child_info.type == xe::filesystem::FileInfo::Type::kFile &&
+      IsPackageThumbnail(child_info.name)) {
+    return {};
+  }
+
+  // Do not populate private aliases (including symlinked directories) into
+  // the cached guest tree. Bytes are guarded again at actual open time.
+  if (storage_ && (storage_->has_guest_projection() ||
+       filesystem::HostStorageRoot::HasProtectedGuestStorage())) {
+    std::error_code error;
+    auto visible =
+        storage_->OpenFile((parent.host_path() / child_info.name)
+                               .lexically_relative(storage_->path()),
+                           filesystem::FileAccess::kFileReadData, error);
+    if (!visible) {
+      return {};
+    }
+  }
+
+  // The existing managed package policy, when present, supplies only cached
+  // namespace metadata. Keep its actual directory leaf as the backing path;
+  // native raw opens must reach that exact policy before any disposition.
+  // Registry binding happens in real unpublished Device preparation, outside
+  // GCRC and before this tree is visible. A closed/unknown managed leaf never
+  // falls through to legacy payload substitution or child enumeration.
+  if (collapse_content_packages_ &&
+      child_info.type==xe::filesystem::FileInfo::Type::kDirectory &&
+      IsContentTypeName(parent.name())) {
+    const auto physical=parent.host_path()/child_info.name;
+    if (const auto managed=ManagedFile(physical)) {
+      const auto view=managed->NamespaceView(*this);
+      auto* projected=HostPathEntry::Create(this,&parent,physical,child_info);
+      projected->managed_namespace_view_=view;
+      if (view) projected->ApplyManagedNamespaceView();
+      return std::unique_ptr<HostPathEntry>(projected);
+    }
+  }
+
+  // On the content partition, present a single-file package (a directory
+  // under a content-type folder holding one payload file) as that file, the
+  // way the console stores it. A game that stats the raw content path then
+  // sees the save instead of an empty directory.
+  if (collapse_content_packages_ &&
+      child_info.type == xe::filesystem::FileInfo::Type::kDirectory &&
+      IsContentTypeName(parent.name())) {
+    const auto package_dir = parent.host_path() / child_info.name;
+    xe::filesystem::FileInfo payload;
+    if (ResolveSinglePackagePayload(package_dir, payload)) {
+      const auto payload_host = package_dir / payload.name;
+      if (storage_ &&
+          (storage_->has_guest_projection() ||
+           filesystem::HostStorageRoot::HasProtectedGuestStorage())) {
+        std::error_code error;
+        auto visible = storage_->OpenFile(
+            payload_host.lexically_relative(storage_->path()),
+            filesystem::FileAccess::kFileReadData, error);
+        if (!visible) {
+          return {};
+        }
+      }
+      const uint64_t container_size =
+          StfsSingleFileContainerSize(payload.total_size);
+      payload.name = child_info.name;
+      auto file_entry =
+          HostPathEntry::Create(this, &parent, payload_host, payload);
+      // Report the STFS container size, not the raw payload size, and keep it
+      // pinned so update() does not reset it to the backing file's size.
+      file_entry->size_ = container_size;
+      file_entry->allocation_size_ =
+          xe::round_up(container_size, bytes_per_sector());
+      file_entry->reported_size_fixed_ = true;
+      return std::unique_ptr<HostPathEntry>(file_entry);
+    }
+  }
+
+  descend = child_info.type == filesystem::FileInfo::Type::kDirectory;
+  return std::unique_ptr<HostPathEntry>(HostPathEntry::Create(
+      this, &parent, parent.host_path() / child_info.name, child_info));
+}
+
+X_STATUS HostPathDevice::PublishCreatedPackage(
+    const std::filesystem::path& relative,
+    const std::shared_ptr<ManagedFileService>& raw_policy) try {
+  if (!storage_ || read_only_ || canonical_mount_ ||
+      global_critical_region::is_held_by_current_thread()) {
+    return X_STATUS_ACCESS_DENIED;
+  }
+  // The signed policy has already admitted the exact backing layout. An
+  // ordinary read of its leaf would conflict with a retained publish fence.
+  std::shared_ptr<const ManagedFileNamespaceView> raw_view;
+  if (raw_policy) {
+    if (!collapse_content_packages_ ||
+        raw_policy->namespace_role() != ManagedFileService::NamespaceRole::kRawFolderProjection ||
+        raw_policy->backing_path() != host_path_ / relative ||
+        !(raw_view = raw_policy->NamespaceView(*this))) {
+      return X_STATUS_ACCESS_DENIED;
+    }
+  } else {
+    std::error_code error;
+    if (!storage_->CaptureContentLayout(relative, error)) {
+      return HostStorageError(error);
+    }
+  }
+
+  HostPathEntry detached(this, nullptr, "", host_path_);
+  auto* parent = &detached;
+  auto physical = host_path_;
+  for (const auto& component : relative) {
+    physical /= component;
+    bool descend = false;
+    std::unique_ptr<HostPathEntry> child;
+    if (raw_view && physical == raw_policy->backing_path()) {
+      if (!IsContentTypeName(parent->name())) { return X_STATUS_ACCESS_DENIED; }
+      filesystem::FileInfo info{};
+      info.name = component;
+      info.type = filesystem::FileInfo::Type::kDirectory;
+      child.reset(HostPathEntry::Create(this, parent, physical, info));
+      child->managed_namespace_view_ = raw_view;
+      child->ApplyManagedNamespaceView();
+    } else {
+      const auto info = filesystem::GetInfo(physical);
+      if (!info || info->type != filesystem::FileInfo::Type::kDirectory) {
+        return X_STATUS_OBJECT_PATH_NOT_FOUND;
+      }
+      child = PopulateChild(*parent, *info, descend);
+    }
+    if (!child) return X_STATUS_ACCESS_DENIED;
+    auto* next = child.get();
+    parent->children_.emplace_back(std::move(child));
+    parent = next;
+    if (physical == host_path_ / relative && descend) PopulateEntry(parent);
+  }
+
+  if (raw_policy) {
+    const auto& view = parent->managed_namespace_view_;
+    if (!view || view != raw_view ||
+        raw_policy->backing_path() != physical) {
+      return X_STATUS_ACCESS_DENIED;
+    }
+    // The registry holds a weak row. The new entry keeps the exact raw
+    // policy and its metadata alive until this branch leaves the namespace.
+    struct RawProjection {
+      std::shared_ptr<ManagedFileService> policy;
+      std::shared_ptr<const ManagedFileNamespaceView> view;
+    };
+    auto projection = std::make_shared<RawProjection>(RawProjection{raw_policy, view});
+    parent->managed_namespace_view_ = {std::move(projection), view.get()};
+  }
+
+  // Release any third-party policy only after dropping namespace ownership.
+  std::shared_ptr<ManagedFileService> current_policy;
+  auto lock = global_critical_region_.Acquire();
+  if (!root_entry_ || namespace_retiring() || storage_->retiring()) {
+    return X_STATUS(0xC000009D);  // STATUS_DEVICE_NOT_CONNECTED
+  }
+  if (raw_policy) {
+    current_policy = ManagedFile(physical);
+    if (current_policy != raw_policy || raw_policy->retiring()) {
+      return X_STATUS_ACCESS_DENIED;
+    }
+  }
+  // Walk the existing prefixes while holding their namespace. Attach the
+  // first missing branch in one operation. Existing File/Entry holders keep
+  // their original mount and entry objects.
+  auto* current = static_cast<HostPathEntry*>(root_entry_.get());
+  auto* prepared = &detached;
+  while (prepared != parent) {
+    auto& child = prepared->children_.front();
+    auto* projected = static_cast<HostPathEntry*>(child.get());
+    auto* existing = current->GetChild(projected->name());
+    if (!existing) {
+      current->children_.reserve(current->children_.size() + 1);
+      projected->parent_ = current;
+      current->children_.emplace_back(std::move(child));
+      return X_STATUS_SUCCESS;
+    }
+    auto* host = dynamic_cast<HostPathEntry*>(existing);
+    if (!host || host->delete_on_close() ||
+        host->host_path() != projected->host_path() ||
+        host->attributes() != projected->attributes() ||
+        host->managed_namespace_view_ != projected->managed_namespace_view_) {
+      return X_STATUS_OBJECT_NAME_COLLISION;
+    }
+    current = host;
+    prepared = projected;
+  }
+  return X_STATUS_SUCCESS;
+} catch (const std::bad_alloc&) {
+  return X_STATUS_NO_MEMORY;
 }
 
 void HostPathDevice::PopulateEntry(HostPathEntry* parent_entry) {
@@ -478,94 +1149,12 @@ void HostPathDevice::PopulateEntry(
     ancestors.push_back(canonical_self);
   }
 
-  auto child_infos = xe::filesystem::ListFiles(parent_entry->host_path());
-  for (auto& child_info : child_infos) {
-    // Xenia bookkeeping, never part of the package the console hands out.
-    if (child_info.type == xe::filesystem::FileInfo::Type::kFile &&
-        IsPackageThumbnail(child_info.name)) {
-      continue;
-    }
-
-    // Do not populate private aliases (including symlinked directories) into
-    // the cached guest tree. Bytes are guarded again at actual open time.
-    if (storage_ && (storage_->has_guest_projection() ||
-         filesystem::HostStorageRoot::HasProtectedGuestStorage())) {
-      std::error_code error;
-      auto visible =
-          storage_->OpenFile((parent_entry->host_path() / child_info.name)
-                                 .lexically_relative(storage_->path()),
-                             filesystem::FileAccess::kFileReadData, error);
-      if (!visible) {
-        continue;
-      }
-    }
-
-    // The existing managed package policy, when present, supplies only cached
-    // namespace metadata. Keep its actual directory leaf as the backing path;
-    // native raw opens must reach that exact policy before any disposition.
-    // Registry binding happens in real unpublished Device preparation, outside
-    // GCRC and before this tree is visible. A closed/unknown managed leaf never
-    // falls through to legacy payload substitution or child enumeration.
-    if (collapse_content_packages_ &&
-        child_info.type==xe::filesystem::FileInfo::Type::kDirectory &&
-        IsContentTypeName(parent_entry->name())) {
-      const auto physical=parent_entry->host_path()/child_info.name;
-      if (const auto managed=ManagedFile(physical)) {
-        const auto view=managed->NamespaceView(*this);
-        auto* projected=HostPathEntry::Create(this,parent_entry,physical,child_info);
-        projected->managed_namespace_view_=view;
-        if (view) projected->ApplyManagedNamespaceView();
-        parent_entry->children_.emplace_back(projected);
-        continue;
-      }
-    }
-
-    // On the content partition, present a single-file package (a directory
-    // under a content-type folder holding one payload file) as that file, the
-    // way the console stores it. A game that stats the raw content path then
-    // sees the save instead of an empty directory.
-    if (collapse_content_packages_ &&
-        child_info.type == xe::filesystem::FileInfo::Type::kDirectory &&
-        IsContentTypeName(parent_entry->name())) {
-      const auto package_dir = parent_entry->host_path() / child_info.name;
-      xe::filesystem::FileInfo payload;
-      if (ResolveSinglePackagePayload(package_dir, payload)) {
-        const auto payload_host = package_dir / payload.name;
-        if (storage_ &&
-            (storage_->has_guest_projection() ||
-         filesystem::HostStorageRoot::HasProtectedGuestStorage())) {
-          std::error_code error;
-          auto visible = storage_->OpenFile(
-              payload_host.lexically_relative(storage_->path()),
-              filesystem::FileAccess::kFileReadData, error);
-          if (!visible) {
-            continue;
-          }
-        }
-        const uint64_t container_size =
-            StfsSingleFileContainerSize(payload.total_size);
-        payload.name = child_info.name;
-        auto file_entry =
-            HostPathEntry::Create(this, parent_entry, payload_host, payload);
-        // Report the STFS container size, not the raw payload size, and keep it
-        // pinned so update() does not reset it to the backing file's size.
-        file_entry->size_ = container_size;
-        file_entry->allocation_size_ =
-            xe::round_up(container_size, bytes_per_sector());
-        file_entry->reported_size_fixed_ = true;
-        parent_entry->children_.push_back(std::unique_ptr<Entry>(file_entry));
-        continue;
-      }
-    }
-
-    auto child = HostPathEntry::Create(
-        this, parent_entry, parent_entry->host_path() / child_info.name,
-        child_info);
-    parent_entry->children_.push_back(std::unique_ptr<Entry>(child));
-
-    if (child_info.type == xe::filesystem::FileInfo::Type::kDirectory) {
-      PopulateEntry(child, ancestors);
-    }
+  for (const auto& info : filesystem::ListFiles(parent_entry->host_path())) {
+    bool descend = false;
+    auto child = PopulateChild(*parent_entry, info, descend);
+    if (!child) continue;
+    if (descend) PopulateEntry(child.get(), ancestors);
+    parent_entry->children_.push_back(std::move(child));
   }
 
   if (!ec) {

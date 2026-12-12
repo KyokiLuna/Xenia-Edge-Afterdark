@@ -7,6 +7,7 @@
  ******************************************************************************
  */
 
+#include <array>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,7 @@
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/native_profile_identity_owner.h"
+#include "xenia/kernel/native_system_ui_service.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/profile_manager.h"
@@ -32,6 +34,7 @@
 #include "third_party/mbedtls/include/mbedtls/sha256.h"
 #include "xenia/kernel/xconfig.h"
 #include "xenia/base/memory.h"
+#include "xenia/base/native_system_ui_trace.h"
 #include "xenia/kernel/util/guest_io_buffer.h"
 #include "xenia/kernel/xam/profile_gpd_transaction.h"
 #include "xenia/kernel/xam/tile_service.h"
@@ -181,6 +184,23 @@ X_HRESULT_result_t XamUserGetSigninInfo_entry(
 }
 DECLARE_XAM_EXPORT1(XamUserGetSigninInfo, kUserProfiles, kImplemented);
 
+dword_result_t XamUserProfileSync_entry(dword_t user_mask,
+                                       dword_t overlap) {
+  auto* state = kernel_state();
+  if (overlap && ((overlap & 3) ||
+                  !util::GuestIoRangeValid(*state->memory(), overlap,
+                                           sizeof(XAM_OVERLAPPED), true))) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  // The native wrapper copies the mask into an FB request. XAM owns the
+  // scheduled Task and completes the original caller's overlap, when present.
+  const std::array<uint32_t, 2> arguments{user_mask, overlap};
+  const auto native = NativeSystemUiService::TryInvokePublicOnOriginalCaller(
+      state, NativeSystemUiPublicCall::kProfileSync, arguments);
+  return native.handled() ? native.value : X_ERROR_NOT_READY;
+}
+DECLARE_XAM_EXPORT1(XamUserProfileSync, kUserProfiles, kImplemented);
+
 dword_result_t XamUserGetName_entry(dword_t user_index, dword_t buffer,
                                     dword_t buffer_len) {
   // Based on XAM only first byte is cleared on failure.
@@ -250,12 +270,16 @@ uint32_t XamUserReadProfileSettingsEx(
   auto* kernel = kernel_state();
   auto& memory = *kernel->memory();
   // Bounded observation of owned read preparation/publication only. Existing
-  // Kernel Debug logging must be enabled; no payload bytes or account identity
-  // are logged. Each process admits at most32 local-user requests, including
-  // size queries. No retry, guest read or public behavior is added.
+  // Kernel Debug logging must be enabled. The native avatar provider reads
+  // dashboard settings by explicit XUID, even for a signed-in local user.
+  // Include that shape without logging the supplied XUID or payload bytes.
+  // Each process admits at most 32 requests, including size queries.
   static std::atomic<uint32_t> diagnostic_requests{0};
   uint32_t diagnostic_id = 0;
-  if (user_index < XUserMaxUserCount && !xuids &&
+  const bool local_slot_read = user_index < XUserMaxUserCount && !xuids;
+  const bool dashboard_account_read =
+      title_id == kDashboardID && xuid_count == 1 && xuids;
+  if ((local_slot_read || dashboard_account_read) &&
       logging::ShouldLog(LogLevel::Debug, LogSrc::Kernel)) {
     auto next = diagnostic_requests.load(std::memory_order_relaxed);
     while (next < 32) {
@@ -268,10 +292,21 @@ uint32_t XamUserReadProfileSettingsEx(
   }
   const auto diagnostic =
       [diagnostic_id, title_id, user_index, setting_count, buffer_address,
-       async = bool(overlapped_ptr)](
+       async = bool(overlapped_ptr), dashboard_account_read](
           const char* stage, uint32_t result,
           const std::error_code& host_error = {}, uint32_t setting_id = 0,
           uint32_t rows = 0) -> uint32_t {
+    if (dashboard_account_read && result == X_ERROR_FUNCTION_FAILED &&
+        cvars::native_system_ui_trace) {
+      // This failure-only trace works at the normal log level.
+      static NativeSystemUiTraceLimiter failures;
+      failures.Emit("profile_settings_read", stage,
+                    {{"result", result},
+                     {"host_error", uint32_t(host_error.value())},
+                     {"generic_error", host_error.category() == std::generic_category()},
+                     {"setting", setting_id},
+                     {"rows", rows}});
+    }
     if (diagnostic_id) {
       logging::AppendLogLineFormat(
           LogSrc::Kernel, LogLevel::Debug, logging::kPrefixCharDebug,

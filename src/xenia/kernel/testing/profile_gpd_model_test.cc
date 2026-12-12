@@ -1158,7 +1158,7 @@ TEST_CASE("Legacy key repair preserves native custom malformed and unknown profi
   f.NativeWrite(kDashboardID,f.dashboard_wire);
   auto model=f.Authority();xam::ProfileGpdWriter writer{model,f.intent_owner,f.recovery};
   std::error_code error;const auto before=model->CaptureRead(error);REQUIRE(before);
-  REQUIRE_FALSE(writer.RepairLegacyPictureKeys({}));
+  REQUIRE_FALSE(writer.RepairDashboardMetadata({}));
   const auto after=model->CaptureRead(error);REQUIRE(after);
   CHECK(after->origin.stamp.model_version==before->origin.stamp.model_version);
   f.UnchangedOnDisk();
@@ -1182,14 +1182,79 @@ TEST_CASE("Eligible legacy stock key repair requires actual installed source bef
   f.dashboard_wire=SerializeModel(db);f.NativeWrite(kDashboardID,f.dashboard_wire);
   auto model=f.Authority();xam::ProfileGpdWriter writer{model,f.intent_owner,f.recovery};
   std::error_code error;const auto before=model->CaptureRead(error);REQUIRE(before);
-  REQUIRE(writer.RepairLegacyPictureKeys({})==std::errc::no_such_device);
+  REQUIRE(writer.RepairDashboardMetadata({})==std::errc::no_such_device);
   const auto after=model->CaptureRead(error);REQUIRE(after);
   CHECK(after->origin.stamp.model_version==before->origin.stamp.model_version);
   f.UnchangedOnDisk();
   REQUIRE(xam::GpdDurableIntentStore::Scan(*f.intent_owner,error).empty());REQUIRE_FALSE(error);
   model->Retire();
-  REQUIRE(writer.RepairLegacyPictureKeys({})==std::errc::operation_canceled);
+  REQUIRE(writer.RepairDashboardMetadata({})==std::errc::operation_canceled);
   f.UnchangedOnDisk();
+}
+
+TEST_CASE("Dashboard metadata repair adds only missing local counters across reopen",
+          "[kernel][profile_gpd_model][local_sync_data]") {
+  ModelFixture f;
+  constexpr uint16_t settings = uint16_t(xam::GpdSection::kSetting);
+  constexpr uint16_t titles = uint16_t(xam::GpdSection::kTitle);
+  constexpr uint64_t sync_data = 0x200000000ull, sync_list = 0x100000000ull;
+  enum class History { kMissing, kExistingCounter, kExistingList };
+  const auto history = GENERATE(History::kMissing, History::kExistingCounter,
+                                History::kExistingList);
+  class Dashboard : public xam::GpdInfoProfile {
+   public:
+    using GpdInfoProfile::GpdInfoProfile;
+    void Put(uint16_t section, uint64_t key, uint8_t size) {
+      xam::Entry entry(key, section, size);
+      entry.data.back() = 9;
+      UpsertEntry(&entry);
+    }
+  } seed(f.dashboard_wire);
+  if (history == History::kExistingCounter) seed.Put(settings, sync_data, 24);
+  if (history == History::kExistingList) seed.Put(settings, sync_list, 16);
+  f.dashboard_wire = SerializeModel(seed);
+  f.NativeWrite(kDashboardID, f.dashboard_wire);
+
+  auto model = f.Authority();
+  xam::ProfileGpdWriter writer{model, f.intent_owner, f.recovery};
+  std::error_code error;
+  const auto before = model->CaptureRead(error);
+  REQUIRE(before);
+  xam::ProfileGpdMutation repair;
+  repair.kind = xam::ProfileGpdMutationKind::kRepairDashboardMetadata;
+  repair.title_id = kDashboardID;
+  repair.request_id = model->AllocateRequestId(error);
+  REQUIRE_FALSE(error);
+  const auto result = writer.Submit(std::move(repair), before->origin.stamp);
+  REQUIRE_FALSE(result.error);
+  REQUIRE(result.state == xam::ProfileGpdTransactionAttempt::State::kCommitted);
+  REQUIRE_FALSE(writer.Reload());
+  const auto repaired = xam::GpdSnapshotStore::Load(
+      {ModelFixture::kXuid, 7, kDashboardID}, f.storage->view());
+  REQUIRE(repaired.readable());
+  const auto after = repaired.token->bytes();
+  RequireOtherRecordsUnchanged(f.dashboard_wire, after, 0);
+  const auto view = XdbfTableView::Parse(after);
+  REQUIRE(view);
+  std::array<uint8_t, 24> initial{};
+  initial[7] = 1;
+  const auto title_counter = view->Find(titles, sync_data);
+  REQUIRE(title_counter);
+  CHECK(std::ranges::equal(*title_counter, initial));
+  CHECK_FALSE(view->Find(titles, sync_list));
+  const auto settings_counter = view->Find(settings, sync_data);
+  if (history == History::kMissing) {
+    REQUIRE(settings_counter);
+    CHECK(std::ranges::equal(*settings_counter, initial));
+  } else if (history == History::kExistingCounter) {
+    REQUIRE(settings_counter);
+    CHECK(settings_counter->back() == 9);
+  } else {
+    CHECK_FALSE(settings_counter);
+  }
+  const auto selected = model->CaptureRead(error);
+  REQUIRE(selected);
+  CHECK_FALSE(selected->models->dashboard.NeedsLocalSyncData());
 }
 
 TEST_CASE("Typed image writer retains full keys opaque bytes and empty records across restart",
@@ -1767,6 +1832,70 @@ struct GpdReloadNamespaceHolder {
   ~GpdReloadNamespaceHolder() { Release(); }
 };
 }  // namespace
+TEST_CASE("Ordinary settings completion waits for the namespace after durable Done",
+          "[profile_gpd_transaction][settings_namespace_handoff]") {
+  ModelFixture f;
+  auto model = f.Authority();
+  xam::ProfileGpdWriter writer{model, f.intent_owner, f.recovery};
+  std::error_code error;
+  const auto original = model->CaptureOrigin(error);
+  REQUIRE(original);
+  REQUIRE_FALSE(error);
+
+  xam::ProfileGpdMutation command;
+  command.kind = xam::ProfileGpdMutationKind::kSetSettings;
+  command.title_id = kDashboardID;
+  command.request_id = model->AllocateRequestId(error);
+  REQUIRE_FALSE(error);
+  command.settings.emplace_back(xam::UserSettingId::XPROFILE_GAMERCARD_CRED,
+                                11);
+
+  std::future<xam::ProfileGpdTransactionAttempt> completion;
+  GpdReloadNamespaceHolder holder;
+  REQUIRE(holder.ready.wait_for(std::chrono::seconds(2)) ==
+          std::future_status::ready);
+  completion = std::async(std::launch::async, [&] {
+    return writer.Submit(command, original->stamp);
+  });
+  bool done = false;
+  const auto deadline = std::chrono::steady_clock::now() +
+                        std::chrono::seconds(2);
+  while (!done && std::chrono::steady_clock::now() < deadline) {
+    // Observe the name only. The intent reader would join the same storage
+    // guard and can refuse while the writer publishes the Done record.
+    for (const auto& entry :
+         std::filesystem::directory_iterator(f.intent_owner->root()->path())) {
+      if (entry.path().filename().string().starts_with("done-")) {
+        done = true;
+        break;
+      }
+    }
+    if (!done) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  REQUIRE(done);
+  CHECK(completion.wait_for(std::chrono::milliseconds(200)) ==
+        std::future_status::timeout);
+  const auto before_release = model->CaptureRead(error);
+  REQUIRE(before_release);
+  CHECK(before_release->origin.stamp.model_version ==
+        original->stamp.model_version);
+  holder.Release();
+  CHECK_FALSE(holder.watchdog_released.load());
+  const auto committed = completion.get();
+  REQUIRE_FALSE(committed.error);
+  REQUIRE(committed.state == xam::ProfileGpdTransactionAttempt::State::kCommitted);
+  CHECK(committed.storage.done_durable);
+  const auto actual = model->CaptureRead(error);
+  REQUIRE(actual);
+  CHECK(actual->origin.stamp.model_version == original->stamp.model_version + 1);
+  const auto* setting = actual->models->dashboard.GetSetting(
+      uint32_t(xam::UserSettingId::XPROFILE_GAMERCARD_CRED));
+  REQUIRE(setting);
+  CHECK(int32_t(setting->base_data.s32) == 11);
+}
+
 TEST_CASE(
     "Fresh GPD reload preserves model and cache across real namespace "
     "contention and retry",
@@ -1850,6 +1979,7 @@ TEST_CASE("A retained cold GPD plan is issued by one exact model even on the sam
 }
 TEST_CASE("A final namespace refusal releases every guard and returns the same unapplied GPD plan",
           "[profile_gpd_model][phase_progress][guard_drop]") {
+  const bool defer_namespace = GENERATE(false, true);
   ModelFixture f;std::error_code error;
   auto space=filesystem::HostStorageSpace::ForPath(f.storage->view()->path(),20ull<<30,error);
   REQUIRE(space);REQUIRE_FALSE(error);
@@ -1857,9 +1987,19 @@ TEST_CASE("A final namespace refusal releases every guard and returns the same u
   REQUIRE(model);
   auto prepared=model->PrepareLoaded(f.Loads(),error);REQUIRE(prepared);
   const auto* exact=prepared.get();const auto tokens=prepared->tokens();
-  auto cache=f.device->PrepareSnapshotCache(tokens,error);REQUIRE(cache);
+  std::shared_ptr<vfs::HostPathDevice::PreparedSnapshotCache> cache;
+  if (!defer_namespace) {
+    cache=f.device->PrepareSnapshotCache(tokens,error);
+    REQUIRE(cache);
+  }
   GpdReloadNamespaceHolder held;
   REQUIRE(held.ready.wait_for(std::chrono::seconds(2))==std::future_status::ready);
+  if (defer_namespace) {
+    cache=f.device->PrepareSnapshotCache(tokens,error,
+        vfs::HostPathDevice::SnapshotCachePreparation::kDeferNamespace);
+    REQUIRE(cache);
+    REQUIRE_FALSE(error);
+  }
   auto checked=f.storage->view()->ValidateSnapshotBatch(tokens,error);REQUIRE(checked);
   std::shared_ptr<const filesystem::HostStorageSnapshotBatch> batch(std::move(checked));
   auto guard=model->TryCommitPreserving(prepared,batch,error);REQUIRE(guard);

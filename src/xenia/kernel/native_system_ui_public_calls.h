@@ -27,13 +27,18 @@ enum class NativeSystemUiPublicCall : uint16_t {
   kInputGetKeystrokeHud = 0x199,
   kInputGetKeystrokeHudEx = 0x19D,
   kEnableSystemAppInput = 0x196,
+  kProfileSync = 0x21F,
+  kProfileCreate = 0x230,
+  kProfileCreationStatus = 0x234,
   kIsUiActive = 0x2EC,
   kShowGuide = 0x304,
   kShowSignin = 0x2BC,
   kShowSigninWithUser = 0x2BE,
   kShowKeyboard = 0x2C1,
+  kShowGamerCard = 0x2C4,
   kShowMessageBox = 0x2CA,
   kShowDeviceSelector = 0x2CB,
+  kShowEditProfile = 0x3BC,
   kNotifyPosition = 0x28C,
   kNotifyDelay = 0x28D,
   kNotifyQueue = 0x290,
@@ -45,14 +50,20 @@ enum class NativeSystemUiPublicCall : uint16_t {
   kAvatarGetManifestLocalUser = 0x5DE,
   kAvatarGetAssetsResultSize = 0x5E0,
   kAvatarGetAssets = 0x5E1,
+  kAvatarGenerateMipMaps = 0x5E2,
   kAvatarSetManifest = 0x5E4,
   kAvatarLoadAnimation = 0x5E7,
   kAvatarGetMetadataRandom = 0x5EB,
   kAvatarGetMetadataSignedOutProfileCount = 0x5EE,
   kAvatarGetMetadataSignedOutProfile = 0x5EF,
   kAvatarManifestGetBodyType = 0x5F1,
+  kAvatarGetAssetIcon = 0x5F3,
+  kAvatarGetAssetBinary = 0x5F5,
+  kGetPackageExperienceMode = 0x646,
   kShowAvatarMiniCreator = 0x6A4,
   kLaunchAvatarEditor = 0x7DB,
+  kPngDecode = 0x835,
+  kPngEncodeEx = 0x836,
 };
 enum class NativeSystemPublicFamily {
   kUiInput,
@@ -63,7 +74,11 @@ enum class NativeSystemPublicFamily {
   kAvatarMiniCreator,
   kAvatarEditor,
   // Exact owned IO scope only; globally disabled like all non-UI families.
-  kManagedFormatIo
+  kManagedFormatIo,
+  kProfileCreation,
+  kProfileSync,
+  kPackageManager,
+  kImageCodec,
 };
 enum NativeSystemPublicPrerequisite : uint32_t {
   kOwnedSystemRuntime = 1u << 0,
@@ -106,6 +121,9 @@ std::span<const NativeSystemUiPublicCallProfile> NativeSystemUiPublicProfiles();
 bool NativeSystemPublicFamilyRouteEnabled(NativeSystemPublicFamily);
 bool NativeSystemUiPublicArgumentsValid(NativeSystemUiPublicCall,
                                         std::span<const uint64_t>);
+std::optional<uint32_t> NativePngEncodeInputBytes(uint32_t width,
+                                                 uint32_t height,
+                                                 uint32_t stride);
 // Metadata policy only, not a native/caller/profile/UI capability. Production
 // facts come exclusively from the private exact prebound invocation observer.
 struct NativeSigninCreationFacts {

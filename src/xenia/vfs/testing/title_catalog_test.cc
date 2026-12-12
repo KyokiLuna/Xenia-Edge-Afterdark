@@ -99,10 +99,11 @@ std::vector<uint8_t> SpaExecutable() {
 }
 
 std::vector<uint8_t> Package(uint32_t mask, uint32_t media = 10,
-                             bool has_spa = false) {
+                             bool has_spa = false, bool has_header_icon = true) {
   auto header = std::make_unique<vfs::XContentContainerHeader>();
   header->content_header.magic = vfs::XContentPackageType::kPirs;
   header->content_header.header_size = sizeof(*header);
+  header->content_header.licenses[0].licensee_id = UINT64_MAX;
   header->content_header.licenses[0].license_bits = mask;
   auto &metadata = header->content_metadata;
   metadata.volume_type = vfs::XContentVolumeType::kStfs;
@@ -117,9 +118,11 @@ std::vector<uint8_t> Package(uint32_t mask, uint32_t media = 10,
   const uint8_t png[] = {137, 80, 78, 71, 13, 10, 26, 10, 0,  0,   0,
                          13,  73, 72, 68, 82, 0,  0,  0,  1,  0,   0,
                          0,   1,  8,  6,  0,  0,  0,  31, 21, 196, 137};
-  metadata.title_thumbnail_size = sizeof(png);
-  std::memcpy(metadata.title_thumbnail, png, sizeof(png));
-  metadata.title_thumbnail[sizeof(png) - 1] = uint8_t(media);
+  if (has_header_icon) {
+    metadata.title_thumbnail_size = sizeof(png);
+    std::memcpy(metadata.title_thumbnail, png, sizeof(png));
+    metadata.title_thumbnail[sizeof(png) - 1] = uint8_t(media);
+  }
   auto &volume = metadata.volume_descriptor.stfs;
   volume.descriptor_length = sizeof(volume);
   volume.flags.bits.read_only_format = 1;
@@ -234,6 +237,73 @@ TEST_CASE("Physical metadata cache survives restart without mixing variants",
   REQUIRE(foreign.presentation.kind == vfs::TitleSemanticKind::kUnknown);
 }
 
+TEST_CASE("Catalog entitlements grant only unconditional package license bits",
+          "[title-catalog][entitlement]") {
+  CatalogScratch scratch;
+  const auto cache = scratch.root / "cache";
+  const auto restricted = scratch.root / "profile-licensed";
+  const auto unrestricted = scratch.root / "wildcard-licensed";
+  const auto demo = scratch.root / "standalone-demo";
+
+  auto restricted_bytes = Package(1, 10);
+  auto* restricted_header =
+      reinterpret_cast<vfs::XContentContainerHeader*>(restricted_bytes.data());
+  restricted_header->content_header.licenses[0].licensee_id = 0x0009000000000001ull;
+  Write(restricted, restricted_bytes);
+
+  auto wildcard_bytes = Package(1, 20);
+  auto* wildcard_header =
+      reinterpret_cast<vfs::XContentContainerHeader*>(wildcard_bytes.data());
+  auto& limited = wildcard_header->content_header.licenses[1];
+  limited.licensee_id = 0x0009000000000001ull;
+  limited.license_bits = 4;
+  Write(unrestricted, wildcard_bytes);
+
+  auto demo_bytes = Package(1, 30);
+  auto* demo_header =
+      reinterpret_cast<vfs::XContentContainerHeader*>(demo_bytes.data());
+  demo_header->content_metadata.content_type = XContentType::kGameDemo;
+  Write(demo, demo_bytes);
+  auto entry = Entry(restricted, unrestricted);
+  const auto a = ReadCachedPhysicalTitle(cache, restricted);
+  const auto b = ReadCachedPhysicalTitle(cache, unrestricted);
+  const auto c = ReadCachedPhysicalTitle(cache, demo);
+  REQUIRE(a);
+  REQUIRE(b);
+  REQUIRE(c);
+  REQUIRE(a->info.package_license_mask == 1);
+  REQUIRE(a->info.unrestricted_package_license_mask == 0);
+  REQUIRE(b->info.package_license_mask == 5);
+  REQUIRE(b->info.unrestricted_package_license_mask == 1);
+
+  auto limited_title = ResolveCatalogVariant(entry, entry.paths[0], &*a, 0);
+  REQUIRE(limited_title.presentation.entitlement == vfs::TitleEntitlement::kTrial);
+  REQUIRE(limited_title.presentation.effective_license_mask == 0);
+  limited_title = ResolveCatalogVariant(entry, entry.paths[0], &*a, 1);
+  REQUIRE(limited_title.presentation.entitlement == vfs::TitleEntitlement::kFull);
+  REQUIRE(limited_title.presentation.effective_license_mask == 1);
+
+  const auto wildcard_title = ResolveCatalogVariant(entry, entry.paths[1], &*b, 0);
+  REQUIRE(wildcard_title.presentation.entitlement == vfs::TitleEntitlement::kFull);
+  REQUIRE(wildcard_title.presentation.effective_license_mask == 1);
+  const auto non_purchase = ResolveCatalogVariant(entry, entry.paths[0], &*a, 4);
+  REQUIRE(non_purchase.presentation.entitlement == vfs::TitleEntitlement::kTrial);
+  REQUIRE(non_purchase.presentation.effective_license_mask == 4);
+
+  const auto demo_entry = Entry(demo, restricted);
+  const auto physical_demo = ResolveCatalogVariant(demo_entry, demo_entry.paths[0], &*c, 1);
+  REQUIRE(physical_demo.content_type == XContentType::kGameDemo);
+  REQUIRE(physical_demo.presentation.entitlement == vfs::TitleEntitlement::kTrial);
+  const auto restored = ReadCachedPhysicalTitle(cache, unrestricted);
+  REQUIRE(restored);
+  REQUIRE(restored->from_cache);
+  REQUIRE(restored->info.package_license_mask == 5);
+  REQUIRE(restored->info.unrestricted_package_license_mask == 1);
+  REQUIRE(xe::filesystem::ReadAllBytes(restricted) == restricted_bytes);
+  REQUIRE(xe::filesystem::ReadAllBytes(unrestricted) == wildcard_bytes);
+  REQUIRE(xe::filesystem::ReadAllBytes(demo) == demo_bytes);
+}
+
 TEST_CASE("Persistent variant art preserves distinct package and SPA images",
           "[title-catalog]") {
   CatalogScratch scratch;
@@ -258,6 +328,59 @@ TEST_CASE("Persistent variant art preserves distinct package and SPA images",
   REQUIRE(variant.presentation.kind == vfs::TitleSemanticKind::kApplication);
   REQUIRE(variant.presentation.entitlement == vfs::TitleEntitlement::kUnknown);
   REQUIRE(variant.native_category == 17); // Raw field, not derived from SPA5.
+}
+
+TEST_CASE("Only the container reader supplies a native category",
+          "[title-catalog][embedded_artwork]") {
+  CatalogScratch scratch;
+  const auto executable = scratch.root / "default.xex";
+  const auto installed_disc = scratch.root / "installed-disc";
+  Write(executable, SpaExecutable());
+  auto payload = Package(1);
+  auto& metadata = reinterpret_cast<vfs::XContentContainerHeader*>(payload.data())
+                       ->content_metadata;
+  metadata.volume_type = vfs::XContentVolumeType::kSvod;
+  metadata.content_type = XContentType::kXbox360Title;
+  metadata.category = 0;
+  Write(installed_disc, payload);
+  const auto disc = ReadGameFileInfo(installed_disc, false);
+  const auto loose = ReadGameFileInfo(executable, false);
+  REQUIRE(disc);
+  REQUIRE(loose);
+  CHECK(disc->content_type == loose->content_type);
+  CHECK(loose->content_type == XContentType::kXbox360Title);
+  CHECK(disc->native_category == 0);
+  CHECK_FALSE(loose->native_category);
+}
+
+TEST_CASE("A title icon from embedded SPA remains bound to its physical variant",
+          "[title-catalog][embedded_artwork]") {
+  CatalogScratch scratch;
+  const auto path = scratch.root / "without-header-thumbnail";
+  const auto other = scratch.root / "other-release";
+  const auto cache = scratch.root / "cache";
+  Write(path, Package(1, 10, true, false));
+  Write(other, Package(1, 20));
+  const auto first = ReadCachedPhysicalTitle(cache, path);
+  REQUIRE(first);
+  REQUIRE(first->embedded_artwork);
+  REQUIRE(first->info.title_resources);
+  CHECK(*first->embedded_artwork == first->info.title_resources->icon_png);
+  const auto resumed = ReadCachedPhysicalTitle(cache, path);
+  REQUIRE(resumed);
+  REQUIRE(resumed->from_cache);
+  REQUIRE(resumed->embedded_artwork);
+  CHECK(*resumed->embedded_artwork == *first->embedded_artwork);
+  const auto entry = Entry(path, other);
+  const auto selected = ResolveCatalogVariant(
+      entry, LibraryPath{path, true}, &*resumed, 0);
+  REQUIRE(selected.embedded_artwork == resumed->embedded_artwork);
+  CHECK_FALSE(ResolveCatalogVariant(entry, LibraryPath{other, true}, &*resumed,
+                                    0).embedded_artwork);
+  REQUIRE_FALSE(resumed->icon_path.empty());
+  std::ofstream(resumed->icon_path) << "replacement";
+  CHECK(*selected.embedded_artwork == *first->embedded_artwork);
+  CHECK(xe::filesystem::ReadAllBytes(path) == Package(1, 10, true, false));
 }
 
 TEST_CASE("Corrupt or displaced persistent metadata is a cache miss",

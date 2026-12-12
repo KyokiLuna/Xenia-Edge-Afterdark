@@ -12,6 +12,7 @@
 #include "xenia/xbox.h"
 namespace xe {
 class Memory;
+namespace vfs { class FolderMountAdmission; }
 namespace kernel::xam { class ProfileSettingsReadBatch; }
 namespace kernel { class NativeMediaService; namespace test { class NativeMediaDeniedAliasTestAccess; } }
 namespace kernel { class NativeIdentityTilePublication; }
@@ -81,6 +82,8 @@ X_STATUS WriteGuestIoBuffers(Memory&, std::span<const GuestIoWrite>,
                              GuestIoNativeMediaFactoryScope&);
 X_STATUS WriteGuestIoBuffer(Memory&, uint32_t address,
                             std::span<const uint8_t>);
+X_STATUS WriteGuestIoBuffer(Memory&, uint32_t address,
+                            std::span<const uint8_t>, vfs::FolderMountAdmission&);
 // Store Information before Status and publish with a release fence, including
 // through read-watched physical aliases.
 X_STATUS WriteGuestIoStatus(Memory&, uint32_t address, X_STATUS status,

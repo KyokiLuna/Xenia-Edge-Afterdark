@@ -3,8 +3,10 @@
 #include <atomic>
 #include <cstdint>
 #include <chrono>
+#include <condition_variable>
 #include <optional>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -191,6 +193,42 @@ class NativeIdentityHookRundown final {
   static constexpr uint64_t kParkOne = uint64_t{1} << kParkShift;
   static constexpr uint64_t kSealed = uint64_t{1} << 63;
   std::atomic<uint64_t> word_{0};
+};
+
+// GetNext's two Object Manager calls can still be returning after the host
+// joins Bootstrap. Only the end of the actual HLE frame releases its count.
+// The stop waiter and the count share a word so the last return cannot miss
+// a concurrently arming waiter. Normal calls need no wait lock.
+class NativeListenerObjectRundown final {
+ public:
+  void Enter() noexcept { word_.fetch_add(1, std::memory_order_acq_rel); }
+
+  void Leave() noexcept {
+    if (word_.fetch_sub(1, std::memory_order_acq_rel) == (kWaiting | 1)) {
+      std::lock_guard lock(wait_mutex_);
+      returned_.notify_one();
+    }
+  }
+
+  bool active() const noexcept {
+    return (word_.load(std::memory_order_acquire) & ~kWaiting) != 0;
+  }
+
+  // Used only by the serialized external stop coordinator, with providers
+  // and guest workers still live and no identity or guest lock held.
+  bool WaitUntil(std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock lock(wait_mutex_);
+    word_.fetch_or(kWaiting, std::memory_order_acq_rel);
+    const bool idle = returned_.wait_until(lock, deadline, [this] { return !active(); });
+    word_.fetch_and(~kWaiting, std::memory_order_acq_rel);
+    return idle;
+  }
+
+ private:
+  static constexpr uint64_t kWaiting = uint64_t{1} << 63;
+  std::atomic<uint64_t> word_{0};
+  std::mutex wait_mutex_;
+  std::condition_variable returned_;
 };
 }  // namespace identity_detail
 } // namespace xe::kernel

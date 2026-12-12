@@ -43,6 +43,18 @@ namespace xe {
 namespace hid {
 namespace sdl {
 
+namespace {
+// SDL publishes joystick events while holding this lock. Take the same lock
+// when reading the driver's event-owned snapshots or borrowing a gamepad.
+class ScopedJoystickLock {
+ public:
+  ScopedJoystickLock() { SDL_LockJoysticks(); }
+  ~ScopedJoystickLock() { SDL_UnlockJoysticks(); }
+  ScopedJoystickLock(const ScopedJoystickLock&) = delete;
+  ScopedJoystickLock& operator=(const ScopedJoystickLock&) = delete;
+};
+}  // namespace
+
 #if XE_PLATFORM_WIN32
 namespace {
 struct XInputApi {
@@ -181,30 +193,26 @@ void SDLInputDriver::SDLEventThread(std::promise<X_STATUS> init_result) {
 
   // With an event watch we will always get notified, even if the event queue
   // is full, which can happen if another subsystem does not clear its events.
-  SDL_AddEventWatch(
-      [](void* userdata, SDL_Event* event) -> bool {
-        if (!userdata || !event) {
-          assert_always();
-          return false;
-        }
-
-        const auto type = event->type;
-        if (type < SDL_EVENT_JOYSTICK_AXIS_MOTION ||
-            type >= SDL_EVENT_FINGER_DOWN) {
-          return false;
-        }
-
-        // If another part of xenia uses another SDL subsystem that generates
-        // events, this may seem like a bad idea. They will however not
-        // subscribe to controller events so we get away with that.
-        const auto driver = static_cast<SDLInputDriver*>(userdata);
-        driver->HandleEvent(*event);
-
-        return false;
-      },
-      this);
+  const SDL_EventFilter watch = [](void* userdata, SDL_Event* event) -> bool {
+    if (!userdata || !event) {
+      assert_always();
+      return false;
+    }
+    if (event->type >= SDL_EVENT_JOYSTICK_AXIS_MOTION &&
+        event->type < SDL_EVENT_FINGER_DOWN) {
+      static_cast<SDLInputDriver*>(userdata)->HandleEvent(*event);
+    }
+    return false;
+  };
+  if (!SDL_AddEventWatch(watch, this)) {
+    SDL_QuitSubSystem(SDL_INIT_EVENTS);
+    sdl_events_initialized_ = false;
+    init_result.set_value(X_STATUS_UNSUCCESSFUL);
+    return;
+  }
 
   if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
+    SDL_RemoveEventWatch(watch, this);
     SDL_QuitSubSystem(SDL_INIT_EVENTS);
     sdl_events_initialized_ = false;
     init_result.set_value(X_STATUS_UNSUCCESSFUL);
@@ -221,11 +229,16 @@ void SDLInputDriver::SDLEventThread(std::promise<X_STATUS> init_result) {
     xe::threading::Sleep(std::chrono::milliseconds(8));
   }
 
-  // Tear down on the same thread that initialized SDL.
-  for (size_t i = 0; i < controllers_.size(); i++) {
-    if (controllers_.at(i).sdl) {
-      SDL_CloseGamepad(controllers_.at(i).sdl);
-      controllers_.at(i) = {};
+  // Remove the watcher before releasing gamepads. The shared event subsystem
+  // may still be initialized by another SDL owner after this driver exits.
+  SDL_RemoveEventWatch(watch, this);
+  {
+    const ScopedJoystickLock lock;
+    for (auto& controller : controllers_) {
+      if (controller.sdl) {
+        SDL_CloseGamepad(controller.sdl);
+        controller = {};
+      }
     }
   }
   SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
@@ -287,6 +300,7 @@ void SDLInputDriver::LoadMappingsFromMemory(std::string_view data) {
     return;
   }
 
+  const ScopedJoystickLock lock;
   for (uint32_t i = 0; i < HID_SDL_USER_COUNT; i++) {
     auto controller = GetControllerState(i);
 
@@ -306,6 +320,7 @@ X_RESULT SDLInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
     return X_ERROR_BAD_ARGUMENTS;
   }
 
+  const ScopedJoystickLock lock;
   auto controller = GetControllerState(user_index);
   if (!controller) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
@@ -327,6 +342,7 @@ X_RESULT SDLInputDriver::GetState(uint32_t user_index,
     return X_ERROR_BAD_ARGUMENTS;
   }
 
+  const ScopedJoystickLock lock;
   auto controller = GetControllerState(user_index);
   if (!controller) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
@@ -352,6 +368,7 @@ X_RESULT SDLInputDriver::SetState(uint32_t user_index,
     return X_ERROR_BAD_ARGUMENTS;
   }
 
+  const ScopedJoystickLock lock;
   auto controller = GetControllerState(user_index);
   if (!controller) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
@@ -422,6 +439,7 @@ X_RESULT SDLInputDriver::GetKeystroke(uint32_t users, uint32_t flags,
       ui::VirtualKey::kXInputPadRThumbDownLeft,
   };
 
+  const ScopedJoystickLock lock;
   for (uint32_t user_index = (user_any ? 0 : users);
        user_index < (user_any ? HID_SDL_USER_COUNT : users + 1); user_index++) {
     auto controller = GetControllerState(user_index);
@@ -639,8 +657,8 @@ static uint8_t SdlTypeToXInputSubType(SDL_JoystickType t, const char* name) {
 }
 
 void SDLInputDriver::HandleEvent(const SDL_Event& event) {
-  // This callback will likely run on the thread that posts the event, which
-  // may be a dedicated thread SDL has created for the joystick subsystem.
+  // SDL's device and state producers invoke this under the joystick lock.
+  // Do not acquire it from the event watcher or invert SDL's lock order.
 
   // Event queue should never be (this) full
   assert(SDL_PeepEvents(nullptr, 0, SDL_PEEKEVENT, SDL_EVENT_FIRST,
@@ -998,6 +1016,7 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
 }
 
 std::vector<InputDeviceInfo> SDLInputDriver::EnumerateDevices() {
+  const ScopedJoystickLock lock;
   std::vector<InputDeviceInfo> out;
   for (size_t i = 0; i < controllers_.size(); ++i) {
     auto* sdl = controllers_.at(i).sdl;
@@ -1026,6 +1045,7 @@ std::vector<InputDeviceInfo> SDLInputDriver::EnumerateDevices() {
 }
 
 void SDLInputDriver::SetNativeMode(uint8_t driver_slot, bool enabled) {
+  const ScopedJoystickLock lock;
   if (driver_slot >= controllers_.size()) {
     return;
   }

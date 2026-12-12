@@ -11,10 +11,19 @@
 #define XENIA_VFS_DEVICES_HOST_PATH_DEVICE_H_
 
 #include <filesystem>
+#include <set>
 #include <string>
 #include <vector>
 #include "xenia/vfs/device.h"
+#include "xenia/vfs/file.h"
 #include "xenia/base/host_storage.h"
+
+namespace xe::kernel {class NativeProfileSavePublication;}
+namespace xe::kernel::xam {
+class ContentManager;
+class FreshProfileConEpoch;
+class NativeFolderContent;
+}
 
 namespace xe {
 namespace vfs {
@@ -24,19 +33,44 @@ namespace vfs {
 inline constexpr char kPackageThumbnailFileName[] = "__thumbnail.png";
 
 class HostPathEntry;
+class HostPathFile;
+class StfsCanonicalMetadataView;
+class StfsCanonicalMetadataTestAccess;
+enum class FileAction;
+enum class FileDisposition;
 
 class HostPathDevice : public Device {
  public:
+  class AvatarCacheWorkspace {
+   public:
+    virtual ~AvatarCacheWorkspace() = default;
+    virtual X_STATUS Open(const std::shared_ptr<HostPathDevice>&,
+        const std::filesystem::path&, FileDisposition, uint32_t access,
+        bool directory, bool non_directory, File**, FileAction*) = 0;
+    virtual void Cancel() noexcept = 0;
+    virtual bool AcceptsSuccessor(const StfsCanonicalMetadataView&) const noexcept = 0;
+  };
   class PreparedSnapshotCache;
   class SnapshotCacheCommit;
   enum class SnapshotCacheRefusal : uint8_t {
     kNone,kNamespaceBusy,kCapacityChanged,kActiveEntry
   };
-  // Flat managed leaves only. Allocation/capacity preparation precedes storage
-  // currentness admission; no file is created or opened through these APIs.
+  enum class SnapshotCachePreparation {
+    kTryNamespace,
+    kWaitForNamespace,
+    kDeferNamespace,
+  };
+  // Flat managed leaves only. Detached entries are staged before storage
+  // currentness admission. Neither method creates or opens a host file.
   std::shared_ptr<PreparedSnapshotCache> PrepareSnapshotCache(
       std::vector<std::shared_ptr<const filesystem::HostStorageSnapshotToken>>,
       std::error_code&);
+  // Waiting preparation requires a caller with no filesystem or model guard.
+  // Deferred preparation stages only detached entries. It reserves any
+  // needed child capacity at the real cache join before Apply.
+  std::shared_ptr<PreparedSnapshotCache> PrepareSnapshotCache(
+      std::vector<std::shared_ptr<const filesystem::HostStorageSnapshotToken>>,
+      std::error_code&, SnapshotCachePreparation);
   // Holds GCRC only after a nonwaiting acquisition. No filesystem/provider IO.
   // The genuine common batch remains owned through cache/model publication.
   std::unique_ptr<SnapshotCacheCommit> TryCommitSnapshotCache(
@@ -85,6 +119,10 @@ class HostPathDevice : public Device {
   bool supports_concurrent_io() const override { return true; }
 
   bool queues_all_requests() const override { return name_ == "STFS"; }
+  // Immutable mount kind, issued only by the real pre-mount Header owner.
+  // Ordinary path mutations/mappings cannot alter an authenticated epoch.
+  bool canonical_metadata_mount() const noexcept { return canonical_mount_; }
+  bool UsesCanonicalView(const StfsCanonicalMetadataView&) const;
 
   const std::string& name() const override { return name_; }
   uint32_t attributes() const override { return 0; }
@@ -101,7 +139,53 @@ class HostPathDevice : public Device {
   std::filesystem::path host_path() const { return host_path_; }
 
  private:
+  friend class HostPathFile;
+  friend class VirtualFileSystem;
+  friend class xe::kernel::xam::ContentManager;
+  friend class xe::kernel::xam::FreshProfileConEpoch;
+  friend class xe::kernel::xam::NativeFolderContent;
+  friend class xe::kernel::NativeProfileSavePublication;
+  friend class StfsCanonicalMetadataTestAccess;
+  class PreparedCanonicalMetadata;
+  bool InstallCanonicalMetadataForMount(std::shared_ptr<const StfsCanonicalMetadataView>);
+  bool InstallAvatarCacheWorkspace(std::shared_ptr<AvatarCacheWorkspace>);
+  bool CanPublishAvatarCacheWorkspace() const noexcept;
+  bool CanAttachAvatarCacheWorkspace(const StfsCanonicalMetadataView&) const noexcept;
+  void PublishAvatarCacheWorkspace(std::shared_ptr<AvatarCacheWorkspace>) noexcept;
+  std::shared_ptr<AvatarCacheWorkspace> WorkingAvatarCache(std::string_view relative) const;
+  X_STATUS PublishAvatarCacheEntry(const AvatarCacheWorkspace&,
+      const std::filesystem::path&, const File::Information&, HostPathEntry** retained = nullptr);
+  X_STATUS WithdrawAvatarCacheFile(const AvatarCacheWorkspace&, const std::filesystem::path&);
+  std::shared_ptr<PreparedCanonicalMetadata> PrepareCanonicalMetadata(
+      std::shared_ptr<const StfsCanonicalMetadataView>, std::error_code&,
+      bool* namespace_contended = nullptr);
+  std::shared_ptr<PreparedCanonicalMetadata> PrepareCanonicalMetadataChange(
+      std::shared_ptr<const StfsCanonicalMetadataView>, std::error_code&,
+      bool* namespace_contended, const AvatarCacheWorkspace* aborting);
+  std::error_code RestoreAvatarCacheNamespace(const AvatarCacheWorkspace&);
+  bool PopulateCanonicalEntries();
+  // Committed namespace lookup under the existing VFS lock. Alias validation
+  // does not repeat file-open logging or touch the host filesystem.
+  HostPathEntry* ResolveCanonicalEntry(std::string_view relative) const;
+  bool CanonicalInformation(const std::filesystem::path&,File::Information&,std::error_code&) const;
+  std::unique_ptr<Entry> ReleaseClosedCanonicalTree(HostPathEntry&);
+  struct CanonicalNamespace {
+    std::shared_ptr<const StfsCanonicalMetadataView> view;
+    // The last actual reader close releases each detached tree.
+    std::vector<std::unique_ptr<Entry>> retired;
+    std::shared_ptr<AvatarCacheWorkspace> avatar_cache;
+    std::set<std::filesystem::path> avatar_cache_withdrawn;
+  };
+  // Only canonical mounts allocate this state. Changes hold the namespace lock.
+  std::shared_ptr<CanonicalNamespace> canonical_namespace_;
+  bool canonical_mount_=false;
   void ApplySnapshotCache(SnapshotCacheCommit&) noexcept;
+  // Called after the Content owner's durable create and under its package
+  // claim. Prepare only that path, then join it to the current mount in place.
+  X_STATUS PublishCreatedPackage(const std::filesystem::path& relative,
+      const std::shared_ptr<ManagedFileService>& raw_policy);
+  std::unique_ptr<HostPathEntry> PopulateChild(HostPathEntry& parent,
+      const filesystem::FileInfo& info, bool& descend);
   void PopulateEntry(HostPathEntry* parent_entry);
   // Canonical paths on the recursion stack, so a directory symlink cycle ends.
   void PopulateEntry(HostPathEntry* parent_entry,
@@ -118,6 +202,40 @@ class HostPathDevice : public Device {
   bool snapshot_reservation_ = false;
 };
 
+// One actual device/tree successor. Preparation owns all allocations; TryLock
+// acquires only the existing GCRC without waiting. Apply changes pointers and
+// preallocated entries only, after the whole Header/PIS/model commit qualifies.
+class HostPathDevice::PreparedCanonicalMetadata final {
+ public:
+  ~PreparedCanonicalMetadata();
+  // Report only contention on the namespace lock. Live Entry or workspace
+  // conflicts can also return Busy and do not invite a namespace handoff.
+  bool TryLock(std::error_code&, bool* namespace_contended = nullptr);
+  void Apply() noexcept;
+  void ReleaseLocksAfterApply() noexcept;
+ private:
+  friend class HostPathDevice;
+  struct Row {
+    std::filesystem::path relative;
+    File::Information information{};
+    std::unique_ptr<HostPathEntry> candidate;
+    HostPathEntry *entry=nullptr,*parent=nullptr;
+    bool added=false;
+  };
+  std::shared_ptr<HostPathDevice> device_;
+  std::shared_ptr<const StfsCanonicalMetadataView> expected_,next_,old_;
+  std::shared_ptr<AvatarCacheWorkspace> previous_cache_;
+  std::shared_ptr<AvatarCacheWorkspace> aborting_cache_;
+  std::set<std::filesystem::path> previous_cache_withdrawn_;
+  std::vector<Row> rows_;
+  std::vector<std::pair<HostPathEntry*,size_t>> additions_;
+  std::vector<HostPathEntry*> removals_;
+  std::vector<std::unique_ptr<Entry>> discarded_;
+  HostPathEntry* root_=nullptr;
+  xe::global_unique_lock_type namespace_lock_;
+  bool applied_=false,released_=false;
+};
+
 class HostPathDevice::PreparedSnapshotCache final {
  public:
   ~PreparedSnapshotCache();
@@ -131,6 +249,7 @@ class HostPathDevice::PreparedSnapshotCache final {
   };
   std::shared_ptr<HostPathDevice> device;
   std::vector<Row> rows;
+  bool deferred_namespace = false;
   bool consumed = false;
 };
 class HostPathDevice::SnapshotCacheCommit final {

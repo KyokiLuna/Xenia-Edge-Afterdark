@@ -14,6 +14,7 @@
 #include "xenia/kernel/util/guest_io_buffer.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/profile_manager.h"
+#include "xenia/kernel/native_profile_creation_worker.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xam/xam_state.h"
 
@@ -91,6 +92,13 @@ dword_result_t XamProfileCreate_entry(
       !util::GuestIoRangeValid(memory, device, 4, false)) {
     return observed_return(Observation::Reason::kApiBuffers,X_E_INVALIDARG);
   }
+  const std::array<uint64_t, 8> args{
+      uint32_t(flags), device, uint64_t(xuid), account.guest_address(),
+      payment_info.guest_address(), user_token.guest_address(),
+      owner_token.guest_address(), output};
+  if (const auto native = NativeProfileCreationWorker::TryCreate(kernel, args)) {
+    return observed_return(Observation::Reason::kApiDelegated, *native);
+  }
   // Retail17559 r4 points to a mutable device DWORD. Copy the complete input
   // packet without borrowing any caller pointer across provider work.
   std::array<uint8_t, 0xAC0> bytes{};
@@ -130,6 +138,10 @@ DECLARE_XAM_EXPORT1(XamProfileClose, kNone, kStub);
 
 dword_result_t XamProfileGetCreationStatus_entry(
     pointer_t<X_PROFILE_CREATION_INFO> profile_info, lpqword_t offline_xuid) {
+  if (const auto native = NativeProfileCreationWorker::TryConsume(
+          kernel_state(), profile_info.guest_address(), offline_xuid.guest_address())) {
+    return *native;
+  }
   return kernel_state()->xam_state()->profile_manager()->
       ConsumeProfileCreationResult(profile_info.guest_address(),
                                     offline_xuid.guest_address());

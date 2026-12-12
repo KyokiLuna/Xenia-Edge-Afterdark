@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <unordered_map>
@@ -185,6 +186,11 @@ class VirtualFileSystem {
   X_STATUS RegisterDeviceSymbolicLink(std::string_view path,
       std::string_view target, const std::shared_ptr<Device>& expected,
       std::shared_ptr<const SymbolicLinkToken>& issued);
+  // ObCreateSymbolicLink can target a directory inside an authenticated STFS
+  // mount. Follow only that directory's identity through committed updates.
+  // An empty result leaves ordinary aliases with their existing policy.
+  std::optional<X_STATUS> RegisterCanonicalDirectorySymbolicLink(
+      std::string_view path, std::string_view target);
   bool UnregisterSymbolicLink(const SymbolicLinkToken& expected);
   bool RegisterSymbolicLink(const std::string_view path,
                             const std::string_view target);
@@ -203,9 +209,10 @@ class VirtualFileSystem {
   Entry* CreatePath(const std::string_view path, uint32_t attributes);
   // Moves |entry| to |target_path|, which can be on a device mounted below the
   // one a link in it names.
-  X_STATUS RenameEntry(Entry* entry, const std::string_view target_path,
-                       bool replace_existing,
-      std::shared_ptr<const filesystem::HostStorageFileLease> permitted = {});
+  X_STATUS RenameEntry(
+      Entry *entry, const std::string_view target_path, bool replace_existing,
+      std::shared_ptr<const filesystem::HostStorageFileLease> permitted = {},
+      bool *mutation_entered = nullptr);
   bool DeletePath(const std::string_view path);
 
   X_STATUS OpenFile(Entry* root_entry, const std::string_view path,
@@ -254,13 +261,16 @@ class VirtualFileSystem {
     std::weak_ptr<Device> device;
     const Device* expected_device = nullptr;
     std::shared_ptr<const uint8_t> identity;
+    std::shared_ptr<const Entry::CheckpointCoordinate> canonical_directory;
   };
+  // Caller holds the namespace lock and has already translated aliases.
+  const std::shared_ptr<Device>* MountedPathDevice(std::string_view path) const;
   bool SymbolicLinkCurrent(const SymbolicLink&) const;
   bool SymbolicLinkAllowsPath(const SymbolicLink&, std::string_view) const;
   std::unordered_map<std::string, SymbolicLink> symlinks_;
 
-  // The root of the device mounted at exactly |path|, null when none is.
-  Entry* ResolveMountRoot(const std::string_view path);
+  Entry* ResolveTranslatedPath(std::string_view path,
+                               std::string_view requested_path);
 };
 
 }  // namespace vfs

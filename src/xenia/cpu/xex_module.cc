@@ -1277,6 +1277,15 @@ bool XexModule::BindGuestExportToHost(uint16_t ordinal,
                                       std::string_view host_library,
                                       uint16_t host_ordinal, uint32_t full_size,
                                       std::string_view full_sha256) {
+  return BindGuestExportToHost(ordinal, host_library, host_ordinal, full_size,
+                               full_sha256, false);
+}
+
+bool XexModule::BindGuestExportToHost(uint16_t ordinal,
+                                      std::string_view host_library,
+                                      uint16_t host_ordinal, uint32_t full_size,
+                                      std::string_view full_sha256,
+                                      bool preserve_guest_body) {
   if (!loaded_ || full_sha256.size() != 64) {
     return false;
   }
@@ -1293,7 +1302,9 @@ bool XexModule::BindGuestExportToHost(uint16_t ordinal,
       address, full_size, full_sha256,
       reinterpret_cast<GuestFunction::ExternHandler>(
           target->function_data.trampoline),
-      target, target->name, EntryWitness::kExportFullExtent);
+      target, target->name,
+      preserve_guest_body ? EntryWitness::kExportWithGuestBody
+                          : EntryWitness::kExportFullExtent);
 }
 
 bool XexModule::BindGuestFunctionToHost(uint32_t address, uint32_t size,
@@ -1337,7 +1348,8 @@ const uint8_t* XexModule::TranslateCode(uint32_t address) const {
   if (it != guest_host_bridges_.begin()) {
     --it;
     const uint32_t offset = address - it->first;
-    if (offset < it->second.translation.size()) {
+    if (!it->second.preserve_guest_body &&
+        offset < it->second.translation.size()) {
       return it->second.translation.data() + offset;
     }
   }
@@ -1709,9 +1721,12 @@ bool XexModule::InstallGuestFunctionBridge(
     return false;
   }
   auto* guest = static_cast<GuestFunction*>(function);
+  const bool preserve_guest_body =
+      entry_witness == EntryWitness::kExportWithGuestBody;
   try {
     guest->set_name(host_name);
     GuestHostBridge bridge{size, {}};
+    bridge.preserve_guest_body = preserve_guest_body;
     if (require_task_registration) {
       bridge.dependencies[0] = {task_registration->registration_address,
                                 task_registration->registration_size};
@@ -1725,9 +1740,11 @@ bool XexModule::InstallGuestFunctionBridge(
     guest->set_status(Symbol::Status::kFailed);
     throw;
   }
-  // The function end is the inclusive final synthetic instruction.
-  guest->set_end_address(address + 4);
+  guest->set_end_address(address + (preserve_guest_body ? size - 4 : 4));
   guest->SetupExtern(handler, export_data);
+  if (preserve_guest_body) {
+    guest->set_behavior(Function::Behavior::kExternWithGuestBody);
+  }
   guest->set_status(Symbol::Status::kDeclared);
   XELOGI("Guest function bridge: {} address={:08X} original_size={} -> {}",
          name_, address, size, host_name);

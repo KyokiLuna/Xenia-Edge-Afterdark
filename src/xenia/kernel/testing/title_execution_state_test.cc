@@ -100,6 +100,50 @@ TEST_CASE("Stopping revokes title access before teardown completes",
   CHECK(state.BeginStopping(generation) == 0);
 }
 
+TEST_CASE("Own-title license follows the prepared generation and its retirement",
+          "[title][lifecycle][entitlement]") {
+  State state;
+  const auto first = state.BeginPreparing();
+  const State::Content download{XDeploymentType::kDownload, 1, 0};
+  REQUIRE(state.SetPreparedIdentity(first, kTitle, kModule, kThread, download));
+  CHECK_FALSE(state.ContentLicenseMask(first));
+  CHECK_FALSE(state.UpdateContentLicenseConfiguration(first, 4));
+  CHECK_FALSE(state.SetPreparedIdentity(
+      first, kTitle, kModule, kThread, State::Content{XDeploymentType::kDownload, 0, 0}));
+  REQUIRE(state.MarkRunning(first, kModule, kThread));
+  CHECK(state.ContentLicenseMask(first) == 1);
+  REQUIRE(state.UpdateContentLicenseConfiguration(first, 4));
+  CHECK(state.ContentLicenseMask(first) == 5);
+  REQUIRE(state.UpdateContentLicenseConfiguration(first, 0));
+  CHECK(state.ContentLicenseMask(first) == 1);
+  REQUIRE(state.BeginStopping(first) == first);
+  CHECK_FALSE(state.ContentLicenseMask(first));
+  CHECK_FALSE(state.UpdateContentLicenseConfiguration(first, 1));
+  REQUIRE(state.CompleteStop(first));
+
+  const auto aborted = state.BeginPreparing();
+  REQUIRE(state.SetPreparedIdentity(aborted, kTitle, kModule, kThread, download));
+  REQUIRE(state.CancelPreparing(aborted));
+  CHECK_FALSE(state.ContentLicenseMask(aborted));
+
+  const auto second = state.BeginPreparing();
+  const State::Content optical{XDeploymentType::kOpticalDisc, 0, 0};
+  REQUIRE(state.SetPreparedIdentity(second, kTitle + 1, kModule, kThread, optical));
+  REQUIRE(state.MarkRunning(second, kModule, kThread));
+  CHECK(state.ContentLicenseMask(second) == 0);
+  CHECK_FALSE(state.ContentLicenseMask(first));
+  CHECK_FALSE(state.UpdateContentLicenseConfiguration(first, 1));
+  REQUIRE(state.BeginStopping(second) == second);
+  REQUIRE(state.CompleteStop(second));
+
+  const auto unsupported = state.BeginPreparing();
+  REQUIRE(state.SetPreparedIdentity(
+      unsupported, kTitle, kModule, kThread,
+      State::Content{XDeploymentType::kOther, 0, 1}));
+  REQUIRE(state.MarkRunning(unsupported, kModule, kThread));
+  CHECK_FALSE(state.ContentLicenseMask(unsupported));
+}
+
 TEST_CASE("Failed preparation invalidates delayed startup and permits retry",
           "[title][lifecycle]") {
   State state;

@@ -8,7 +8,7 @@
  */
 #include "xenia/base/platform.h"
 
-#if !XE_PLATFORM_ANDROID
+#if !XE_PLATFORM_ANDROID && !XE_PLATFORM_WIN32
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -20,6 +20,7 @@
 #include <vector>
 
 #include <wx/init.h>
+#include <wx/wfstream.h>
 
 #include "third_party/catch/include/catch.hpp"
 #include "xenia/kernel/xam/system_font.h"
@@ -125,6 +126,34 @@ TEST_CASE("Owned system update installation preserves or repairs the exact base 
     CHECK_FALSE(std::filesystem::exists(owned.system / "staging"));
     CHECK_FALSE(std::filesystem::exists(owned.system / "font-backups"));
   }
+  SECTION("Verified download bytes retry the same patch-only stream") {
+    wxFileInputStream input(wxString::FromUTF8(update.string()));
+    REQUIRE(input.IsOk());
+    size_t verifications = 0;
+    SystemFilesInstallOptions options;
+    options.verify_archive = [&] {
+      ++verifications;
+      return true;
+    };
+    REQUIRE(InstallSystemFiles(input, owned.system, accept, options) ==
+            SystemFilesResult::kMissingBaseFont);
+    options.downloaded_base_font = base;
+    REQUIRE(InstallSystemFiles(input, owned.system, accept, options) ==
+            SystemFilesResult::kSuccess);
+    CHECK(verifications == 2);
+    CHECK(ReadInstallerBytes(owned.system / "flash" / "xenonjklatin.xtt") == base);
+    CHECK_FALSE(std::filesystem::exists(owned.system / "staging"));
+  }
+  SECTION("A damaged downloaded base leaves the install unpublished") {
+    auto invalid = base;
+    invalid.back() ^= 1;
+    SystemFilesInstallOptions options;
+    options.downloaded_base_font = invalid;
+    CHECK(InstallSystemFiles(update, owned.system, accept, options) ==
+          SystemFilesResult::kInvalidBaseFont);
+    CHECK_FALSE(std::filesystem::exists(owned.system / "flash"));
+    CHECK_FALSE(std::filesystem::exists(owned.system / "staging"));
+  }
   SECTION("Explicit retail repair retains the exact generated raw backup") {
     const auto generated_path =
         OwnedInstallerFixture("XENIA_TEST_SYSTEM_GENERATED_XTT");
@@ -176,4 +205,4 @@ TEST_CASE("Owned system update installation preserves or repairs the exact base 
   CHECK(ReadInstallerBytes(base_path) == base);
 }
 }  // namespace xe::ui::test
-#endif  // !XE_PLATFORM_ANDROID
+#endif  // !XE_PLATFORM_ANDROID && !XE_PLATFORM_WIN32

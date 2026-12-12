@@ -36,6 +36,7 @@ struct PhysicalTitleMetadata {
   bool from_cache = false;
   // Keeps bounded exact publication/initialization failure receipts alive.
   std::shared_ptr<filesystem::HostMetadataWriter> publication_owner;
+  std::shared_ptr<const std::vector<uint8_t>> embedded_artwork;
 };
 
 std::optional<PhysicalTitleFingerprint>

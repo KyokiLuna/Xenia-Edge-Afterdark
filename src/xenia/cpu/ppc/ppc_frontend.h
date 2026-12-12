@@ -42,9 +42,19 @@ struct PPCBuiltins {
   // Fixed native Task and held-context reference cuts, shared by backends.
   Function* native_identity_task_execution[10];
   // Seven exact native image loaded-operand/call-return observations.
-  Function* native_identity_image_observation[17];
+  Function* native_identity_image_observation[20];
   Function* native_xmsg_instruction;
+  Function* native_xmsg_dash_terminal[36];
+  Function* native_media_dash_return[2];
+  Function* native_media_dash_read[5];
+  Function* native_media_stock_video[15];
+  Function* native_profile_storage_return;
+  Function* native_profile_status_free;
   Function* native_content_resolve_producer;
+  Function* native_avatar_cache[7];
+  Function* select_native_avatar_settings;
+  Function* native_profile_settings_instruction;
+  Function* native_avatar_mip_job[4];
 };
 
 class PPCFrontend {

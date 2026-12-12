@@ -1849,6 +1849,51 @@ TEST_CASE("Retained package layout is metadata-only with live Files and readonly
   CHECK_FALSE(after->CheckCurrent());
 }
 
+TEST_CASE("A reserved descendant permits a directory open at its volume root",
+          "[storage_policy][storage_root_coordinate]") {
+  Scratch scratch;
+  auto parent = scratch.Root();
+  REQUIRE_FALSE(parent->Create("volume", true));
+  std::error_code error;
+  auto volume = parent->Subroot("volume", false, error);
+  REQUIRE(volume);
+  REQUIRE_FALSE(error);
+
+  const std::array<uint8_t, 3> bytes{7, 8, 9};
+  REQUIRE_FALSE(volume->WriteNewFile("member", bytes, false).error);
+  auto member = volume->CaptureSnapshot("member", bytes.size(), error);
+  REQUIRE(member);
+  REQUIRE_FALSE(error);
+  auto reservation = volume->ReserveSnapshotFile(member, error);
+  REQUIRE(reservation);
+  REQUIRE_FALSE(error);
+
+  auto root = volume->OpenFile({}, FileAccess::kFileReadData, error);
+  CHECK(root);
+  CHECK_FALSE(error);
+  if (root) {
+    auto info = root->QueryInfo(error);
+    REQUIRE(info);
+    CHECK(info->directory);
+  }
+  auto from_parent = parent->OpenFile("volume", FileAccess::kFileReadData, error);
+  REQUIRE(from_parent);
+  REQUIRE_FALSE(error);
+  root.reset();
+  from_parent.reset();
+
+  CHECK_FALSE(volume->OpenFile(".", FileAccess::kFileReadData, error));
+  CHECK(error == std::errc::invalid_argument);
+  CHECK_FALSE(volume->OpenFile("member", FileAccess::kFileReadData, error));
+  CHECK(error == std::errc::device_or_resource_busy);
+  CHECK(parent->Rename("volume", "moved", false) ==
+        std::errc::device_or_resource_busy);
+  auto reserved_member =
+      reservation->OpenFile("member", FileAccess::kFileReadData, error);
+  REQUIRE(reserved_member);
+  CHECK_FALSE(error);
+}
+
 TEST_CASE("Retained package layout rejects member replacement and unsafe native kinds",
           "[storage_policy][content_layout]") {
   Scratch scratch;

@@ -25,6 +25,7 @@
 
 namespace xe::kernel {
 class KernelState;
+class XObject;
 class NativeSystemCallbackDispatcher;
 class NativeMediaService;
 class NativeContentResolve;
@@ -76,6 +77,15 @@ class NativeContentStorageDriver
   // Transactionally publishes the supported24-byte output prefix before
   // consuming a change. Its ANSI path remains valid through Kernel teardown.
   X_STATUS GetNotification(uint32_t guest_output);
+  // The ordinary object table owns references. Only the verified native USB
+  // worker may borrow the opaque selected-volume body by name.
+  static bool AllowsPortableNameReference(const XObject&) noexcept;
+  static void ObservePortableNameReference(
+      XObject&, const cpu::ppc::PPCContext&, uint32_t output) noexcept;
+  // Only the matching original bufferless device-presence query is admitted.
+  // A foreign body leaves the ordinary control dispatch untouched.
+  static std::optional<X_STATUS> QueryPortableVolumeControl(
+      KernelState&, uint32_t body, const cpu::ppc::PPCContext&) noexcept;
   // Only a genuinely processed normal HDD/USB receipt can bind a native ID.
   // Returned proof must still pass the common exact-generation reservation.
   // Host-operation context only: no GCRC, native CS, or guest critical region.
@@ -99,6 +109,7 @@ class NativeContentStorageDriver
     }
    private:
     friend class NativeContentStorageDriver;
+    friend class NativeMediaService;
     ContentProcessingReceipt() = default;
     std::shared_ptr<const uint8_t> issuer_;
     uint64_t driver_generation_ = 0, cookie_ = 0;
@@ -169,6 +180,15 @@ class NativeContentStorageDriver
   std::optional<SelectedMediaProcessingReceipt> CaptureSelectedMediaProcessing(
       std::string_view actual_native_path) const noexcept;
   bool SelectedMediaProcessingCurrent(const SelectedMediaProcessingReceipt&) const noexcept;
+  struct SelectedMediaInsertionWitness {
+    uint64_t cookie;
+    std::shared_ptr<const xam::SelectedMediaSourceProof> source;
+  };
+  // The original synchronous USB attachment can enter before processing has
+  // returned its device ID. This witness supplies no processed authority.
+  std::optional<SelectedMediaInsertionWitness> CaptureSelectedMediaInsertion(
+      std::string_view actual_native_path) const noexcept;
+  class NamedPortableVolume;
   struct State;
   struct Call;
   explicit NativeContentStorageDriver(Config);

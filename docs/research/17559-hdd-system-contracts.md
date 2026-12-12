@@ -37,6 +37,11 @@ legacy configuration aliases/migration and upstream changes in each decision.
 Existing data-safety fixes remain part of the HDD foundation; further profile
 feature work waits for this checkpoint.
 
+Keep the `license_mask` override available in Emulator Settings, per-title
+configuration and the command line. The Full choice sets bit 0 for compatible
+packages that already contain the full game. Preserve explicit zero and custom
+values, and apply the same precedence to title launch and both libraries.
+
 ## Common contracts
 
 | Contract | Producers and consumers | Required behavior |
@@ -226,6 +231,11 @@ authorize a toast. This contract is not an implemented profile repair service.
 - Group verified product families, including supplied Minecraft variants, into
   one presentation card with variant selection. Preserve separate exact launch,
   save and update identities. Never group solely by display name.
+- During the media phase, route legacy cache-based title updates through the
+  normal **Install Content** command for games and apps. Follow the cache
+  package and guest lookup contracts for format, selected device, Title ID,
+  Media ID, base version, and installed update precedence. Use the same space,
+  transaction, recovery and catalog notification paths as other installs.
 - Prefer genuine embedded XEX/STFS art and retain existing cached covers.
   Network cover downloading is not required.
 - Live email/Gold/P2P, managed XNA runtime and unrelated system/network apps
@@ -248,6 +258,16 @@ across restart; media references/copies and required codecs; both library
 surfaces; and Guide/OSK/Home/game-return/input/lifetime regressions. Doritos Crash
 Course is the supplied native game avatar consumer; Rotastic and Minecraft also
 exercise the shared foundations. Keep MangoHud disabled.
+
+For cache-based updates, establish the base Minecraft XBLA release (TU0),
+then independently install and cold-launch each available matching early
+revision from the SD card's reported TU1–TU6 set. Record actual package layout,
+title, media, base and update versions, the install destination, the update
+selected at launch, and the corresponding gameplay or tutorial-world change.
+Keep the SD card originals read-only and use disposable internal storage and
+saves. Also check a matching app update, wrong-title or wrong-media rejection
+at selection, coexistence with a content-directory update, and the outcomes
+after duplicate import, cancellation and restart.
 
 Maintain the absolute 20 GiB free-space floor and budget peak build/import/
 backup/packaging space. Never rerun completed retention appliers. Original data
@@ -309,7 +329,7 @@ Evidence paths below are relative to the private research evidence directory.
 | Scenario | Result | Scope and first remaining blocker |
 | --- | --- | --- |
 | Ghosts install disc and HDD write | Passed on the earlier V7 application | Physical-controller sign-in blocked underlying game input, automatic HDD selection worked, and the installer reached Insert Disc 1. The installed 2,099,101,696-byte package matched its disc member byte for byte. Current guest restart/readback has not been exercised. See `hdd-gate/root-ghosts-read-admission-runtime-20261115-v1/result.json` and `hdd-gate/root-ghosts-installed-package-readback-20261115-v2/result.json`. The profile picker was still the host fallback. |
-| Installed Ghosts DLC in the reconstructed catalog | Passed in the V16 opt-in integration test | The actual QA package is discovered through title/type enumeration, exact package identity and retained catalog-location APIs. Reconstructing the manager rejects the old row and rediscovers the same package with read-only authority. All 35 assertions passed; package native identity, size and modification time were unchanged. This is not a guest restart or UI info-tab pass. See `hdd-gate/root-integrated-hdd-engineering-20261115-v16-genuine-ghosts-catalog/genuine-ghosts-catalog-summary.json`. |
+| Ghosts disc-installed content in the reconstructed catalog | Passed in the V16 opt-in integration test | The QA package is the original install disc's **Installed Content**. Title/type enumeration and catalog-location APIs retain its exact identity. Reconstructing the manager rejects the old row and rediscovers the same package with read-only authority. All 35 assertions passed, with package identity, size and modification time preserved. Guest restart, the game info tab and separate downloadable add-ons still require runtime evidence. See `hdd-gate/root-integrated-hdd-engineering-20261115-v16-genuine-ghosts-catalog/genuine-ghosts-catalog-summary.json`. |
 | Folder device registration and isolation | Passed in direct tests | An authenticated public namespace ancestor is distinguished from private metadata. Tests exercise actual VFS writes, flush/read, private and raw namespace denial, foreign namespace refusal, physical rename and device identity after restart. Native two-device selector/removal acceptance remains open. |
 | Shared profile settings reader | Passed in direct tests | Explicit XUID reads and enumeration share validated Account/GPD observations. Exact mounted-device identity survives normalized keys; sign-out, busy-handle retry, retirement, retained rows and same-root Kernel restart are covered. Native account adoption and the complete create/repair/editor flow remain open. |
 | Native avatar engine and resource cleanup | Blocked by native execution prerequisites | The coherent F2/F3 owner is integrated and compiled; eight real memory-backing/contract cases pass. It retains original callers, native Tasks, callbacks, source devices and cleanup ownership. A complete isolated plan is prepared but unselected. Actual native control Tasks, genuine client callbacks, asset buffers, event/poller reuse, failed-start shutdown and rendering remain unexecuted. Animation, MiniCreator and Editor extensions remain open. |
@@ -1153,3 +1173,2080 @@ prove guest routing: verify the real owned window, Controllers mapping and
 permitted native sampling before inputs. Preserve installed data and the
 keyboard/Guide policy. This combined gate stays OPEN; no checkpoint/AppImage
 or release is produced.
+
+## Verified R11 update installation on Linux
+
+The ordinary Microsoft 17559 update menu passed an isolated run with blank
+System storage. Canceling the compatible-font chooser left System empty. A
+fresh attempt downloaded the official ZIP, accepted the supplied compatible
+base font, and installed all 174 System files. The independent whole-tree
+comparison verified every installed path, size and SHA-256 against the sealed
+reference. Cold restart preserved the complete System and content snapshots
+and showed an enabled Dashboard menu. All three application processes closed
+normally. The original archive and font kept their recorded hashes.
+
+Evidence is under `r11-ordinary-updater-acceptance-v1/cases/microsoft-r11-font-01`,
+including `acceptance.json`, `whole-tree-follow-up.json` and the separate
+install, cancel and restart observations.
+
+A separate owned run used that exact installed System through a read-only
+bind. The ordinary **File → Start Dashboard** command loaded title `FFFE07D1`
+version `2.0.17559.0` from the mounted `dash.xex` and displayed the stock Home
+tab in two owned captures. The application closed normally and all 174
+System files kept their recorded hashes. The result and log and screenshot
+digests are under `r11-ordinary-updater-acceptance-v1/cases/microsoft-r11-dashboard-02`.
+Guide behavior from this installation and AppImage qualification remain
+separate checks.
+
+The ordinary Digiex menu separately installed the Optional Media Update, XNA
+Launcher 4.0 Update and XNA Creators Club TU2 in disposable storage. The
+package headers and all extracted members matched after restart. A second
+Optional Media installation reported a collision and preserved existing
+files. [Update source and installation details](17559-xna-update-reference.md#download-sources)
+
+After all four Digiex startup phases had closed, the case's disposable System
+tree was compared with its before/after receipt and two preserved sources.
+All 174 files matched by path, size and SHA-256. Reclaiming that duplicate
+freed 159,870,976 allocated bytes. The installed update packages, logs and
+screenshots remain in the closed case. The manifest, removal journal and
+restore command are under `r11-retain-digiex-startup-system-v1`.
+
+## R11 media folder references
+
+The ordinary folder picker saved a read-only reference to the isolated WMV
+fixture directory. The saved record identified device 3, `\Device\Mass0`,
+and the intended `seek.wmv` member. A fresh process showed the same source
+active in Manage and preserved the record byte for byte. Closing Manage with
+Cancel and starting Dashboard led to two owned captures of the stock Home tab.
+Both application processes closed normally. The original folder and the
+installed System were unchanged. Evidence is under
+`r11-ordinary-updater-acceptance-v1/cases/r11-ordinary-media-folder-03`.
+
+The detached stock Video Player build linked with its native open and
+retirement paths enabled. Its kernel tests passed 19 media cases with 936
+assertions and one installed-codec case with 68 assertions. The first report
+export checked case locations against the checkout and rejected the relocated
+tests. The corrected export validated them against the exact compiled
+overlay. The two test processes exited normally. Receipts are under
+`r11-integrated-stock-xmf-open-v1/overlay-qualified-direct-media-release`.
+Guest source browsing, output and seeking still need runtime qualification.
+
+With the verified R11 startup plan and dedicated virtual controller, the
+activated runtime restored the folder reference, booted the installed 17559
+Dashboard, and navigated from Home to Apps. The stock My Apps screen displayed
+System Video Player among six tiles. Groove Music held the initial focus.
+The run closed normally before selecting the Video Player. This confirms
+the stock app surface and leaves native browser and playback checks open.
+Evidence is under `r11-ordinary-updater-acceptance-v1/cases/r11-stock-video-activation-04`.
+
+One Down press in the next isolated run moved focus from Groove Music to HD
+DVD. The stock screen identified HD DVD as `2 of 6`, establishing
+column-major numbering for the first column. The runner had expected `4 of
+6` and stopped before sending further input. Both application processes
+closed normally. The stock player and playback remain untested in this run.
+Evidence is under `r11-ordinary-updater-acceptance-v1/cases/r11-stock-video-activation-05`.
+
+The next run qualified HD DVD as `2 of 6`. One Right press then raised
+Picture Viewer and changed the stock caption to `4 of 6`. The capture crop
+clipped the shifted Picture Viewer label, so the runner stopped before a
+further Right press. Both applications closed normally and preserved their
+inputs. Evidence is under
+`r11-ordinary-updater-acceptance-v1/cases/r11-stock-video-activation-06`.
+
+The next isolated run identified Picture Viewer and advanced to the raised
+System Video Player tile at `6 of 6`. Two captures show the stock tile and
+the `A Launch` footer. Its text recognizer clipped the first letter and
+withheld A. Both product processes closed normally. The run's next action
+can be qualified against the complete captured tile, its caption and focus.
+Evidence is under `r11-ordinary-updater-acceptance-v1/cases/r11-stock-video-activation-07`.
+
+The following run verified the selected tile using the prior capture, sent
+one A, and opened the stock System Video Player's **Select Source** screen.
+The only row was **Computer**, with **No computers found** in the detail
+pane. The host import record had already restored device 3 and `seek.wmv`.
+Two stock FA `0x7002B` calls returned success, but that status alone cannot
+prove that either returned a usable device row. Source publication into the
+stock list is the first unproved boundary. The browser and playback were
+never entered, and both processes closed normally. Evidence is under
+`r11-ordinary-updater-acceptance-v1/cases/r11-stock-video-activation-08`.
+
+The matching XAM enters the genuine source-list formatter from `0x81703A2C`.
+At that instruction r3 through r6 hold connected-only, row buffer, capacity
+and count-output pointer. The outer Dashboard return at `0x922497EC` only
+shows status. The host XMP fallback can return that same success with zero
+rows. After proving formatter entry, the row call at `0x818631C0` can identify
+which native slot reaches the formatter. Native USB uses slots 7 through 9,
+distinct from the host registry's device ID 3.
+
+The next isolated run observed both genuine formatter calls. The first
+asked for a count with no row buffer. The second supplied a ten-row buffer.
+The only observed row formatter call was slot 0, which returned
+`0x8007139F` and caused the original loop to publish its empty prefix before
+visiting slots 7 through 9. The captured screen still listed only Computer.
+The matched stock row formatter returns the zero saved from `0x818621F0`.
+The activated adapter's admission guard supplies `0x8007139F` before that
+body. The process closed normally. Evidence is under
+`r11-ordinary-updater-acceptance-v1/cases/r11-stock-video-activation-09`.
+
+The installed 17559 constructor writes vtable `0x81618930` to the media
+index at `0x81AE49F8`. Its slot-0 child is at `0x81AE4A48` and receives
+`0x81618940`. The adapter used the child value for the parent index, so
+it stopped even ordinary rows. The common index comparison used for row
+admission, token capture and video lookup now uses the parent value. The
+change retains all original lock, frame, slot and output-range
+checks and the USB vtable `0x816196D0`. The linked kernel ran 20 media and
+row cases with 944 assertions and one installed-codec case with 68
+assertions. Evidence is under `r11-media-index-root-v1`.
+
+The exact corrected Release binary ran the original formatter through all
+ten slots, with status zero for each, including USB slots 7 through 9. The
+stock selector restored Downloaded Videos and showed Current Disc, Portable
+Device and Computer. Portable Device remained disabled. The saved folder
+reference still named the expected `\Device\Mass0` fixture, but the stock
+selector offered no connected USB source to browse. Native source
+availability is the next boundary. No source was selected and both
+processes closed normally. Evidence is under
+`r11-ordinary-updater-acceptance-v1/cases/r11-stock-video-activation-10`.
+
+The corrected run's SYSTEM log shows the stock insertion worker accessing
+the selected `Mass0` path. The matching XAM ignores the preliminary
+security-file and dismount results and enters its type-16 storage handler.
+That handler references the named device object at `0x8167AB50` and, on
+success, sends its `0x002D001C` volume-control request at `0x8167AB7C`.
+The follow-up exact Release run recorded `STATUS_OBJECT_NAME_NOT_FOUND`
+(`0xC0000034`) on `\Device\Mass0`, followed by false USB admission and
+false storage processing on the same SYSTEM worker. The control call and
+attachment were never reached. Afterdark had restored the read-only VFS
+mount without publishing the corresponding kernel device name. The
+missing security files are separate preliminary calls. Both processes
+closed normally and preserved the installed System and fixture. Evidence
+is under `r11-ordinary-updater-acceptance-v1/cases/r11-stock-video-activation-11`.
+
+On successful insertion, the original handler synchronously publishes
+`0x8000000F`, which can reach the stock USB attach routine at `0x8187AE98`
+before the outer storage call returns its native ID. The existing Media
+attachment logic looks for a binding published only from that outer return.
+The bridge must join the real attachment and eventual successful insertion
+for the same source generation. A native formatter row can still return
+zero when the original object's connected state is absent.
+
+A detached attachment change implements that join with the original
+worker's pending insertion cookie and the existing nonwaiting device-binding
+admission. The provisional row records the genuine USB slot and its
+identity, then waits for successful processing of the same source and its
+real native ID before granting selected-media authority. All three affected
+translation units passed exact Release syntax, and a standalone probe of the
+actual storage protocol passed the same-worker, return, removal and overlap
+cases. Guest qualification still needs the named-device publisher and its
+bufferless control. Evidence is under `r11-media-insertion-attachment-v1`.
+
+The named-device call uses an ANSI name and case-insensitive lookup. Its
+object-type and parse arguments are zero. The later no-buffer control call
+consumes the actual returned device body, and the original caller drops the
+reference after the control returns. Device-name publication, device-control
+admission and attachment must therefore preserve one source generation.
+The existing object table can own the guest body and references while the
+registered VFS source owns file access. Replacement must withdraw the same
+name binding, allow acquired references to drain and leave the selected
+folder read-only. A collision, disappearance or negative native return must
+never grant either the old name or an unrelated device to the next source.
+
+The mapped NXE Kinect XAM, version 2.0.12581.0, independently uses the same
+bufferless control at `0x81858AF8`. Its only direct caller at `0x8185BE28`
+takes the type-16 branch and discards the candidate when the control returns
+a negative status. In the mapped 17559 XAM the equivalent caller is
+`0x8167E608`. Both pass the device
+body acquired by name and dereference it immediately after the control.
+This verifies the two Dashboards' admission contract. The retail kernel's
+internal implementation of the control is still unverified.
+
+The combined private Release links the named volume, scoped control and
+attachment join. Its kernel passed 34 focused cases with 1,364 assertions.
+During a cold stock Dashboard run, the original lookup and control returned
+success on the same named body. The type-16 worker accepted the source,
+the root opened, and the original `test.tmp` write probe received access
+denied. The later FA scan attached the device and the stock Video Player
+displayed an enabled Portable Device row. This run exercised the later
+scan path. The synchronous hotplug join still needs guest validation.
+Evidence is under `r11-portable-source-composition-v1` and case
+`r11-stock-video-portable-composition-12`.
+
+The next isolated run verified the original Current Disc focus transition,
+focused the enabled Portable Device row and opened it with the controller.
+The stock Portable Device screen stayed at its loading indicator. The first
+TITLE browser submission at `0x922B6804` returned `0x8007139F`, while scene
+creation returned zero at `0x922B8B20` on the same thread. The imported
+`seek.wmv` file never reached the native open path. The next boundary is the
+folder query's original enumerator and async completion ownership. Both
+processes closed normally and preserved the imported reference and originals.
+Evidence is under `r11-stock-video-portable-composition-13`.
+
+The same stock route with additional original continuation probes recorded
+successful returns from the raw FA/`7001C` folder initializer and its outer
+caller. The `0x334` row stride matches the first read's `0x1F0158` buffer.
+The TITLE read again returned `0x8007139F` before reaching the enumerator's
+body-reference continuation. Those native continuation probes fired on
+other threads during the same run. The remaining distinction is whether
+the exact TITLE import witness or the associated typed read admission
+refuses the request. The next diagnostic records that decision without
+changing the guest result. Evidence is under
+`r11-stock-video-portable-browser-14` and `r11-portable-browser-frontier-v1`.
+
+The compact diagnostic replay recorded `dispatch-declined` for the exact
+original TITLE import. That decision proves the JIT witness was issued and
+the media dispatch then declined the read. The two folder initializers
+succeeded again, the public call returned `0x8007139F`, and the original
+enumerator reference still did not run. The remaining admission checks
+include the initialized cursor, selected source lifetime, and writable
+read window and overlap backing. Both guest processes closed normally and
+the supplied data remained unchanged. Evidence is under
+`r11-stock-video-portable-import-15`.
+
+The first folder read was refusing the original factory client `FFFFFFFF`.
+The fixed composition authenticates the client against the creator and
+preserves it into the queued packet. The real folder worker opens the
+portable volume and reaches native completion. The next file initializer
+exposed a separate handle publication error. The object manager checked the
+folder extent for every family, so the `0x15D8` video body failed adoption
+after the native allocation and insertion succeeded. The checkout now uses
+the authenticated factory extent and reports a cancelled factory when a
+successful native call cannot publish its handle. The matching isolated
+Release passed 35 focused kernel cases and returned a real file-enumerator
+handle, private body and successful `70022` initializer in two guest runs.
+Evidence is under `r11-video-enumerator-publication-v1`.
+
+The file read returned pending in the first run. In the second it returned
+`0x8007139F` before entering the original body reference. This second file
+read reused the same row buffer and overlap three guest frames after the
+folder completion callback returned, while that worker still had cleanup
+left. Both the media reservation and request provenance currently treat
+those coordinates as occupied until worker retirement. The stock completion
+finishes using the caller's rows and overlap before it releases its retained
+Task and packet. Qualify that handoff and keep generation-aware cleanup for
+the earlier request. The second process exited normally and preserved
+originals. Evidence is under `r11-stock-video-file-publication-19` and
+`r11-stock-video-file-worker-20`.
+
+The next private Release separates the caller's rows and overlap from the
+packet and Task retained for native cleanup. It observes the original final
+Status store and authenticates the stock browser that reads that result before
+reusing its buffers. The linked build passed 35 focused kernel cases. In the
+cold Case 22 run, the file submission reused the folder overlap and returned
+pending while the folder worker was still alive. The file worker opened
+`\Device\Mass0\`, published one row, and the stock Portable Device screen
+listed `seek.wmv`. The process closed normally and the source and System
+files matched their pre-run state.
+
+The preview and the file's actions view both reached `FA/70057` and fell
+through to HLE, returning `80004005` before the selected file opened. The
+actions view calls `HasBookmark` before it dispatches its separate `VideoPlay`
+command. The request reads a `0x3F8` descriptor and a `0x310` local reply,
+which exceed the native wait reader's default 256-byte limit. The private
+playback candidate opts into the documented bounds for these records and the
+native URI while keeping whole-range validation and RAM-only access. Its
+linked kernel executable passed four direct snapshot cases with 46 assertions,
+including unchanged output on an unmapped tail and physical backing without
+provider callbacks. In Case 24, a controller confirmed the highlighted Play
+button in the stock actions view. `VideoPlay` reached the selected
+`Video.xur` scene's `922B0504` call. Preview, `HasBookmark` and selected Play
+each returned `8007139F` from the scoped route. The selected file open and
+playback remain unverified. The process closed normally and preserved the
+test source and System files. Case 25 repeated the Play return and captured
+original Start copy, wait and TLS return sites on unrelated requests. It
+recorded none of those returns on the video request and saw neither the
+video provider lookup nor its return. The full sign-extended status also
+matches the host's early-refusal result. The next qualification needs to
+distinguish descriptor or ownership admission from a Start call that fails
+to enter. Evidence is under
+`r11-media-destination-completion-v1`,
+`r11-stock-video-completion-22`, `r11-stock-video-snapshot-24` and
+`r11-stock-video-start-cuts-25`, with the source and runtime receipts in
+`r11-stock-video-snapshot-v1`.
+
+Case 26 identified the same descriptor rejection for preview, bookmark and
+the focused Play action. The original `70023` file producer sends ordinary
+portable rows through the `+0xC8` object. Its vtable writes subtype 1 and
+places the relative UTF-16 filename at descriptor `+0x2C`. The alternate
+object writes subtype 2 and the original provider reads its filename at
+`+0x32`. The dashboard preserves the first `0x23C` bytes when it constructs
+the playback descriptor. The private Release now uses one layout mapping in
+the file identity, row and Play parsers, and checks the original provider
+for the selected layout. The focused native fixture passed both filename
+layouts, unsupported tags, malformed names and path admission cases.
+In Case 28 the original preview, bookmark and Play requests all supplied
+subtype 1. The original provider returned success, then the selected XMF
+worker opened `\Device\Mass0\seek.wmv`. The owned window captured the
+fixture at its 10.292-second timecode, corroborated against its decoded
+reference frames. The stock app exited normally with the source and System
+preserved. This proves visual WMV playback in the isolated Release. Audio,
+transport and seeking remain open. The private data root was backed by the
+project filesystem, while the executable and captures stayed in RAM.
+Evidence is under `r11-stock-video-admission-26`,
+`r11-stock-video-admission-observation-v1` and
+`r11-stock-video-usb-file-layout-v1`. Case 28's retained raw evidence is in
+`r11-media-tmpfs-evidence-v1/evidence-r11-stock-video-usb-file-layout-28`.
+
+The named USB volume, stock bufferless control and FA attachment join are
+now applied to the checkout as one 11-file source change. Eight affected
+C++ units passed the current Linux Release compile flags against the exact
+postimages. The application verified the preimages, inverse patch and
+unchanged Git index. Evidence is under
+`r11-portable-usb-foundation-checkout-review-v1`.
+
+Case 29 reused the exact Case 28 executable and issued Play after reopening
+the media reference. The selected native provider returned success and then
+opened `\Device\Mass0\seek.wmv`. The private sink saw the emulator's stream
+and captured 20.08 seconds of stereo PCM. The recording contains a short
+440 Hz burst from the first fixture tone followed by over 17 seconds of
+digital silence, with no 660 or 880 Hz tones. Both phases closed normally.
+The cause of the interrupted audio remains unverified. The raw PCM and
+receipts are in `r11-stock-wmv-audio-v1/evidence-r11-stock-video-wmv-audio-29`.
+The windowed signal check is `r11-stock-wmv-audio-v1/pcm-signal-analysis.json`.
+
+The counted folder and file paths, native cancellation and selected XMF
+file-open path now share the checkout's USB and Avatar source. The 20-file
+composition passed 12 Linux x64 Release syntax checks. The preimages,
+postimages, strict inverse check and Git index were verified. The private
+combined x64 Release link also passed. It verified 1,286 reused archive
+members and confirmed the original processor allocates the frontend's current
+928-byte layout. The combined link evidence is under
+`r11-combined-avatar-media-thin-link-v1`. The application and syntax records
+are under `r11-counted-media-after-avatar-checkout-review-v1`.
+The exact combined app archives also linked a focused Linux kernel executable.
+Direct runs passed 38 media, message and wait cases, 37 Avatar and System
+content cases, 13 profile identity cases, and one installed codec loader
+case. The media fixture needed its private managed root on the project
+filesystem to meet the space reserve. Earlier tmpfs refusals and the final
+passing XML are preserved in the same evidence directory. These runs cover
+the selected contracts. Full kernel and ARM64 require separate checks.
+
+Case 30 ran the combined ELF through cold media-reference browsing, an
+explicit Play request, and the selected native WMV open. The stock dashboard
+registered its actual `926BB728` audio callback. The worker repeatedly
+received WaitAny result 1 and reached the corresponding XAudio Submit call
+3,455 times. The 20.08-second owned recording begins with a brief 440 Hz
+tone and ends with 17.58 seconds of exact zeros. Submitted sample values
+and SDL acceptance remain unmeasured. The original capture selector
+retained no independently verified decoded frame in this run. Both phases
+closed normally. Evidence is under
+`r11-stock-wmv-audio-v1/evidence-r11-combined-stock-wmv-30`.
+
+Case 31 used the same exact combined ELF with three timed captures after
+stock Play. The selected provider reopened `\Device\Mass0\seek.wmv` and
+all three decoded captures matched different reference frames. The middle
+capture visibly shows the fixture's 6.000-second timecode. Both application
+phases and the input process closed normally. This verifies visual WMV
+playback on the combined executable. Case 31 did not exercise audio or
+seeking. The captures, frame comparison and phase receipts are under
+`r11-stock-wmv-audio-v1/evidence-r11-combined-stock-wmv-31`.
+
+Case 33 added a private sample witness bound to the same selected native WMV
+open and the authenticated stock audio callback. All 512 observed frames
+were queued by the guest-side callback, observed at SDL and accepted by the
+audio stream. The same 21 sequence numbers contained nonzero samples at queue
+ingress and SDL. The following 421 frames in the sampled window were already
+silent at ingress. The private 20.08-second recording contained the short
+440 Hz pulse and 17.727 seconds of trailing digital silence. This places the
+sampled loss upstream of SDL. The stock decode/refill producer still needs
+investigation. The process and its private input device closed normally.
+The result and manifest are under
+`r11-stock-wmv-audio-v1/evidence-r11-combined-wmv-audio-witness-33`.
+The mapped Dash code calls the processor at `926D7440` and checks its output
+buffer flag before releasing the ready buffer. The captured `926AB0F0` target
+matches the documented `IXAPO::Process` argument order and its separate
+`BufferFlags` and `ValidFrameCount` fields. The console code reads and writes
+those fields separately. [Microsoft XAPO buffer contract](https://learn.microsoft.com/en-us/windows/win32/api/xapo/ns-xapo-xapo_process_buffer_parameters)
+
+In the corrected WMV producer replay, release 67 supplied valid audio with
+256 frames and 480 nonzero samples. Release 88 switched the output flag to
+silent with the same 256-frame count, and the stock Dashboard explicitly
+zeroed the buffer before signaling the callback. The corresponding SDL
+ingress blocks were 96 and 117. SDL accepted all 512 sampled blocks, and the
+owned monitor recording ended in 17.855 seconds of exact digital silence.
+The trace locates the cutoff at the guest processor output. Both application
+phases closed normally. The receipts are under
+`r11-stock-wmv-audio-v1/evidence-r11-native-wmv-producer-02`.
+
+The next replay captured the original input descriptor before that same
+processor call. The first audible block arrived with input flag 1, and the
+first quiet block arrived with flag 0. Both referred to the same input
+descriptor and sample buffer. Input and output each still described 256
+frames, and the measured processor control fields matched between the two
+blocks. The processor propagated the upstream silence flag to the stock
+release. Releases 62 and 83 match SDL labels 96 and 117. The first sampled
+silence therefore already existed at processor ingress. The producer of
+that input flag and why its data stopped becoming available remain open.
+Both application phases and the private input device closed normally. See
+`r11-native-wmv-processor-input-v1/processor-input-verification.json` and its
+sealed runtime, build and source records.
+
+The upstream WMV replay matched 21 stock effect dispatches to their returns
+for the selected output descriptor. The last captured flag-1 publication
+came from effect `926AB0F0` through wrapper `449E1620` with a distinct
+input descriptor `449DB464` already marked valid for 256 frames. The
+renderer first received flag 0 at release 92 on the same selected output
+descriptor. The transition-only observer retained no clearing write.
+All 512 selected blocks reached the SDL stream, including the same 21
+audible blocks. Sustained audio remains failed. The replay and its audio
+processes closed normally. See
+`r11-native-wmv-graph-publisher-v1/CASE04.md`.
+
+The combined ELF also installed the pinned Optional Media package through
+ordinary **Tools → Install Content**, reporting one successful import. The
+managed Header and all three codec modules matched the original byte for byte.
+The harness stopped before launching Dashboard because it expected the wrong
+success-row label. A cold follow-up then changed the guest-visible managed
+directory pathname and was refused by the persisted storage authority before
+guest admission. Case 35 retained the original managed pathname in a new
+private namespace. The stock player browsed the portable device, returned
+success from the explicit Play request, opened `\\Device\\Mass0\\seek.mp4`,
+and loaded the installed `CodecPack02.xex` on the selected worker. All four
+managed files retained their hashes, and both processes closed normally.
+Three owned captures did not match the decoded H.264 reference frames, and
+the owned audio recording contained none of the fixture's AAC tone anchors.
+Seek and transport remain untested. The case receipts are under
+`r11-stock-mp4-qualification-v1`.
+
+The Case 35 trace also records actual H.264 GPU work after the file opened.
+An offline analyzer matched 23 of the 30 subsequent translated shader
+hashes to byte-exact stock `dash.ExtraAVCodecs.xex` microcode. The same
+shader analysis used by the emulator identified memory exports in all 23,
+including dequantization, inverse transforms, prediction and deblocking.
+A separate vertex shader, `B6C9863F710683EC`, had 49 no-pixel-shader draws
+skipped while its pipelines were queued. Its origin and effect require a
+controlled replay. The same run used staged guest-memory copies because
+Vulkan could not import guest RAM. The current staging path already arms
+waits through the enabled pixel-export setting, so enabling the vertex
+setting alone would not change that path. The byte identities, analysis code
+and exact skipped-draw positions are under `r11-mp4-h264-shader-contract-v1`.
+
+Case 37 reopened the same media reference and selected the stock player's
+Restart action after verifying the earlier bookmark. The codec loader's
+ordinal 1 returned `0x37CA`. The selected XMF worker opened successfully,
+published 398 compressed samples and recorded 262 successful video transform
+output returns. Both native audio voices opened and 24 buffer submissions
+returned success. All five owned frame captures still failed reference
+comparison. The 22.08-second sink recording contained one 120 ms interval
+of the 440 Hz fixture tone and no matching 660 or 880 Hz intervals. The
+independent reference has four seconds of each tone. The results move the
+next diagnostic to decoded buffer contents and transfer rather than HRESULT
+propagation. The same-alias run closed normally. See `CASE37.md` in the MP4
+evidence directory and `case37-pcm-fine-window.json` in the shader contract
+directory.
+
+Case 38 repeated the same native Restart route with the same executable and
+one cold-launch change, `--async_shader_inline_hashes=B6C9863F710683EC`.
+The 73 skipped draws for that hash fell to zero. All five frames still failed
+reference comparison, and sustained AAC output remained absent. The replay
+preserved the installed codec and saved media reference and closed normally.
+The stock video path writes to a decoder surface and uses a separate native
+destination for presentation. The mapped transfer and fetch sites identify
+where to verify that the expected backing, format, pitch and ordering survive
+that transfer. The actual frame data at those boundaries remains unmeasured.
+See `evidence-r11-combined-stock-mp4-inline-38/verification.json` and
+`H264-BUFFER-CONTRACT.md` in the MP4 evidence directory.
+
+Case 40 used a private observer on the same native Restart route. It paired
+twelve real transform calls and returns and captured sixteen authenticated
+texture submissions to slot zero. The transform used stock vtable
+`9206A690` and slot target `924A4408`. All recorded returns were zero.
+The actual one-buffer output sample led to buffer vtable `92040F04`. Its
+stock constructor retains an incoming buffer at offset `0x10`. The observer
+stopped there because it authenticates a different wrapper.
+
+The presentation operand matched the player's separate presentation texture.
+The captured fetch words decode through the compiled Xenia texture helpers
+as a tiled 160×96 `k_8_8_8_8` texture with a 640-byte row pitch and 61,440
+bytes of base data. The header establishes the resource used for presentation.
+Decoded frame and transfer output bytes remain unmeasured. All five frames
+failed comparison, the 4,254,720 captured PCM bytes yielded no sustained
+reference anchors, and seeking remains unverified. The application, audio
+processes and controller all closed normally. See
+`evidence-r11-combined-stock-mp4-surface-40/{surface-observation,verification}.json`
+and `surface-descriptor-analysis-v1/case40-present-layout.txt` in the MP4
+evidence directory.
+
+## R11 stock Avatar Editor asset and render evidence
+
+The private two-object diagnostic Release launched the installed 17559
+Avatar Editor. The native local manifest call returned success, and the
+first observed `5E1` completion wrote the CPU prefix and two sampled GPU
+windows. Two owned Editor captures show the same rendered stock model in
+different idle poses. The same model then invoked `5E2` with a `0x64000`
+mip destination. The current handler generated no mip output. The installed
+`F2/600007` path owns generation, texture metadata, completion and teardown,
+so that missing operation remains a fidelity issue. The capture establishes
+visible rendering in this Editor run. Editing, Save and Exit, cold reopen
+and in-game rendering still need qualification. The guest closed normally
+and preserved the source System seal. Evidence is under
+`r11-avatar-asset-output-shm-replay-v1` and `avatar-native-mips-v1`.
+
+The checked-out source now includes the combined Avatar Task lifetime and
+indexed 0x640 package bridge. The 19 verified source inputs include 16 files
+changed by the patch. Both earlier USB source admission and the existing Git
+index were preserved. The stock Editor diagnostic ran on the same combined
+source lineage. Qualification of the assembled release remains open.
+Evidence is under `combined-avatar-indexed-checkout-review-v1`.
+
+The first isolated Save rehearsal rendered the local avatar and reached the
+native Hair Color grid with its original swatch selected. It reaped normally
+when the test window expired. The canonical INFO1 appearance hash matched
+before and after this rehearsal. The retry used the same owned store and
+changed the actual rendered hair from golden brown to black. **Save and Exit**
+showed the stock storage-device error. Original `XamAvatarSetManifest`
+returned `0x80070525` (`ERROR_NO_SUCH_USER`) at the Editor's `920C27A8` call
+site. The process closed normally above the storage reserve, and the
+canonical INFO1 appearance stayed unchanged. The Editor never reached the
+subsequent profile sync call, so edited appearance restart remains blocked.
+The marked captures, log and before/after hashes are under
+`r11-avatar-save-restart-qualification-v1` in `save-evidence.tar.gz`.
+
+The follow-up repeated the edit in a new isolated store and recorded both
+original F3 provider returns. Its offline XUID lookup for slot 0 and mask 1
+returned success. The following settings provider returned Win32 `0x525`,
+which F3 converted to `0x80070525`. The pinned startup plan binds that
+provider's `0x21A` entry to `XamUserWriteProfileSettings`. Its `0x525`
+occurs when `CaptureGpdWriter` supplies no model, before reading the profile
+setting. The guest therefore did not reach original B000D or profile sync.
+It closed normally with INFO1 unchanged. The replay evidence is under
+`r11-avatar-save-provider-probe-v1`.
+
+A second owned Save request on the exact combined ELF found the slot and
+XUID model, selected the current roster, acquired both writer-side locks,
+then refused admission because the same XUID was in `preparing_profiles_`.
+The trace ties that reservation to the initial native roster alignment.
+The job remained in `DrainingOld` while the stock SYSTEM manager stayed idle
+and produced no authenticated old-frame Query. The mapped native manager
+requires demand before entering that frame routine. Profile sync and storage
+commit remained unreached, and INFO1 stayed unchanged. The replay archive
+and original XAM audit are under `r11-avatar-save-writer-tail-replay-v1`.
+
+The private early-drain prototype remains outside the checkout. Its transport
+snapshot does not reserve the old source through writer admission. An actual
+Query whose Poll has not retired the source can still enter old work after
+the snapshot. Moving the initial roster reservation to genuine native demand
+would keep ordinary writers available during an idle title launch. That
+ordering needs a cold first-Guide and first-native-sign-in check alongside
+Avatar Save, since `20B` and `224` require an aligned roster and Guide output
+uses the matching presentation source. Mapped Dashboard call sites
+`92313DD8` and `922ED630` invoke `20B` directly without first checking for a
+render manager frame. Their cold-start order against profile publication has
+not been observed. Stop and cancellation must still drain the exact prepared
+operation if one exists. The caller and scene handoff review is under
+`r11-avatar-startup-demand-contract-v1`.
+
+An occupied cold Dashboard run on the exact combined ELF reached the
+ordinary writer admission branch at frame 0. After one verified Guide tap,
+native System UI announced the scene at frame 279, and the first native
+manager Query arrived at frame 281. The trace joined twelve `CD920`
+render iterations to their retired host work. Initial roster alignment
+settled at frame 558, and later owned screenshots show the visible native
+Guide over Dashboard. The guest and its controller closed normally. The
+observed order supports keeping the native Show route available before the
+first render demand. No direct `20B` or `224` caller appeared in this run,
+and no later writer or Save transaction was exercised. The independent pixel
+check and chronology are recorded in
+`r11-cold-guide-chronology-v1/r11-cold-guide-first-04-scope-summary.json`.
+
+A separate occupied run reached an aligned native Guide at frame 570 and
+projected the same persisted profile into ordinary Dashboard slot zero, with
+matching roster and selected epochs and no pending preparation. After Guide
+closed, the stock Social tab displayed the local badge, an Xbox Live
+disconnected state, and no Me/avatar tile. The ordinary Dashboard route
+stopped at that screen before launching stock Editor or attempting Save.
+INFO1 and INFO2 remained unchanged, and the application and controller
+closed normally. The result and its first unconfirmed boundary are recorded
+in `r11-cold-guide-chronology-v1/r11-cold-guide-avatar-01-avatar-save-comparison.json`.
+
+The 17559 Guide has a separate Profile action. Its real HUD caller passes
+the Guide user's slot to `2C4` and the stock GamerProfile scenes can reach
+Edit Profile and Avatar. In the occupied run, the SYSTEM HUD import was
+already bound directly to the installed XAM. Ordinary TITLE exports
+`2C4` and `3BC` previously both entered the host Gamercard dialog. The
+current source gives those exports their original 17559 calls through the
+same UI owner used for selectors, while the admitted host fallback retains
+the local XUID. The original entries send mode 0 or 3 in separate owned
+`0x220` requests to the same FE command `0x21008`. No host request is
+replayed after native execution.
+
+An isolated Linux Release link succeeded and all eight focused native
+public ABI cases passed. A full test relink with a mixed historical object
+set failed on unrelated media signatures. The scoped executable used the
+fresh ABI test object and the same linked Kernel archive as the app.
+See `r11-native-profile-dialog-dispatch-v1/result.json` and
+`native-wrapper-verification.json` in that evidence directory.
+The new TITLE route still needs a runtime test with an original title caller.
+The Editor action also checks `646` package-manager experience mode.
+Static inspection ties that result to the initialized native package
+manager and its current package record. The requested bit must come from
+that provider. The existence of Editor files alone does not establish it.
+
+The unchanged combined Release later opened the signed-in stock Profile
+card through Guide Settings. Original HUD `2C4` returned zero and the
+installed `gamerprofile.xex` loaded. An owned capture shows the local
+profile and **Edit Profile**. The actor's `646` and `647` imports were
+unresolved. The controller decision window began during the blank loading
+frame and expired before Edit Profile was selected. The run closed
+normally before the Avatar action, Editor launch or Save. The stock Guide
+result is independent of the new TITLE route. See
+`r11-cold-guide-chronology-v1/r11-cold-guide-gamerprofile-02-runtime-boundary.json`.
+
+The next unchanged run confirmed the populated Profile card and opened its
+stock Edit Profile scene. The private controller issued one A press and
+release with **Avatar** selected. The scene stayed on that row. The input
+driver receipt establishes the issued button action. There was no matching
+actor `646` call, rejection message, `7DB` handoff or Save in this run.
+See `r11-cold-guide-chronology-v1/r11-cold-guide-gamerprofile-03-runtime-boundary.json`.
+
+The combined source now binds GamerProfile's `646` and `647` to
+installed XAM through the existing SYSTEM import domain. Ordinary TITLE
+callers use the original `646` entry on their own thread. The invocation
+checks the initialized System content owner and retains the caller's
+four-byte output allocation through the guest call. The native manager
+owns the FE reply and computes the experience mode from its package state.
+The content query does not acquire a render operation. The original
+GamerProfile resource strings still come from the guest `647` entry.
+
+The source and both full stock export bodies matched the supplied 17559
+image. The bounded Linux Release linked and passed all 13 selected System
+content and public ABI cases. The newer app and startup plan are pinned
+separately from the unchanged Guide case. See
+`r11-native-package-experience-v1/{native-contract,result}.json`.
+
+## R11 storage and Social runtime boundaries
+
+The native storage screen listed both disposable devices. Canceling kept both
+devices intact. Format reached the stock serial keyboard. Neither desktop
+typing nor the controller run provided a verified serial. The controller run
+sent Right from the initial `1` focus and saw the same focus and empty field
+in the following owned captures. Both runs closed normally before committing
+and preserved both devices. The controller status trace used in that build
+only captured Guide and B bits. It leaves Right delivery to the stock
+keyboard unmeasured.
+
+A bounded follow-up traced the stock serial keyboard's XAM keystroke reader.
+All 43 captured polls returned `0x10D2` (empty), including the polls around
+one controller Right press and one desktop digit. The keyboard focus and
+empty field stayed the same. Both disposable devices retained their starting
+generations and sentinel bytes. That run left delivery through the native pad
+reader unmeasured.
+
+A corrected capture run distinguished the shader-progress caption change
+from a window identity change and reached the keyboard again. One Right
+press on the same R11 executable advanced the stock focus from `1` to `2`.
+The native trace recorded the selected slot-0 controller's `0x0008` sample,
+success through the stock `191` and `19D` reads, and the following release.
+The app closed normally without submitting the serial, and both disposable
+devices were preserved. The difference from the earlier empty polls does not
+establish a cause. The case is `r11-format-vk-owner-03-vk-driver` under
+`r11-format-native-vk-caption-v1`.
+
+The ordinary R11 build repeated Cancel and reached the serial keyboard with
+the CPU instruction probes disabled. Three separate Right presses moved
+the focus from `1` to `4`. The fourth press was present in the controller
+driver's input record and absent from the observed slot-0 native input
+transitions. The next two frames still showed `4` and an empty serial field.
+The app closed normally before serial submission, and both devices remained
+unchanged. Evidence is under
+`r11-format-native-hdd-commit-v1/r11-format-native-hdd-commit`.
+
+An ordinary R11 retry qualified one missed Right press against two owned,
+unchanged frames. The retried press moved focus from `1` to `2`, and one
+further press reached `3`. Two of four actual 180 ms Right actions appeared
+in the stock slot-0 input trace. The app closed normally with both device
+trees and System unchanged. The serial and commit remain open. Evidence is
+in `r11-format-native-hdd-retry-v1/retry-runtime-result.json`.
+
+The bounded-pulse run using the archived R11 startup plan closed before
+opening storage. Its screenshot crossed the normal title change from the
+startup window to `FFFE07D1` Dashboard, on the same owner and window. The
+capture was rejected, so no input was sent from it. The process exited
+normally and both disposable sentinels survived. Serial submission, commit
+and cold reopen remain open. Evidence is under
+`r11-format-native-hdd-build-plan-v1/r11-format-bounded-01-controls`.
+
+The corrected caption run then reached native Storage. Canceling Format
+preserved both registered devices. Reopening Format brought up the stock
+serial keyboard and moved focus from `1` to `6`. The checker missed focus
+`6` because its sample crossed the digit glyph. No digit or Start was
+sent and the app closed normally. All 35 entries in the disposable USB
+tree matched before and after the run. The successor uses background-only
+strips above and below each glyph, verified against the observed keyboard
+frames. Evidence is under `r11-format-native-hdd-numeric-bands-v1`.
+
+The next private run verified all ten numeric focus positions in both
+directions and entered the initial `0`. It moved back to `1` and issued one
+verified A pulse. Three captures still showed only `0`. The attempt stopped
+before Start and exited normally. The complete HDD and USB snapshots matched,
+including 19 and 34 entries respectively. Serial submission, Format commit
+and cold reopen remain open. Evidence is under
+`r11-format-native-hdd-space-admission-v1/r11-format-space-01-controls`.
+
+In the later isolated SDL-only Release comparison, the stock keyboard
+accepted `01`. A measured third A on digit `2` left `01` visible in three
+captures. The stock input probe recorded two exact A-only sample groups,
+in order with the two accepted digits. It recorded no third exact
+`0x1000` sample. This leaves the delivery of the third pulse, including
+a possible combined button mask, unverified. The run stopped before
+submission and closed normally. All 19 HDD and 35 USB entries matched.
+Native Format commit and cold reopen remain open. Evidence is under
+`r11-format-sdl-confirm-diagnostic-v1/r11-format-sdl-01-controls`.
+
+The detached Social diagnostic build recorded the original Dashboard Lua
+caller receiving XAM ordinal `227` success for slot 0 with sign-in state 1
+(local). That witness preceded the Social transition. Two owned Social
+captures showed the local account in the Dashboard header and the same
+selected roster epoch. The Me tile was absent.
+
+A second detached Release run observed the Dashboard's original listener
+registration and delivery of sign-in `0xA` and storage `0xB` to that same
+listener. The original refresh prepared a changed local owner for slot 0
+before the Home-to-Social transition. Two later frames retained the same
+local owner in the header and still lacked the Me tile. The process exited
+normally. The next boundaries are the stock Lua receiver and Me slot
+construction. The launch and controls receipts are under
+`r11-social-owner-events-composed-v1` for `r11-avatar-editor-social04`.
+
+Two direct Avatar Editor launch probes stopped before loading the title.
+System refresh refused both the explicit shared read-only bind and the
+read-only bind at the private local `data/system` path. In both cases the
+application reported `C0000001` before title mount, and the isolated
+supervisor reaped the app and preserved the installed files. These probes
+leave the Editor's Dashboard handoff, rendering, editing and persistence
+unverified. Cases
+`r11-avatar-editor-direct01` and `r11-avatar-editor-direct05` are under
+`r11-owned-avatar-executable-v1` and `r11-owned-avatar-executable-local-v1`.
+
+The linked diagnostic narrowed the refusal to Flash device initialization
+for candidate generation 1, with mounted generation 0. The same failure
+appeared during standard mount setup and again before title mount. The
+current initializer returned a Boolean at this boundary. It supplied no
+specific error code. The isolated close required a signal, and a subsequent
+process scan found no remaining members. Evidence is under
+`r11-installed-system-refresh-refusal-v1` for `r11-avatar-editor-direct05`.
+
+A refined diagnostic recorded `EBUSY` from `ContentNamespaceReady` when
+the Flash initializer requested a subroot. A separate test against the real
+storage implementation reproduced the refusal with a read-only bind and a
+live reservation on an independent synthetic profile directory. The ordinary
+path stayed accessible, and retiring the reservation made the bind accessible
+again. This is the storage guard's conservative interpretation of an
+unproven same-filesystem alias. Evidence is under
+`r11-installed-flash-mount-refusal-v1/namespace-alias-probe-result.json`.
+
+A controlled follow-up used the same seeded profile, diagnostic executable,
+and launch options with all 174 System files copied into ordinary private
+storage. Flash mounted and Avatar Editor title `584D07D1` started. Both
+owned captures showed a guest crash dialog. The log reports a read at
+`0x100000000` on guest thread `0x16`, at PC `0x920AC6BC`. The preceding line
+records an unresolved call on that thread to XAM ordinal `0x640`,
+`XamPackageManagerFindPackageContainingIndexedXEX`. Closing the window
+then hit the native SYSTEM stop admission check and exited with code 1.
+The supervisor reaped the process without a signal, and all source and
+copied System files matched. Evidence is in
+`r11-installed-flash-mount-direct06-v1/r11-avatar-editor-direct06-host-observation.json`
+and the run's log and captures. Dashboard handoff, appearance loading,
+rendering and persistence remain open.
+
+The matching Editor calls ordinal `0x640` for `Database.gmsodf` before
+opening a `NUIPACK` content handle. The installed `FFFE07DF00000008` package
+under `FFFE07DF/00008000` matches the Metro asset manifest and contains that
+member. The missing package lookup and the failed object dispatch are both
+observed. Their causal relationship remains unverified. [Metro package inventory](sources/decomp-maps-assets/decoded_metro/reference/assets.tsv)
+
+The same 17559 lookup runs during the existing native SYSTEM bootstrap to
+resolve `AvatarAssetPack.toc`. That bootstrap checks the indexed path and
+opens the retained installed source through `ContentManager`. The original
+export dispatches a 16-byte request to app `0xFE`, message `0x25002`, and
+returns the caller's extended error after successful dispatch. The current
+ordinary title path lacks that message route. A shared route needs to preserve
+the native index, caller status and package ownership through the following
+`XamContentOpenFile` call.
+
+The matching XAM receiver at `0x816EBC58` passes the four request fields to
+the index search at `0x816E9BF8`. On success the search writes the package
+path and a big-endian word from the native index metadata. It returns
+`0x80070057` for invalid arguments, `0x80070002` for an absent index or member,
+and `0x8007006F` when the output path cannot fit. The Editor provides a
+`0x104`-byte path buffer. A package-size substitution would give other
+consumers the wrong auxiliary value.
+
+The installed manifest's real `Database.gmsodf` row points to package
+`FFFE07DF00000008`. The original metadata reader takes auxiliary DWORD
+`0x20449700` from that row's bounded package record. The installed PIRS
+header carries the same version and the STFS directory contains the named
+member. In the original TITLE path, `0x640` starts the FE request with a
+private native overlap and waits for the original worker. The integration
+needs to preserve both that completion and the later reference and packet
+retirement. Evidence is under `indexed-package-640-contract-v1`.
+
+A detached `0x640` change now calls the original XAM wrapper on the TITLE
+caller. It checks the worker's copied FE packet and current installed source,
+publishes the native path and auxiliary word together, and keeps scratch alive
+through the native task retirement receipt. The existing `0x269` mount uses
+its ordinary path. All six affected Linux Release translation units passed
+syntax checks, and the patch applies after the Avatar task-lifetime change.
+Guest execution and the subsequent `NUIPACK` mount remain unverified.
+Evidence is under `indexed-package-native-bridge-v1`.
+
+The combined detached overlay also passed all seven affected Linux Release
+syntax checks. Reversing the combined patch restored all 19 pinned inputs
+byte for byte. Its subsequent isolated Release linked, loaded the stock
+Editor and closed normally. The prior undefined `0x640` call disappeared.
+The replay did not verify the TITLE lookup's returned values or subsequent
+`NUIPACK` access. Evidence is under `r11-avatar-indexed-compact-replay-v1`.
+
+A longer isolated run reused the sealed System through the ordinary
+read-only source setting. The active Editor took the preset fallback and
+reached the stock picker. Real `5E0` and `5E1` wrapper calls returned zero.
+The captured picker had no visible models, and the output buffers were not
+verified. The next check follows one request through native completion and
+the Editor's first reads of that CPU and GPU data. Editing and Save still
+need independent tests. Evidence is under `r11-avatar-model-qualification-v1`.
+
+The same Direct06 run also reported lost native Task tracking before the
+unresolved Editor call. The first refusal occurred at
+`ReturnDetachedAllocation`. The native allocator had returned a distinct
+successful address for an Avatar Task, while the ledger had no reusable
+entry in its 64 slots. The next recorded Close refusal and the SYSTEM stop
+failure followed that point. The trace did not identify the other occupied
+nodes or show whether native release observation was missing. A detached,
+opt-in diagnostic captures the 64 ledger rows at that exact allocation's
+first failed return and emits them once from the existing host reporter.
+The Release syntax check and a 64-row model probe passed. The exact
+diagnostic Release build also reproduced the Editor crash. It recorded
+64 distinct Task addresses and generations, including 34 newest foreign
+Avatar allocations, 26 execution-only rows, two resident physical rows
+and two other persistent rows. None had a recorded destructor or free
+milestone. Two older execution-only rows had active execution serials.
+The investigation now centers on how the burst of Avatar allocations is
+retired. Physical frees remain unobserved. The guest was fully reaped
+without a signal after it exited with code 1. Both System trees matched
+their manifests. Evidence is under `r11-task-capacity-observation-v1`.
+
+The same replay joins 31 of those Avatar allocations to the original error
+finalizer's calls to `0x816A2588`, with return PC `0x81965814`. The identity
+fault refuses those completions before they can publish the failure and drop
+the envelope's Task reference. The finalizer still frees its private job.
+Three ledger rows have no matching completion sample. The ownership change
+needs to reserve Task tracking before native allocation publishes a body and
+preserve exact error completion for previously admitted work. The package
+lookup import remains an independent Editor dependency.
+
+The exact task-lifetime candidate passed the next owned Direct06 replay's
+startup and close. The Editor remained visible on two captures and closed
+normally. The replay again reached the successful animation submission sample
+at count 32. A distinct animation request reached successful native writer,
+core and job returns. The prior capacity failure and the sampled worker and
+completion refusals did not recur. The visible Editor was still at its loading
+screen and the unresolved `0x640` call remained in the log. Model display,
+editing, payload persistence and complete native retirement still need their
+own verification. Evidence is under `r11-avatar-lifecycle-compact-replay-v1`.
+
+The SDL driver now uses the existing joystick lock for controller snapshots
+and unregisters its event watcher before closing gamepads. The worktree
+source matches the isolated Release build's SDL source byte for byte. The
+private headless SDL test passed again after the source change. It observed
+64 virtual edges across two concurrent sample and hotplug cycles, then
+dispatched hotplug with a second SDL owner after driver teardown. Native
+Format missed pulses before this change and their cause remains unverified.
+Evidence is under `r11-sdl-snapshot-rundown-v1`.
+
+A separate isolated Format run started the stock numeric keyboard empty,
+confirmed Right moved focus from 1 to 2, and sent a single measured 180 ms A
+press. Slot 0 had 46 of its 64 state-transition entries used before the test.
+The field stayed empty on three captures. The native host-state trace and
+the original A-only sample both stayed silent, while the text pump continued.
+This reproduction narrows the missing input to the state-read boundary or
+earlier. A retained SDL edge joined to the actual native read attempt can
+distinguish device delivery, sampling time and host filtering. The two
+disposable device trees and the installed System passed byte verification
+after normal close. The run stopped before Format submission. Evidence is under
+`r11-format-native-a-short-probe-v1`.
+
+The detached input witness passed exact Release syntax checks in the SDL
+driver, InputSystem and native input driver. It joins one SDL press and
+release on the captured virtual device to existing native reads, separating
+raw SDL state, host filtering and the final report to the guest. A distinct
+capture epoch prevents reads from an earlier owner session from being
+credited after reopen. The diagnostic defaults off. The live witness still
+needs qualification. Evidence is under `r11-format-a-event-witness-v1`.
+
+The private input-witness overlay also linked against the combined R11
+Release after rebuilding the SDL constructor and its factory together. Its
+launcher passed isolated System, controller-device and storage preflight.
+It retains the genuine Format cancellation and one stock numeric-keyboard
+press, with a new writable research mount and read-only checkout and input
+directories. The one-press run and a separate Format commit and cold reopen
+remain open. The link and runner are under `r11-format-a-witness-combined-v1`.
+
+The first launch attempts stopped in the private harness before starting
+the guest. After checking the imported helper and the isolated tmpfs pins,
+the third attempt created the dedicated virtual gamepad but SDL could not
+enumerate it. The controller closed and removed its node. An independent
+mount check found that the earlier read-only binding carried `nodev` on
+`/dev/input`. The harness now uses the same device-capable binding as the
+owned Guide replay and pins the earlier build's source snapshot. The stock
+Format input witness still needs a real guest run. See
+`r11-format-a-witness-combined-v1/private-pad-mount-audit.json`.
+
+After exposing the exact shared Format lock, attempt 05 admitted the
+isolated Release, observed the virtual pad on slot zero, and started the
+application. Standard mount setup reported that the installed-system source
+was unavailable. The harness closed before sending controller input.
+The process exited zero, the controller closed, and the installed System
+digest stayed intact. This startup refusal leaves Format input, commit and
+cold reopen unverified. See
+`r11-format-a-witness-combined-v1/r11-format-a-witness-05/result.json`.
+
+## December 10 Release build and native Editor handoff
+
+The Linux Release build linked the application and all five direct test
+executables from the measured checkout. Its lowest recorded project free space
+was 31,727,415,296 bytes. The reused generated header reports `2418ae0aa3`.
+The build request records checkout `678d9f10df35` and the dirty source hashes.
+Generate the version header from the accepted release source before packaging.
+The initial suite run passed network, VFS and UI.
+Restoring an independent `/dev/shm` mount in the private test namespace
+resolved the base suite's mounted-volume case. The full base rerun passed.
+
+The first full kernel run exposed test isolation defects. A media test raised
+the process-wide reserve for the common filesystem above its capacity and
+affected later kernel fixtures. Two following cases passed alone and failed
+when run after the space-refusal test. The refusal now has its own direct test
+process under `[.media_reference_native_space]`. The ambiguous Task regression
+also indexed an unallocated second deque element. It now appends a duplicate
+of a live row so the lookup actually encounters both generations. After
+relinking just the test executable, the full kernel rerun passed 282,325
+assertions and the separate space-refusal case passed 15. With a verified
+private System image and fixture state on one mount, the installed codec and
+profile-default cases passed 68 and 155 assertions. The installed profile
+suite still reported 15 failed assertions across save ownership, checkpoint
+metadata and publication. Two earlier asset-capture failures cleared, and
+the expanded writer case reached a failed roster-commit assertion.
+
+The current Linux Release opened the original 17559 Avatar Editor through
+Guide Settings, Profile, Edit Profile and Avatar. GamerProfile bound both
+`0x646` and `0x647`, the Editor launch returned zero and title `584D07D1`
+became the foreground title. The first captured Editor image was blank.
+The harness requested window close immediately after the title appeared.
+The native teardown logged its entry and the inferior exited on SIGSEGV.
+The same run logged repeated unresolved `XamPngDecode` calls. The two
+observations do not identify a common cause. Both installed System receipts
+verified the retained source bytes and all owned processes were reaped.
+
+The supplied Metro maps identify PNG decode at `0x816B11C0` and extended
+encode at `0x816B1140`. The original XAM wrappers send `0x24002` and `0x24001`
+to app `0xFE` with `0x1C` and `0x20` byte requests, respectively. The stock
+Editor decode call at `0x920B8840` supplies the input and output buffers and
+their byte counts, with the final three parameters zero. The Editor also
+imports extended encode for its capture/save path. Qualifying this family
+requires the original request owner and completion behavior in both TITLE
+and SYSTEM, as well as the rendered and saved result.
+
+The pinned 17559 XAM image traces both requests through app FE's
+`0x816BD930` provider. Its image family calls `0x816B10A8`, which
+dispatches decode to `0x816B0D98` and encode to `0x816B0BA8`.
+`0x816A3128` takes the direct route only for SYSTEM with no overlap.
+It uses the start path for TITLE and overlapped SYSTEM requests.
+The image handler completes a supplied overlap through `0x816A2588`,
+with the HRESULT and the handler's byte-result word. Decode checks both
+dimensions against 2048 and compares the linear or surface extent to the
+supplied output capacity before writing rows. The optional surface path
+has its own stride and finalization. The trace is static evidence for
+implementing the guest route and qualifying its buffer leases. See
+`cache-committed-members-final/png-stock-protocol.json` under the
+`r12-durable-release-current-v1` evidence directory.
+
+The linear synchronous `0x835` route now binds the pinned native export
+through the same original-caller executor. It borrows the compressed
+input and writable output backing for the native call and preserves the
+native HRESULT. The direct kernel content/ABI tests passed 275 assertions.
+See `native-png-linear-build/direct-result.json` under the same evidence
+directory.
+
+The isolated direct launch of the supplied Avatar Editor title
+`584D07D1` reached its dashboard with a visible 3D avatar and textured
+menu tiles. Eleven sampled TITLE calls to `0x835` returned native zero,
+with the final sample at observation 64. Four owned frames, a normal
+close and matching System hashes are retained under
+`native-png-linear-build/editor-direct-observation`. The separate
+Dashboard run stopped at the first Guide capture, which still showed
+Dashboard Home. It provides no Editor handoff evidence.
+
+The encode handler reads input rows from base, width, height and stride.
+Its output capacity is an in/out DWORD read before encoding and rewritten
+from the writer's remaining count. Bit 0 of the encode flags selects the
+alpha lane. The legacy export supplies flags zero and forwards its overlap
+as the final extended argument. The synchronous route lends a private
+capacity word so a later guest write cannot enlarge the admitted output
+buffer. It bounds the returned count and copies it back after the native
+call. The Linux Release linked. Its focused kernel content/ABI run passed
+288 assertions and its default kernel suite passed 282,354 assertions.
+See `native-png-encode-build/{application-result,direct-result}.json` and
+`native-png-encode-build/full-kernel-complete-run/result.json`.
+The supplied GamerProfile image has two concrete synchronous consumers.
+`0x90109F80` and `0x9010AD54` decode into 16 KiB linear buffers, and
+`0x90109FF4` and `0x9010ADDC` use legacy encode with no overlap to produce
+32 × 32 pictures from 128-byte source rows. Metro Dash's `0x922949F4` calls
+EncodeEx with flags zero and forwards the caller's overlap. The two guest
+paths make both synchronous and asynchronous encode relevant to this gate.
+
+The matching Metro Editor maps identify `0x923116D4` as the `0x836` import.
+The capture job's vtable at `0x92006FB4` gives the submit routine at
+`0x92207070` and the source-buffer cleanup at `0x922070C8`. The call at
+`0x9220709C` passes the packed pixels from `job+0x2C`, width and height from
+`+0x34` and `+0x38`, stride equal to four times width, and output from
+`+0x3C`. The count lives at `+0x40`, the flags are 1, and the embedded
+overlap starts at `+8`. The Editor translates `0x800703E5` to `0x8000000A`.
+Its submit path at `0x92206638` zeroes the 28-byte overlap before calling
+the job vtable. This capture submits without a caller event.
+Its poll at `0x92206730` waits for that overlap's status to leave `0x3E5`
+before running the job's completion method. Its cancel at `0x922066C8`
+calls `XMsgCancelIORequest(overlap, 1)` at `0x922066F8` before cleanup.
+`0x92207058` returns the resulting output pointer and count to the next job.
+This is a separate lifecycle from the appearance settings write through 5E4.
+
+Native Start stores the same overlap in the copied XMsg envelope at `+8`
+and installs the envelope at `overlap+8` before publishing pending status.
+The FE image provider calls common Complete from `0x816B1120` using that
+overlap. Complete writes the count and extended HRESULT before the terminal
+status store at `0x816A2630`. The encoder's scratch count therefore has to
+reach the original count word before that store. The scope must authenticate
+the copied FE request and its Task rather than correlate a reused overlap
+address alone. The provider may finish before the outer wrapper returns.
+Buffer access ends at publication, while native envelope and Task retirement
+have their own completion boundaries. The original Cancel at `0x816A26F8`
+uses the active envelope and Task for `wait=1`. The current fallback Cancel
+only waits on the caller event once dedicated media and format routes have
+been considered. Async encode needs its matching native Cancel route and
+retirement proof before the Editor can safely reclaim the job. The optional
+decode surface also needs its matching ownership path. The pinned bytes and
+instruction evidence are in `native-png-encode-build/native-encode-lifecycle-static.json`.
+
+The isolated Gamer Picture attempt on the encoder build showed the preset
+page with no selectable model before its authenticated main-menu deadline.
+The test issued no controller actions and closed normally. Stock System hashes
+and the six managed profile payload/header hashes matched the earlier
+rendered Editor run. At the same observed `5DE` local manifest read the
+rendered run returned zero, while the preset run returned `0x8007065B`
+before its first logged PNG decode. The stock F3/600003 handler at
+`0x81982518` resolves the user with mask 7 and then reads the dashboard
+avatar setting `0x63E80044`. The native wrapper's terminal result alone
+cannot determine which stage failed. Both runs recorded successful linear
+decode samples. The preset run did not exercise picture submit or save.
+See `native-png-encode-build/gamer-picture-observation` for the capture,
+controller record, exact build and exit receipts.
+
+A second run of the same encoder ELF with register cuts reached the rendered
+model and Editor main menu. At `0x81982544` the mask-7 user lookup returned
+zero. Both avatar settings calls and the public `5DE` return also returned
+zero. The test closed normally and preserved both System hashes. This
+qualifies the observed successful read path on the encoder build. See
+`native-png-encode-build/manifest-provider-observation-03/verification.json`.
+
+Another Gamer Picture attempt captured the failing route with the same ELF.
+The mask-7 user lookup again returned zero at `0x81982544`. This time the
+settings read returned Win32 `0x65B` at `0x81982488` and the title received
+`0x8007065B`. Static inspection identifies the read as FB/B000C, submitted at
+`0x816B17E4` with a `0x28`-byte payload. FB dispatches it through `0x8190A518`
+and `0x8190A000`. The read wrapper maps both a negative Start result and a
+nonzero synchronous wait result to `0x65B`. The next narrower boundary is
+the original Start and FB completion status. The failure preceded picture
+submission and the process closed normally with both System hashes intact.
+See `native-png-encode-build/gamer-picture-observation-02/xenia.log`,
+lines 6680–6685, and its exit receipt.
+
+The follow-up confirmed that the candidate has the pinned `0x22A` bridge
+installed at `0x816B16A8`. The failed run reached that export and recorded
+the same `0x65B` on return, with no recorded FB producer or completion cut.
+The reported runtime failure belongs to the bridge's shared settings reader.
+FB/B000C provides the reference contract for resolving the reader mismatch.
+The reader's existing bounded Debug trace now includes single-account
+dashboard reads by explicit XUID. It records the failing capture, lookup or
+publication stage.
+See `native-png-encode-build/manifest-provider-observation-04/xenia.log`,
+lines 2266 and 6484–6492.
+
+The diagnostic Release relink loaded the same System and reproduced the
+successful branch. The bridged reader requested `0x63E80044` with a 16,648-byte
+capacity and published one 1,000-byte binary setting. The candidate returned
+zero in the reader and public manifest export. The guest closed normally
+with System preserved. The outer log parser then encountered a non-UTF-8
+debug line. The raw log and independent exit receipt remain available under
+`native-manifest-reader-observation-build/reader-observation-02`. Lines
+52227–52264 contain the matched read. The failing reader stage remains open.
+
+The settings reader also returned an error when a different thread held
+the kernel namespace lock during a host-only Account inventory check.
+A controlled test reproduced this for both signed-in and signed-out XUID
+reads, before any mount could wait for the namespace. The inventory now
+uses its existing profile metadata lock. The actual registered mount still
+validates the source and acquires the namespace outside that lock, and the
+reader still checks the exact identity at publication. See
+`profile-read-namespace-qualification/control/specific-regression/catch.xml`.
+The control failed four assertions. The corrected executable passed 99
+assertions in the focused contention case and 787 across the settings
+reader suite. That suite still covers rejection of an actual contending
+profile metadata owner during publication. The earlier stock Editor failure
+did not record enough internal data to tie it to this particular defect.
+See `profile-read-namespace-qualification/corrected/{direct-result,provider-result}.json`.
+
+The corrected Release reached the stock Editor main menu with the offline
+profile's model and accepted controller input through Awards to Gamer
+Picture. The stock scene rendered the same avatar and displayed “This
+feature is only available with an Xbox Live profile.” It offered Back and
+the test closed normally with both System hashes preserved. This qualifies
+the observed offline restriction on this capture action. The local
+appearance edit and durable Save and Exit path remains a separate test.
+See `profile-read-namespace-qualification/corrected/gamer-picture-controller-route-02`.
+
+The same corrected Release accepted a separate local Hair Color change.
+The model preview changed from brown to black, and controller input reached
+the stock Save and Exit action. The Editor's manifest write returned
+`0x80070525` at `0x920C27A8` and displayed its stock storage error. The
+profile's manifest and appearance hashes matched before and after, and
+the profile sync cut did not run. Current source maps `0x525` from the
+bridged settings writer when its writer capture yields no model. The earlier
+roster-preparation refusal is a candidate for this run and still needs a
+matching receipt. The capture harness lost its owned process after the
+error frame and reaped the isolated case. Both System hashes matched.
+See `profile-read-namespace-qualification/corrected/stock-local-appearance-save/{save-result.json,post-save-frame.png}`.
+
+### Bootstrap roster alignment and local avatar writes
+
+The unchanged-owner startup alignment can wait for the old Guide frame while
+the Editor is rendering on its title path. The original preparation paused all
+occupied profile database models during that wait. The alignment now retains
+its slot, Account and source reservations, and excludes writers at native entry
+instead of preparation. Ordinary roster changes retain the earlier exclusion.
+Native entry validates the source again and either pauses all affected models or
+unwinds the pauses it acquired. A real in-flight writer can still refuse native
+entry, and cancellation releases the prepared alignment.
+
+The focused Release test passed 184 assertions for writer admission, real
+contention, cancellation and unchanged-owner publication. The unchanged-frame
+and reader filters passed 597 and 787 assertions respectively. Receipts are under
+`r12-durable-release-current-v1/bootstrap-alignment-gpd-write-qualification`.
+
+On the same build the stock Editor's Save and Exit action changed the durable
+local appearance from SHA-256 `e274e4adc15d…` to `b8734a2547db…`. The XUID and
+body type matched. A second process opened the same disposable store without
+reseeding, read the exact saved appearance and rendered the dark-haired model.
+Both processes closed normally and both installed-System copies were preserved.
+See `stock-local-appearance-save-01/save-result.json` and
+`stock-local-appearance-restart-01/{restart-result.json,editor-4.png}` under that
+qualification directory.
+
+The stock Save and Exit action still returned `0x80070002` from `5E4` before
+reaching the Editor's ProfileSync call. The matching XAM image shows a successful
+settings write proceeds into the temporary `ProfileAssetCache` mount, then
+writes the avatar asset list under `AvatarAssets`. A `Partition1` open returned
+`0xC0000043` immediately before the manifest error in the same log.
+
+A replay with original PPC cuts confirmed a second failure path. The
+appearance bytes again reached disk, while the host published profile-setting
+completion `0x65B`. The settings return at `0x8198285C` was `0x65B`, and the
+Editor received `0x8007065B` before the asset-cache mount. The remaining
+in-process transaction stage responsible for that return needs its own receipt.
+See `stock-local-appearance-cache-trace-01/save-result.json` and `xenia.log`.
+
+### Storage root coordinates used by the stock avatar cache
+
+The matching 17559 XAM uses the local XUID to obtain its profile device
+before opening the temporary asset-cache mount. A diagnostic replay captured
+this sequence on an unedited Save and Exit call. The profile-setting writer
+returned zero, the read-only HDD root open from `0x8167D310` returned
+`0xC0000043`, and device resolution returned Win32 `2` at `0x816DBC9C`.
+The temporary mount propagated `0x80070002` to the Editor before the asset
+list writer or ProfileSync ran. See
+`save-causal-build/observed-save-01/xenia.log`, lines 8051–8062, under the
+same qualification directory. The replay deviated before reaching the intended
+Hair Color selection, so its unchanged profile is a control for this native
+failure path.
+
+The HDD root enters host storage as an empty relative coordinate. Converting
+the concrete path back to a lease coordinate yielded `.` for the same directory.
+That derived value looked like invalid ancestry to the conflict check, so a
+descendant's reservation blocked a non-structural root open. Lease tracking and
+overlap checks now use the same empty coordinate for the retained directory
+itself. Guest-supplied dot paths still fail validation. A descendant remains
+exclusive and a structural rename of its parent still fails with the
+reservation live. The controlled Release fixture failed two assertions before
+the change and passed 23 after it. The corrected stock guest also opened the
+HDD root successfully during startup. See `volume-root-coordinate` under the
+same qualification directory.
+
+The full VFS executable passed 10,338 assertions with the corrected storage
+objects. The direct base executable passed 31,012 assertions with an isolated
+`/dev/shm` mounted as its own filesystem. In the first base run the sandbox made
+`/dev/shm` a directory on its synthetic `/dev`, which failed the test of host
+mount-root format eligibility on both the old and corrected storage objects.
+The same case passed with the separate mount on both builds. The initial
+failure and corrected results are retained in the qualification directory.
+
+The edited Save and Exit replay on the corrected executable still failed.
+All 16 controller actions reached their expected sequence and the Hair Color
+choice rendered. Before Save, an original SYSTEM avatar Finalize completion
+returned without the host's matching client-publication receipt. The service
+recorded its first uncertain state at site 52, and `5E4` was refused with
+`0x8007139F`. The selected appearance stayed unchanged on disk in this run.
+The case exited with status 1, reaped all owned processes, and preserved both
+System copies. This failure occurred before the repaired root open could be
+exercised by Save. The next check is to pair this completion's entry, client
+status store and return against the actual overlap, envelope and Task. See
+`volume-root-coordinate/corrected/observed-save-01/{save-result.json,xenia.log}`.
+
+The diagnostic retest on the corrected storage objects exercised a separate
+failure. The edited GPD and its Done record were durable, and the model commit
+guard was acquired. `TryCommitSnapshotCache` then returned `EBUSY` before
+model/cache publication. The bridge completed with `0x65B`, and the Editor
+returned `0x8007065B` before the temporary avatar cache mount. The process
+closed normally with the changed appearance on disk and both System copies
+preserved. This pins the intermittent settings failure to the final VFS cache
+admission. Its refusal can distinguish namespace contention, changed capacity
+and a live entry. The probe captured the aggregate status, so those cases
+remain unresolved. The probe did not reproduce the separate missing client
+publication receipt. See
+`volume-root-coordinate/completion-probe/observed-save-01/xenia.log`,
+lines 10672–10679, under the same qualification directory.
+
+### Ordinary settings publication across namespace contention
+
+A narrower replay identified both points of contention on an edited Save and
+Exit. One run reached durable Done and failed to acquire the namespace for
+cache preparation. The second reached final cache admission and recorded
+`kNamespaceBusy`, with the same durable state. In both runs the `5E4` settings
+callback returned `0x8007065B` after writing the appearance and before the
+native asset-cache operation. Both guests closed normally. See
+`volume-root-coordinate/cache-admission-probe/observed-save-{01,02}/xenia.log`.
+
+Ordinary settings transactions now wait for the namespace during cache
+preparation, before entering the filesystem and model publication guards.
+If final admission encounters namespace contention, it drops both guards,
+lets the competing namespace owner leave, and revalidates the original
+prepared plan. The same pending request and durable intent remain owned
+through handoff. The first implementation permitted one revalidation. After
+a stock run observed two successive refusals, the retry path uses a 250 ms
+budget for revalidation work following actual contention. There is no sleep
+or periodic wake. Native SAVE callers retain nonwaiting admission, and
+retired sources, active entries and exhausted contention retain their errors.
+
+The direct regression held the namespace on a second thread and observed the
+physical Done record. The control incorrectly completed early and returned
+`EBUSY`. The corrected writer waited, committed the original model generation
+once, and exposed the new setting. The focused test passed 57 assertions, the
+GPD transaction group passed 1,355 and the publication phase group passed 403.
+See `volume-root-coordinate/settings-handoff` under the same qualification.
+The first fixture's observer attempted to read the guarded journal during
+publication. It was replaced with passive observation of the final filename,
+and both controls and corrected executables were relinked with that fixture.
+
+The one-handoff diagnostic also recorded an actual final `kNamespaceBusy`
+followed by successful model/cache publication. The native settings callback
+returned zero. The guest then opened the HDD root and queried its size
+successfully. The subsequent profile-device search looked for
+`F1411111FE017751` under the profile content type when the local profile's
+actual XUID was `E0300000EDF06641`. The lookup returned Win32 `2`, which
+propagated through `5E4` as `0x80070002`. See
+`volume-root-coordinate/settings-handoff/terminal-probe/observed-save-01/xenia.log`,
+lines 9928–9942.
+
+The guest `_snprintf` integer conversion computed an unsigned remainder with
+a signed quotient. The old algorithm reproduces the malformed XUID exactly.
+The formatter now divides the unsigned magnitude throughout, including signed
+minimum-value conversion without signed overflow. It preserves the original
+profile identity and directory names. The control failed seven of 12 direct
+assertions. All 12 pass with the corrected formatter, covering uppercase
+profile-style formatting, full-width hexadecimal, octal and decimal, signed
+minimum and ordinary 32-bit formatting. See
+`volume-root-coordinate/settings-handoff/integer-format` under the same
+qualification directory.
+
+The integrated Release with both changes passed the focused formatter,
+transaction and publication-phase groups. Its first native run stopped on an
+unaccepted Right input in My Features. The follow-up verified that focus was
+still on Hairstyles before retrying that input, then reached Hair Color and
+Save and Exit. The stock Avatar Finalize path again returned without a matching
+client-publication receipt. The later `5E4` request returned `0x8007139F`
+before the settings callback or device lookup. Both System copies matched, the
+guest's appearance stayed unchanged, and all owned processes were reaped.
+That attempt stopped before exercising the corrected stock device lookup.
+See `integer-format/{integrated-result.json,observed-save-01,observed-save-02}`
+under the settings-handoff qualification.
+
+### Stock profile Account mount after Avatar save
+
+Two isolated stock Editor runs changed Hair Color, submitted Save and Exit and
+committed the same updated appearance to the dashboard GPD. The native settings
+caller returned zero at `0x8198285C`. Stock XAM opened the HDD volume, queried
+its capacity and resolved the full, correct profile path. The separate asset
+cache update then failed in both runs. The intermittent missing Avatar Finalize
+receipt from the earlier run did not recur in these two edited saves.
+
+The matching 17559 XAM first tries its native roster, then enumerates local
+profiles when that lookup misses. It found the offline profile in that fallback
+and invoked `FE/0x23004` synchronously. The request gives the provider a native
+device DWORD at `+0x00`, an offline XUID QWORD at `+0x08` and a borrowed Account
+output pointer at `+0x10` in a `0x18`-byte packet. The provider derives a private
+mount alias and checks the package path before reading and authenticating the
+`0x194`-byte `Account` member. This path is separate from Afterdark's host
+profile roster and Account load.
+
+A repeat with the same disposable profile submitted stock Save and Exit with
+its current appearance. The path builder succeeded and `NtQueryFullAttributesFile`
+returned `STATUS_SUCCESS` at the original package-check caller. The stock
+helper `0x816E0540` rejected the directory attribute in its file-only branch.
+The next disposition returned `0x80070003` and the Editor asset-cache call
+returned `0x80070002` before native Account I/O. The fixture has an existing
+`Account` member inside a loose profile directory and a `0x148` legacy aggregate
+sidecar. This identifies the package-file presentation as the first failure in
+this request. The underlying Account payload was never read by this consumer.
+
+Keep the kernel's truthful directory attributes. The storage/profile boundary
+must publish a validated native package view of the same profile before stock
+XAM mounts it. Existing loose-profile repair can replace missing or empty
+aggregate metadata. The mount census activates a signed `CON ` layout only
+after it exists. `FreshProfileConEpoch` can preserve the exact legacy sidecar
+and payload through that transition. Its production repair caller needs the
+exact Account/source admission and complete metadata from the
+[native package producer](#recovered-native-container-headers-2026-11-25).
+
+New profiles need the same package contract. Both registered `230` and host
+creation end in `CreateInitialPackage` through `CreateProfileDetailed`, using
+the loose package recipe. The recovered metadata producer and source binding
+therefore belong in both initial publication and legacy repair. Keep new
+creation inside its existing transaction and require the repair transaction
+to preserve existing Account, XUID, GPDs and owned content. Validate the
+resulting file view with `FE/0x23004`, the Account read and the asset-cache
+update, then repeat Save and Exit and cold reload.
+
+The V13 wizard now has a runtime example where initial storage writes and live
+attribute lookup both succeed, and `FE/0x23004` still rejects the loose package
+view. The [Metro lifecycle trace](17559-metro-avatar-lifecycle.md#current-runtime-evidence)
+records that distinction. The installed 17559 XAM was reverified against the
+original cold-create cut. All 14 function windows, 46 direct edges and 12 ABI
+pins matched the retained contract. See
+`ordinary-signed-profile-20261211-v1/metro-cold-profile-producer-pins-v13.json`.
+
+The current `230`/`234` route owns a host-created result, while the original
+nonblocking `230` worker allocates and frees a guest task packet. Both result
+calls need the same producer's ownership. Native `8167EFC8` obtains the real
+console ID, selected-device identity, localized XUID spelling, title name and
+default/title pictures for its complete `0x93D6` metadata. Its original task
+passes that metadata to `81686DA0` after the first directory operations. Those
+directory operations and the raw creation must share the exact absent-package
+claim. `StfsCreateDevice` currently opens an existing folder policy or a packed
+read-only PIRS container. The provisional, writable CON has a distinct absent
+before-state and requires the corresponding private member mount. Its native
+Account and direct checkpoint/close receipts can then feed the same signed
+package verification and durable publication as later SAVE operations.
+
+The current `ContentMutationOwner` already journals and recovers a complete
+initial tree with its Header. `NativeFolderContent` already recognizes a
+verified signed package during source mount preparation. The V14 candidate
+reuses that policy preparation for one newly committed package. The new HDD
+entry retains the policy, and a raw open follows the same existing backend
+used after restart. The folder's Account and member layout stay in place.
+The exact source, mount and policy checks happen before the entry can become
+visible, without rebuilding the existing tree. The component fixture starts
+from already signed bytes and compares the mounted raw read with the persisted
+header. The guarded V14 Release build completed with its Git index preserved.
+The two direct package-publication cases passed 75 assertions. The regular
+package case retains an open sibling on the same mount. The signed case
+checks rejection of a stale generation, raw file attributes, exact signed
+header reads and unchanged Account bytes. All five V14 executables then
+passed directly with 31,369 base, 11,204 network, 285,330 kernel, 10,834 VFS
+and 4,863 UI assertions. On the existing disposable signed profile, the
+stock Editor reopened at the previously saved hair color and exited normally.
+The saved swatch matched its reference exactly. Account, GPD, Header,
+AvatarAssets and installed System hashes matched before and after. This
+was a read-only replay of the saved appearance. The original wizard still
+needs its writable staging
+mount and authenticated producer. A separate retained-stage prototype demonstrates the
+mutation layer with detached synthetic members, but duplicates the current
+creation preparation and supplies no guest writable mount. Reuse the existing
+creation namespace and finalization within one owner as the native participant
+is introduced. For existing profiles, keep the authenticated Account and
+complete historical before-image under the existing repair authority.
+
+The current checkout's streamed importer uses a completion receipt that holds
+both package and Header reservations through consumer publication. That code
+landed after the archived private-stage prototype. The prototype was rebased
+in an isolated source directory so ordinary creation, streamed creation and
+private staging can share the namespace reservation and journal preparation.
+The rebase preserves stream withdrawal, exclusive completion custody and
+restart reobservation. The isolated Linux test executable passed 80 cases and
+7,362 assertions for private-stage interruption, ordinary package mutation,
+stream publication custody and restart recovery. All seven affected base
+objects were rebuilt against the rebased header. The candidate remains
+isolated from the checkout. Source and test evidence are under
+`ordinary-signed-profile-20261211-v1/rebase-cold-package-reservation-v15`.
+
+The follow-up isolated candidate passes the two existing reservations to the
+completed-publication owner after durable Done. A test forces an unrelated
+root to fail before commit, then commits on the actual root and closes the
+producer. Writes to the real Account and Header remain fenced until the
+consumer releases its owner. A mismatched receipt is refused. The Linux run
+passed 81 cases and 7,409 assertions, including the earlier recovery and stream
+checks. This qualifies storage ownership. The live publication path still
+needs to prepare its raw policy from the admitted Header and package layout
+while those fences are held. Ordinary-source recapture is outside that
+admission. The candidate and test receipt are in
+`ordinary-signed-profile-20261211-v1/cold-package-reservation-custody-v16`.
+
+The V17 component captures the committed package layout and Header through
+those same held reservations. It checks the exact receipt key and physical
+identities before accepting the layout. The binding records the originating
+ordinary source so it can still qualify after reservation release. The
+test refuses ordinary capture while fenced, a mismatched key, and an open of
+the same host path without the original source lineage. The isolated Release
+rebuild covered 14 affected base-library objects and the direct executable
+passed 81 cases and 7,426 assertions. These results cover synthetic committed
+bytes and a private scoped observation. The native profile producer and
+public mounted-file handoff remain unverified. The source patch and direct
+test receipt are in
+`ordinary-signed-profile-20261211-v1/cold-package-publication-observation-v17`.
+
+V18 connects the initial publication receipt to the same signed Header
+validator used on a cold mount. It checks the exact committed member census.
+The retained namespace policy binds the committed values to the registered
+source without carrying its temporary metadata guard into the VFS join.
+The mounted tree attaches the validated raw leaf in place. The existing
+ordinary package path keeps its ordinary storage checks. The new regression
+commits a signed fixture with both reservations still held, tests rejection
+of stale source and mismatched package identity, then opens and reads the
+normal raw file after the owner releases custody. The guarded Release build
+and direct qualification are in progress.
+
+The next native boundary uses the original raw XFile identity throughout.
+At `0x81686EE0` the original constructor calls `NtCreateFile` with
+read/write access, share access 1 and disposition 2 or 3, controlled by
+bit 16 of its flags argument. The constructor copies the returned handle
+into the `0x58` mount packet at `+0x18`. It writes signature class 2 at
+`+0x53` and calls `StfsCreateDevice` at `0x816871B8` while the device is
+still provisional. The existing read-only packed branch accepts class 4
+and existing folder mounts require an authenticated Header before image.
+The initial writable operation needs an exact handle-owned stage before
+either of those normal open paths.
+
+The stock profile worker calls the direct Flush and Close workers at
+`0x81686D48` and `0x81686D54`. The surrounding routine returns its saved
+result in r31 at `0x81686D58`, independently of both returns. The close
+worker also preserves its own earlier status across the dismount call.
+The producer integration needs the actual raw checkpoint and dismount
+receipts before it can publish the new profile for sign-in. The pinned
+instructions and kernel import rows are in
+`ordinary-signed-profile-20261211-v1/metro-cold-profile-raw-create-handoff-v18.json`.
+
+Inside the provisional member mount, the cold Account branch calls the
+original file-open wrapper at `0x81686BDC` with disposition 2. It retains
+the returned handle in r28 and validates the input Account. The original
+selector-1 obfuscation at `0x81686B7C` consumes `0x17C` bytes. A synchronous
+write at `0x81686B94` sends exactly `0x194` bytes on that same handle. The
+worker checks the transferred count. It passes r28 to the actual
+`NtClose` wrapper at `0x81686CF4` and continues cleanup independently of
+the wrapper result. This is the contour that must attach the private
+Account member, its real write and its terminal close to one create owner.
+The existing-profile Account read and rewrite enter other branches and
+retain their existing authorization.
+
+V19 isolates the Account store behind the existing initial stage. It
+accepts a whole envelope on the stage's exact private file and uses the
+observed write count, retained file identity and completed close to admit
+the Account to the same initial journal as the sibling profile files. An
+abandoned writer cannot be filled by the fallback recipe. Cancellation
+revokes new writes and keeps the fences until an already-open file closes.
+The isolated Linux executable rebuilt 14 affected base-library objects and
+passed 655 assertions in the initial-stage cases. Those cases cover exact
+byte persistence, incomplete close, duplicate admission, cancellation with a
+retained writer, and destruction without a close receipt. The stock Account
+codec and kernel File admission remain outside this storage component.
+Verified instruction pins, the candidate patch and its test artifacts are under
+`ordinary-signed-profile-20261211-v1/cold-package-native-account-writer-v19`.
+
+The Metro no-extra Header path writes `0x344` bytes of prefix,
+`0x93D6` bytes of metadata and `0x8E6` actual zero padding before
+the class-2 mount. The mount copies the 36-byte descriptor from the same
+metadata and uses a `0xA192` context. The later `C628` checkpoint rewrites
+`[0,0x971A)` on the same raw file. The extra-length field is zero, so that
+checkpoint skips its second write and retains the original aligned padding.
+The signed Header validator still authenticates through `0xA000`.
+
+The V20 component records those bounded writes and checks the provisional
+packet against the staged bytes and expected profile identity. That stage
+can accept the original descriptor before the member allocation updates it.
+The checkpoint then uses the existing signed Header validator and returns
+owned bytes for publication. The isolated Linux executable passed two
+cases with 43 assertions, including rejection of mismatched mount fields
+and incomplete initial writes. It accepted a genuine local signature over
+the retained aligned bytes and refused the same Header after tampering.
+The containing guest operation still owns
+the actual File and Device, Control 4, Flush, dismount and publication.
+The verified 28 instruction words, seven branch targets and candidate
+sources are in
+`ordinary-signed-profile-20261211-v1/cold-package-native-con-header-v20`.
+
+The stock allocation checkpoint brackets the original device at
+`0x81680EA4` and `0x81680FA4`. Control 2 allocates, Control 3 returns the
+36-byte descriptor, and the native caller checks both results. It compares
+all 36 bytes against the descriptor in its raw Header context. On change it
+signs and writes that Header, sends the same descriptor to Control 4, then
+checks the raw Flush result. The Control 4 return is discarded, so final
+publication must capture that acknowledgement independently.
+
+V21 joins the private Account writer and staged profile members to the
+existing canonical STFS allocator. The stage matches the actual stored
+member digests and transfers the already-owned recipe buffers in journal
+census order. That supplies stable allocation bytes without reopening or
+hashing each staged file again at the handoff. Commit retains the existing
+on-disk revalidation. The retained allocation reader loses permission when
+the new-package stage retires.
+
+The isolated integration test passed 66 assertions. An actual canonical
+descriptor and hash proof were built from the sealed members. The fixture
+signed that descriptor with the local CON signer, committed the Header and
+members through the ordinary initial journal, and re-read the exact stored
+bytes. The underlying stage suite also passed 655 assertions after rebuilding
+14 affected base objects. The original guest control carrier did not run.
+The native close path still needs to preserve the resulting compact map with
+the signed Header. The existing canonical readers require a validated legacy
+before-image, so a fresh native package needs an explicit absent origin.
+The source, tests and 13 verified words and seven branch targets are under
+`ordinary-signed-profile-20261211-v1/cold-package-member-allocation-v21`.
+
+V22 adds a proof-bearing `XEPCM003` map for an exact absent-before native
+create. The allocation retains the sealed stage source and its package and
+managed-volume identities. The compact encoder reuses the member digests
+already checked by the initial journal. It binds the map only when the real
+aligned Header is locally authenticated and carries that allocation's
+descriptor. The proof-only and full cold readers recognize the absent
+origin. Formats `001` and `002` still require a valid legacy before-image,
+and subsequent canonical edits preserve the original lineage.
+The isolated Linux integration case passed 93 assertions. It rejected a
+locally signed Header with a different descriptor and a checksummed
+`002` map with its legacy origin missing. It committed the `003` map with
+its original signed bytes, closed and reopened the managed volume, and
+reconstructed the exact descriptor and nested member proof through the
+full cold decoder. The stage cases passed 655 additional assertions.
+The existing mounted raw-package consumer compiled against both proof
+markers. The candidate, build inputs and test results are in
+`ordinary-signed-profile-20261211-v1/cold-package-fresh-canonical-map-v22`.
+
+Live raw creation can use the existing managed-leaf dispatch only after the
+real device and parent directories resolve. `OpenFile` refuses a missing
+parent before consulting a leaf policy. The initial operation must therefore
+join the stock directory work before admitting its temporary exact-leaf
+policy. Its raw handle also survives independent references from
+`StfsCreateDevice` and the member mount. Use actual guest handle release and
+dismount receipts to qualify publication. A File destructor alone provides
+no evidence of the original close result.
+
+The stock Account wrapper maps its Win32 disposition 2 to NT
+`FILE_OVERWRITE_IF` (5), forwarding it at `0x8171C090`. The same stock close
+path may revisit the Flush worker before it calls `IoDismountVolume`, then
+calls `NtClose` at `0x81681140` with the original raw handle retained at
+owner offset `0x14`. The close worker saves a separate status across these
+calls. These distinctions matter for a truthful initial create receipt.
+The checked instructions and branch targets are in
+`ordinary-signed-profile-20261211-v1/cold-package-provisional-stfs-mount-v23/metro-provisional-close-contract.json`.
+
+V23 puts the provisional Account file behind an exact managed-device VFS
+mount. The selected parent uses the registry's admitted storage projection.
+The member device refuses opens before mount admission and after withdrawal,
+including a foreign capability or an unscoped open for the same name. It
+admits stock disposition 5 and allocates from the actual closed private
+Account writer. The signed Header is bound to the returned descriptor and
+its bounded allocation before the transaction can proceed. The signed
+allocation and VFS integration cases passed 170 assertions together. They
+covered aborted mount preparation, a wrong packet, duplicate/raw opens,
+member close before allocation, wrong descriptor, mount removal and
+unpublished recovery. The base stage cases passed another 655 assertions.
+The host fixture exercised the existing VFS registration and file open.
+It directly invoked the shared mount admission contract and does not
+qualify guest PPC, raw Flush, original dismount or publication. Results
+and inputs are in
+`ordinary-signed-profile-20261211-v1/cold-package-provisional-stfs-mount-v23`.
+
+V24 moves the raw Flush into the same initial-creation transaction. The
+private Header preparation reuses the existing plan, target reservations,
+file flush and parent-directory barrier. A later commit uses that exact
+prepared file without rewriting it. Before commit, recovery can abandon
+the private preparation with the package and Header still absent. A repeated
+Flush of the same staged bytes reuses the retained preparation. A different
+Header cannot replace it. The isolated signed commit and VFS mount cases
+passed 182 assertions, including rejection of an early Flush, durable private
+preparation, cancellation and recovery, and a signed commit followed by a
+cold reopen. The base stage suite passed 655 assertions. The original
+guest's package close result and native profile publication still need a
+joined runtime owner.
+`ordinary-signed-profile-20261211-v1/cold-package-durable-flush-v24`
+contains the exact test receipts and candidate patch.
+
+V25 exercised the provisional backend through the registered kernel exports.
+A real aliased XFile and guest mount packet reached `StfsCreateDevice`. The
+test verified both guest outputs, used `StfsControlDevice` to obtain and
+return the descriptor, and called `NtFlushBuffersFile` on a real XThread
+with its guest IO status block. `IoDismountVolume` retired the exact member
+device while the raw handle remained valid. `NtClose` then removed that
+original handle, and the private preparation recovered without exposing a
+package. The isolated kernel case passed 84 assertions. The package was
+driven by a fixture and still requires a stock wizard and resulting profile
+publication run. The decoded constructor also has a conditional
+`NtSetInformationFile` end-of-file call at `0x81686F3C` when the requested
+content size is nonzero. This zero-initial-size fixture does not exercise
+that branch.
+`ordinary-signed-profile-20261211-v1/cold-package-kernel-abi-v25`
+contains the test source, link recipe and qualification receipt.
+
+V26 joins the actual kernel return boundaries to the existing content
+publication. The exact mounted device must deliver the descriptor, the
+original raw handle must return from synchronous Flush, the guest must
+dismount the member device, and that same raw slot must leave the object
+table. Common teardown can retire a mount and clean up files without
+authorizing publication. The content manager holds one exclusive package
+claim and only consumes the captured terminal state once. The existing
+initial journal commits the already-flushed Header and the mounted HDD
+publishes its signed raw view. The two kernel cases passed 185 assertions
+for successful publication, live reopen, duplicate refusal, and recovery
+after teardown without a guest dismount.
+
+V27 attaches the raw file to the real managed-leaf VFS path. The package
+claim precedes the original guest directory operations. The backing stage
+waits for their actual parent entries and admits only the exact selected
+device, package leaf and issued operation capability. With no existing
+parent, it reports path-not-found without creating the ancestors. The
+real VFS rejects a foreign or unscoped open and does not expose the scratch
+file on disk. Both complete scoped cases passed 221 assertions. This
+backend and its regression cases are now in the checkout. The stock
+`230`/ `234` task must carry the claim through the actual account worker,
+join its durable result before completion, and release the native record
+through the original status consumer. The fixture creates the directories
+and drives the exact kernel exports, so a stock dashboard run remains
+necessary.
+
+`ordinary-signed-profile-20261211-v1/cold-package-original-raw-open-v27`
+contains the kernel result, checked source diff and a verified task contract.
+The stock allocator reserves `0xAC0` bytes, schedules the callback at
+`0x816DC2B0` with the same packet and puts the task reference at `+0xAB8`.
+The callback can run before `0x816DC57C` publishes the caller's result pointer.
+Its local-storage call at `0x816DC450` reloads the actual device, passes the
+XUID and the packet's Account bytes, and returns its saved HRESULT to that
+task. The status consumer checks readiness before it reads the final result,
+writes the XUID and frees the original task and packet. A mere numeric task
+address or a successful constructor return cannot substitute for this
+ownership and publication sequence.
+
+The guarded V18b build completed after the publication fixture's private
+test access was corrected. Its three focused cases passed 117 assertions.
+The five direct executables passed with 31,915 base, 11,204 network, 285,372
+kernel, 10,834 VFS and 4,863 UI assertions. These results identify the V18b
+source snapshot. The V27 integrated backend has its own guarded build and
+test queue.
+
+The V28 candidate binds the original local `230` and `234` operations to
+the same native task. It checks the selected device and copies the Account
+from the task's actual local-storage call. The raw and Account opens carry
+the existing device and file authorities, and the storage return publishes
+and re-reads the profile before letting the original callback report success.
+The completion path leaves pending records with the original status
+consumer. The partial kernel fixture passed 229 assertions, including
+refusal of a corrupt Account envelope and a valid envelope for a different
+Account. This fixture covers authentication and the live package, not the
+guest scheduler or dashboard wizard. The deferred call and worker frame
+pins matched the decoded 17559 image. A separate V28 Release relink and
+private stock wizard run are queued. The wizard requires actual original
+create/status results, a signed persisted Header and the observed same-user
+projection. Candidate sources, receipts and the runtime harness live in
+`ordinary-signed-profile-20261211-v1/cold-package-native-task-worker-v28`.
+
+The follow-up acceptance run uses the same privately created Account and
+the same Release executable. It launches the installed Avatar Editor, saves
+a stock hair color, and starts a second emulator process to check the saved
+checkmark. It checks the signed Header's native file and block hashes, the
+dashboard GPD's avatar setting at `0x63E80044`, and the matching XUID and
+body asset GUID. The save must change the appearance while preserving Account
+bytes. Cold reopen must preserve the committed package and cache. An empty
+signed AvatarAssets directory is valid for an appearance using installed
+stock assets.
+
+The verifier reproduced the signed member and appearance digests from the
+earlier saved Editor fixture. A derived absent-before map exercised the
+`003` parser and the negative checks rejected an altered GPD and a foreign
+XUID. The private Xwayland display also started successfully. The queued
+Editor test waits for genuine native wizard publication and sign-in. Its
+direct Editor launch isolates the package consumer. Dashboard-to-Editor,
+mini-creator, cancellation and in-game avatar acceptance still need their
+own runtime evidence.
+
+The retained Guide-to-Editor run records the 17559 `7DB` call copying its
+launch data, admitting the replacement and returning zero. The Editor
+became foreground, but the image was blank and closing ended in SIGSEGV.
+The current regression driver visits Guide Home, Media and Settings, then
+opens GamerProfile, Edit Profile and Avatar using the actual highlighted
+rows. Its classifiers reproduced all eight decisions from the retained
+screenshots. The launch-receipt check rejected uncertain and refused
+requests. The queued integrated run requires an accepted native request,
+the Editor menu rendered twice in the same emulator process, a normal
+close and the same Account and appearance afterward. This exercises the
+Guide route into the title. The Dashboard Social tile needs its own test.
+
+The package mount also exposes two missing kernel exports on the stock Account
+path. The read at `0x81686C7C` calls `XeKeysUnObfuscate` (`255`) after checking
+for an exact `0x194`-byte read. It expects a nonzero BOOL before validating
+the decoded `0x17C`-byte Account. The write at `0x81686B7C` calls
+`XeKeysObfuscate` (`254`) with the same selector `1` and a `0x17C` input. Other
+stock callers establish zero as the obfuscation success status. The Account
+caller's output length DWORD has no initialized capacity on first use.
+
+The Account lane now shares the authenticated envelope codec between the guest
+exports and the host profile reader/writer. The guest write uses a fresh
+confounder. Both exports validate guest memory and publish the output and
+length together. A failed authentication publishes neither. This implementation
+covers the fixed local Account record and reports unsupported requests for
+other selectors or record sizes. Stock Account I/O still needs to run after
+the native package view is available.
+
+The isolated Release relink passed the registered `254`/`255` ABI case with
+33 assertions and the 28 profile persistence cases with 2,142 assertions. The
+ABI case exercised both host/guest codec directions, the output length, and
+output preservation for truncated, overlapping and unauthenticated requests.
+The application relink also succeeded. See the instruction windows and build
+receipts in `volume-root-coordinate/settings-handoff/integer-format/`
+`account-wire-qualification-r2`.
+
+#### Stock Account read from a signed package view
+
+An isolated positive control published a signed `CON ` view for the same
+disposable profile through `FreshProfileConEpoch`. The first attempt used
+the volume's raw subroot and returned busy before publishing. The successful
+attempt retained the profile manager's authenticated Account and joined its
+current storage view to the same managed source. The transaction kept a
+byte-identical backup of the legacy sidecar. All five existing profile members,
+including Account and the dashboard GPD, matched their control copies afterward.
+The control used minimal synthetic creation metadata. Native metadata production
+and initial package creation remain separate acceptance requirements.
+
+Stock XAM's file check accepted the projected package, and the original mount
+returned success at `0x81686A54`. XAM opened and read the real Account. Kernel
+`255` returned true at `0x81686C80`, the native payload validation returned
+true at `0x81686C94` and `FE/0x23004` returned zero. Stock XAM then opened its
+second `ProfileAssetCache` mount successfully at `0x816DBD1C`.
+
+The first subsequent failure was `NtCreateFile` for the `AvatarAssets`
+directory inside that temporary profile mount. The kernel returned
+`STATUS_ACCESS_DENIED`, and the Editor received `0x80070005` before the cache
+update. In source, the canonical member mount installs the authenticated STFS
+tree view, whose generic host entry creation path denies namespace mutations.
+The build used in this trace also limited profile snapshots to flat membership.
+
+The run submitted Save and Exit without editing the appearance and reaped all
+owned processes. Both System copies matched. The diagnostic reserved 32 MiB
+above the same 20 GiB hard floor before launch. The final replay required
+5.5 GiB RAM at host admission and 5.25 GiB after compositor startup, with the
+2 GiB active stop still in force. See `canonical-account-mount-qualification-r2/`
+`native-canonical-account-receipt.json` and `observed-01/xenia.log` under the
+same `integer-format` evidence directory.
+
+#### Avatar asset cache tree and namespace publication
+
+The matching XAM builds a `ProfileAssetCache%p` alias and a `_profile` package
+mount. The path at `0x819818D8` creates `AvatarAssets` in that package with
+`FILE_CREATE` and directory options. After creation or Win32 error `0xB7`
+or `0x50`, XAM translates the existing package link and binds the cache alias
+to that directory. The stock code enumerates the cache, names each asset
+with two concatenated 16-digit hexadecimal identifiers and validates existing
+asset packages. Its copy path uses `FILE_OVERWRITE_IF`, sets the allocation,
+copies the bytes and applies the source's basic file information. A failed
+copy or an explicit prune marks disposition before closing the destination.
+The runtime trace stopped at the directory create. These later operations
+are recovered from the matching XAM executable.
+
+The F3 body at `0x81981560` dispatches cache update `0x600017` to the
+combined open/update/close worker. It receives two words from the packet.
+The same body separately supports cache open `0x600019` with XUID and alias,
+close `0x600020` with the alias, and lookup `0x600021` with the alias and both
+halves of the asset key. The Avatar Editor's `5E4` request uses `0x600009`.
+Its provider at `0x81982768` reads the slot from the copied request and builds
+the appearance setting `0x63E80044`. After that settings call succeeds, it
+calls the same cache worker at `0x81982880` with the slot and input manifest.
+The prior Avatar Editor trace shows this direct call and the subsequent cache
+mount. The settings worker has a separate `0x600017` producer. Both call
+paths reach the same profile cache open, and the explicit open/close pair
+uses those same ownership rules. The pinned dispatch is in
+`canonical-map-journal-qualification-r2/native-cache-f3-dispatch.json`.
+
+The settings producer at `0x8191649C` takes that path only after the setting
+worker succeeds for `0x63E80044` with a nonnull 1,000-byte value. Its wrapper
+at `0x81674FC8` sends an eight-byte F3 request containing the exact DWORD
+from the profile object at `+0x10` and the value pointer. The cache worker
+passes that DWORD as the user slot to `XamUserGetXUID` with mask 1. Its
+profile opener resolves the resulting local XUID and sends `FE/0x20001`
+with a 0x268-byte request for `FFFE07D1` profile content, `OPEN_EXISTING`.
+The source binding is the resolved XUID and the actual returned member
+mount. Both the failure cleanup and ordinary teardown use the original
+profile close operation. See the pinned mount request in
+`canonical-recovery-tree-qualification-r2/native-cache-mount-request.json`.
+
+On the fresh-file branch of `FE/0x20001`, the resolved package path goes
+through `0x81682860` to the common opener `0x81680128`. The `NtOpenFile`
+at `0x81680550` can request `0x0012019F` on the writable branch. The fallback
+at `0x81680594` uses read-only `0x00120089`. Account lookup and unrelated
+content mounts can reach the same opener. The cache-specific authority must
+follow the original F3 request and the resolved profile source through the
+open worker. An alias spelling, access mask or shared return address is
+insufficient to select it. See
+`avatar-cache-raw-mount/native-cache-raw-open-contract.json`.
+
+At `0x81981964` XAM calls the `ObCreateSymbolicLink` import to bind the cache
+alias. The export now retains the exact directory coordinate on the resolved
+signed mount. The alias survives asset replacement within that directory. If
+the directory is removed, the alias denies new opens even when a retained file
+handle can still read its bytes and a new directory takes the same path. The
+directory identity check uses the mounted namespace under its existing lock,
+with no host I/O or file-open logging. The signed fixture exercised those
+cases and demonstrated that a path-only control alias follows the replacement.
+The Linux Release overlay linked the emulator and passed all 178 focused VFS,
+10,642 full VFS, and 3,057 selected kernel assertions. The first kernel run
+could not bind-mount its fixture and the same binary passed in a private mount
+namespace with that capability. See
+`canonical-cache-alias-qualification-r2/direct-results.json`.
+
+XAM formats the cache search as `%s:\*` at `0x81981AE0`. The wrapper splits at
+the last separator, opens the alias directory with `NtOpenFile` at
+`0x817218AC` and issues `NtQueryDirectoryFile` on that handle at `0x817218DC`.
+The prior VFS split the untranslated SYSTEM name at its own namespace
+separator and the directory open returned `0xC000003A`. Absolute opens now
+translate the whole name before splitting the parent and leaf, preserving
+the source check and using the translated target for an exact mounted root.
+The signed test fixture opens the directory with stock access, enumerates an
+asset, reopens it through the directory handle and verifies that both the
+retired alias and retained directory handle refuse new opens after removal.
+The pinned XAM instructions and test results are in
+`canonical-cache-directory-open-qualification/`.
+
+The settings worker
+keeps its earlier result across the cache callback. A successful setting
+write therefore cannot prove the mounted asset cache is durable. The pinned
+producer is in `canonical-map-journal-qualification-r2/native-cache-setting-producer.json`.
+
+The cache worker keeps its update result across teardown. Teardown removes
+the alias and calls the original `XamProfileClose`, which sends `FE/0x20003`
+with the package mount name in a 0x44-byte request. `0x81680FC0` checks the
+context flags, calls `0x81680E60` at `0x8168103C` on the writable branch,
+then decrements the reference count at `0x81681040`. The count governs
+dismount; it does not govern entry to the flush. This is the same
+flush/descriptor/signing path used by the profile save owner. The cache
+worker returns the earlier update result even if teardown fails. A cache
+transaction needs the actual close worker, retained mount and descriptor/
+header I/O to establish publication. The outer cache return alone cannot
+establish persistence. See the 42 pinned sites in
+`canonical-namespace-visibility-qualification/native-cache-copy-close-contract.json`
+and the complete instruction windows in
+`avatar-cache-member-close/native-cache-save-open-close.json`.
+
+A cache membership change can change the compact Header length even though
+the native signed prefix has a fixed extent. The joined profile journal now
+has a distinct signed-map record for that case. It can recover a grown or
+shrunk map through the original managed source and retained Header, using the
+same completion guard as the profile members. The protected stage and
+typed cache journal pass the storage fixtures. The stock cache still needs
+to attach that workspace at open and use the `FE/0x20003` ownership join. See the
+[native save and member epochs](17559-native-save-member-epochs.md).
+
+The STFS serializer and verifier already represent directories and check the
+authenticated parent indexes. The same-device mount now uses the signed type
+of a detached parent candidate when preparing its children and translates host
+path separators into guest separators for both live publication and reopening.
+The directory and its children become visible together when the prepared view
+is applied. A canceled preparation leaves the old view and existing handles
+live. This consumer change still needs a package mutation producer to own the
+temporary mount's creates, copies and prunes and publish the new signed tree.
+The owner must carry the real source and namespace lifetime across the create,
+I/O and close calls so the temporary alias sees its own admitted work and
+other package readers see a consistent committed epoch.
+
+The managed profile snapshot now captures directories and nested files from
+the same retained source. Directory identity and metadata come from its
+guarded tree census. Regular members retain their authenticated byte tokens.
+The identity check after an ordinary flat member write requires every nested
+member and directory to survive unchanged. The rule applies to empty
+directories as well. Physical changes to the cache subtree still need their
+own admitted mutation transaction.
+
+Cold reopen compares compact map rows with the exact signed FileTable path
+and allocation ordinal. The map's source traversal and the FileTable's sort
+on full paths can place a prefixed sibling in different positions. Each signed
+row must still be matched exactly once, with the same type, extent and FAT
+timestamps.
+
+The mounted namespace now also applies verified removals. It detaches a
+removed asset or directory tree when the matching signed successor becomes
+visible. A file that was already open can still read its original retained
+descriptor and proof. A second open under the retired entry is refused. The
+last reader close releases the detached entries. This consumes a committed
+successor and grants no permission to perform the underlying storage mutation.
+
+The previous build refused both prune cases. The fixed Linux Release build
+passed 199 focused assertions and all 10,537 VFS assertions. The cases cover
+removing one asset or a subtree, reading through retained descriptors, refusing
+relative reopen, releasing entries on the last close and remounting. The Linux
+application linked, and the project filesystem stayed above 20 GiB. The run
+and binary identities are in `volume-root-coordinate/`
+`canonical-cache-prune-qualification-r2/direct-results.json`.
+
+Before publication, file existence and create collisions now follow the
+currently signed namespace. The ordinary host-path existence probe could
+turn a committed entry into a missing name while its physical prune was in
+progress. The regression moves an asset or tree out of the physical path,
+then checks that the original name still returns a create collision until
+the signed successor is applied. Both cases reproduced the error against
+the previous archive. The fixed build passed 205 focused assertions and all
+10,543 VFS assertions. The linked Linux application and direct test identities
+are in `canonical-namespace-visibility-qualification/direct-results.json`.
+
+The before-build controls refused both the nested snapshot and preparation of
+its signed epoch. Their fixed counterparts passed 1,510 base assertions and
+121,164 kernel assertions. Coverage includes retaining the subtree through a
+flat write, carrying it into the successor snapshot, rejecting a removed empty
+directory and reopening a signed profile with a prefixed sibling. The Linux
+executable linked and the combined build passed all 10,404 VFS assertions.
+Receipts are under `volume-root-coordinate/nested-profile-snapshot-qualification`.
+Fixtures ran on a separate ext4 volume with the project disk above 20 GiB.
+
+The direct Linux VFS control failed while preparing the nested tree. The
+fixed build passed 66 focused assertions covering cancellation, publication,
+retained file handles, byte reads and reopening the nested tree. All 10,404
+assertions passed in the full VFS run. See `canonical-directory-publication-r2/`
+`native-avatar-cache-tree-contract.json` and
+`canonical-directory-publication-r3/direct-results.json` in the
+`volume-root-coordinate` evidence directory.
+
+An earlier full-suite attempt used the project filesystem. A generated STFS
+stress fixture crossed the 20 GiB reserve before the polling guard stopped
+the suite. The retained fixture's checksum matched after transfer to tmpfs,
+and relinquishing the original generated copy restored the reserve. The final
+suite ran its fixtures in a new private directory on the separate ext4 volume.
+The project filesystem stayed above 20 GiB throughout that run. The interrupted
+run and transfer are recorded under `all-vfs-project-filesystem`.
+
+See `volume-root-coordinate/settings-handoff/integer-format/avatar-completion`
+for `observed-save-02`, `observed-save-03`, `native-profile-account-contract.json`
+and `native-account-kind-receipt.json`. These were observation-only Release runs
+on isolated profile copies. They used a 6 GiB host RAM admission, 5.5 GiB at the
+second check after compositor startup and a 2 GiB active stop. They preserved
+both System copies and stayed above the 20 GiB filesystem reserve.
+
+The build and test receipts are under `r12-durable-release-current-v1`.
+The retained Editor log, frame and debugger output are under
+`profile-replay/current-artifacts` in that directory.
+
+The rebuilt app reached the stock Storage screens and confirmed Format
+cancellation on the disposable HDD. Both the HDD and the second device
+matched their original trees afterward. The genuine serial keyboard moved
+focus to `0`, but the measured A press did not enter the digit. The case
+closed normally before submission, with both devices and System preserved.
+The input trace recorded the preceding Right transitions. It did not record
+an A sample at the native read boundary. The paired SDL/native A witness was
+rebuilt from the same Release objects and pinned private sources. Its run
+reached the numeric keyboard and registered a visible text owner, but the
+witness never armed. The run stopped before sending A and closed cleanly.
+A separate probe with the same SDL library confirmed that an owned virtual
+controller's SDL path matches its authenticated event node. The native
+witness binding and Format commit still need runtime verification. See
+`r12-owned-format/r12-format-commit-03`,
+`r12-owned-pad-witness/r12-format-a-witness-02` and
+`r12-durable-release-current-v1/controller-witness/sdl-path-enumeration`.
+
+The real working-GPD test reproduced two access-time failures from internal
+verification reads on a private snapshot stage. Linux now opens newly
+created read/write stages with `O_NOATIME` so the guest's explicit timestamp
+survives verification and the subsequent flush. The focused snapshot
+transfer tests passed 78 assertions and the installed working-GPD case
+passed all 216 assertions with the relinked test executables. The full
+base rerun passed 30,994 assertions. The full installed-profile rerun
+covered 18,783 assertions and resolved exactly the two access-time
+failures. The other 13 failures remain in the report. See
+`r12-durable-release-current-v1/snapshot-time-qualification/` for the
+focused and full rerun receipts.
+
+### RootDirectory opens and native profile save tests
+
+The common VFS lookup discarded the retained parent for an absent
+single-component path opened relative to a directory handle. This let an
+ordinary OpenIf miss its managed policy and made an authorized native open
+return device disconnected. The lookup now carries the resolved parent
+through source and managed-file checks. Ordinary creation uses that same
+parent entry, including after an overwrite fallback. A protected leaf
+still requires its registered policy and an applicable authority.
+
+All VFS tests passed 10,338 assertions, including absent managed and
+ordinary relative leaves. The installed profile tests for a missing
+protected PNG and native PNG stage close passed 101 and 104 assertions.
+The paired-picture case staged, sealed and published both PNGs and their
+GPD key. Its fresh committed-picture open returned `0xC0000043` (sharing
+violation). See
+`r12-durable-release-current-v1/root-directory-leaf-qualification` and
+`kernel-test-fixture-rebuild/installed-same-mount/protected-relative-picture`
+under the same build receipt.
+
+The two signed-header component tests had tried to seed their synthetic
+CON through the ordinary whole-package writer after sign-in. The debugger
+observed the refusal at package I/O admission. Sign-in deliberately holds
+the Account leaf reservation at that point. The fixtures now use the same
+content-owner transaction before sign-in and preserve the nonzero header
+alignment bytes. This exercises an existing signed header and leaves actual
+legacy repair as a separate acceptance case. The Header-first save passes
+through publication and restart. The early-parent case reached late
+adoption and the joined cache checkpoint. That run failed on two
+post-promotion raw-header reads returning `0xC0000043` and one competing
+reservation fixture. See `signed-header-fixture-qualification/results.json`
+and `kernel-test-fixture-rebuild/installed-same-mount/trace-header-owner`
+under the same build receipt.
+
+The relink with the VFS fix and corrected header fixtures passed all
+282,325 assertions in the default kernel suite. The full installed-profile
+suite ran 21,361 assertions with 12 failures. This comparison uses the
+installed System fixture and test state on the same host mount. The
+separate-mount run failed stock source admission and is retained as a
+harness result. See `signed-header-fixture-qualification/default-kernel` and
+`kernel-test-fixture-rebuild/installed-same-mount/signed-header-and-relative-open-same-mount`
+under the same build receipt.
+
+### Profile member reservations after cache publication
+
+For saves without a native cache checkpoint, publication now releases
+the transaction's member reservations after model and VFS commit. For
+standalone and joined native cache handoffs, it releases the member
+reservations after the actual cache Apply and guard release. The durable
+record and parent Header and intent ownership stay with native rundown.
+The canonical allocation path retains its scope through the original
+Control3 bracket and raw-input close.
+
+The installed paired-picture test passed 394 assertions, including reopen
+of the committed pair and cancellation of a malformed second output.
+Both joined-header post-promotion reads now pass. The focused header group
+ran 3,951 assertions with one remaining failure in its competing CM flush
+fixture. The canonical continuation suite passed 1,346 assertions,
+including the post-bracket descriptor refusal. The first build released
+canonical scope too early and failed two descriptor-refusal assertions.
+Its application binary is recorded as superseded. See
+`cache-committed-members-final/results.json` and
+`cache-committed-members-qualification/application-disposition.json`
+under the same build receipt.
+
+The full installed-profile rerun on the corrected relink ran 21,620
+assertions with nine failures. Compared with the previous same-mount
+run it resolved exactly the three committed-read failures and introduced
+no new failed assertions. The pinned System source and the 174-file
+test copy matched their recorded hashes. The Linux Release application
+linked against the same updated objects for guest verification. See
+`cache-committed-members-final/full-installed-result.json` and
+`application-result.json` in that directory.
+The reservation-fix build also passed all 282,325 assertions in its
+default kernel rerun. See `cache-committed-members-final/default-kernel`.
+
+The [Metro avatar lifecycle](17559-metro-avatar-lifecycle.md) records the
+native profile wizard and MiniCreator dispatch, the embedded preset assets,
+and the distinction between the verified signed Editor path and the pending
+fresh-profile handoff.

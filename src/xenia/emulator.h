@@ -24,6 +24,7 @@
 #include "xenia/apu/audio_media_player.h"
 #include "xenia/base/delegate.h"
 #include "xenia/base/exception_handler.h"
+#include "xenia/base/retained_file_metadata.h"
 #include "xenia/base/threading.h"
 #include "xenia/emulator_lifecycle.h"
 #include "xenia/kernel/kernel_state.h"
@@ -65,6 +66,7 @@ class ConsoleDataOwner;
 namespace xam {
 struct ProfileGpdReadModels;
 class ContentManager;
+class ProfileRelaunchRoster;
 }
 }  // namespace kernel
 namespace hid {
@@ -403,7 +405,10 @@ class Emulator {
   X_STATUS LaunchDiscPackage(const std::filesystem::path& path,
                              std::string_view package_path);
 
-  X_STATUS LaunchDefaultModule(const std::filesystem::path& path);
+  X_STATUS LaunchDefaultModule(const std::filesystem::path& path,
+                               XDeploymentType detected_type,
+                               const std::string& original_mount,
+                               const std::shared_ptr<vfs::Device>& package = {});
 
   enum class InstallState : uint8_t {
     preparing,
@@ -501,7 +506,8 @@ class Emulator {
     HostContentImport(const HostContentImport&) = delete;
     HostContentImport& operator=(const HostContentImport&) = delete;
     X_STATUS Prepare(const std::filesystem::path&, ContentInstallEntry&,
-                     const std::optional<ContentImportTarget>& = std::nullopt);
+                     const std::optional<ContentImportTarget>& = std::nullopt,
+                     filesystem::RetainedFileInput = {});
     X_STATUS Install(ContentInstallEntry&);
     void Cancel();
    private:
@@ -532,6 +538,11 @@ class Emulator {
   bool is_paused() const { return paused_; }
   bool SaveToFile(const std::filesystem::path& path);
   bool RestoreFromFile(const std::filesystem::path& path);
+
+  std::optional<uint32_t> TitleContentLicenseMask(
+      const kernel::KernelState* owner, uint64_t generation) const;
+  bool UpdateTitleContentLicenseConfiguration(
+      const kernel::KernelState* owner, uint64_t generation, uint32_t mask);
 
   // Full in-process relaunch: terminates threads, Shutdown(), Setup(),
   // then launches with new params. Must be called from a non-guest thread.
@@ -744,6 +755,16 @@ class Emulator {
   bool InstallLifecycle(std::shared_ptr<EmulatorLifecycle> lifecycle);
   bool ShutdownOnOwnedWorker(EmulatorLifecycle::Work&);
   bool ShutdownInternal(bool owned_ui_close);
+  X_STATUS SetupInternal(
+      ui::Window* display_window, ui::ImGuiDrawer* imgui_drawer,
+      bool require_cpu_backend,
+      std::function<std::unique_ptr<apu::AudioSystem>(cpu::Processor*)>
+          audio_system_factory,
+      std::function<std::unique_ptr<gpu::GraphicsSystem>()>
+          graphics_system_factory,
+      std::function<std::vector<std::unique_ptr<hid::InputDriver>>(ui::Window*)>
+          input_driver_factory,
+      const kernel::xam::ProfileRelaunchRoster* relaunch_roster);
   void PrepareTitleStop(bool close_ui);
   std::shared_ptr<EmulatorLifecycle> lifecycle_;
   kernel::KernelState* native_stop_phase_returned_kernel_ = nullptr;
@@ -766,13 +787,17 @@ class Emulator {
   std::string FindLaunchModule();
 
   // Applies the media_type cvar override, if any.
-  void SetDeploymentType(XDeploymentType detected_type);
+  void SetDeploymentType(XDeploymentType detected_type, std::string_view media_override);
 
   X_STATUS CompleteLaunch(const std::filesystem::path& path,
-                          const std::string_view module_path);
+                          std::string_view module_path,
+                          XDeploymentType detected_type,
+                          const std::shared_ptr<vfs::Device>& package = {});
   // UI-thread half of CompleteLaunch, ends with the main thread suspended.
   X_STATUS PrepareLaunch(const std::filesystem::path& path,
-                         const std::string_view module_path);
+                         std::string_view module_path,
+                         XDeploymentType detected_type,
+                         const vfs::Device* package);
   // Links the flash and loads xam's resources for a system title.
   void PrepareSystemTitle();
   // Plays the boot animation before the title and resumes the main thread
@@ -782,7 +807,7 @@ class Emulator {
   void ResetTitleState();
   // Sets the emulator up again after Shutdown(). Nothing runs without it, so a
   // failure is fatal.
-  void SetupAgain();
+  void SetupAgain(const kernel::xam::ProfileRelaunchRoster& relaunch_roster);
   // Mounts the disc image at |path| in the drive, or returns false when it
   // can't.
   bool InsertDisc(const std::filesystem::path& path);

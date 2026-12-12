@@ -400,7 +400,7 @@ void NativeContentResolve::ObserveProducerInstruction(void* raw,uint32_t address
        Pointer(c.r[5])!=std::optional(request->common.sp-0x2A0) || c.r[6]!=kPacketBytes ||
        Pointer(c.r[7])!=std::optional(request->args[7]))return;
     std::array<uint8_t,kPacketBytes> payload;
-    if(!internal::ReadNativeWaitSnapshot(*s.kernel->memory(),uint32_t(c.r[5]),payload) ||
+    if(!internal::ReadNativeWaitSnapshot<kPacketBytes>(*s.kernel->memory(),uint32_t(c.r[5]),payload) ||
        !s.PacketMatches(*request,payload))return;
     const auto module=s.kernel->GetUserModuleForAddress(request->original.function);
     if(!module || !request->caller_code)return;
@@ -498,7 +498,7 @@ uint64_t NativeContentResolve::GuardEntry(void* raw,uint64_t address) noexcept {
       active_request=r;
       const auto refuse=[&](uint32_t status){s.RefuseBeforeBody(r);return deny(status);};
       std::array<uint8_t,kPacketBytes> payload;
-      if(!internal::ReadNativeWaitSnapshot(memory,input,payload) || !s.PacketMatches(*r,payload) ||
+      if(!internal::ReadNativeWaitSnapshot<kPacketBytes>(memory,input,payload) || !s.PacketMatches(*r,payload) ||
          payload!=r->payload || NativeXmsgProvenance::CurrentDispatch(c,*r->provenance)!=fact)return refuse(kInvalid);
       const uint32_t native_overlap=fact->native_overlap;
       if(r->args[0]<4) {

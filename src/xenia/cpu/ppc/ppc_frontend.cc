@@ -13,7 +13,14 @@
 #include <type_traits>
 #include "xenia/kernel/native_avatar_service.h"
 #include "xenia/kernel/native_profile_identity_owner.h"
+#include "xenia/kernel/native_profile_creation_worker.h"
+#include "xenia/kernel/native_system_graphics_transport.h"
+#include "xenia/kernel/xthread.h"
+#include "xenia/kernel/native_profile_save_owner.h"
+#include "xenia/kernel/native_profile_settings_hooks.h"
+#include "xenia/kernel/native_media_contract.h"
 #include "xenia/kernel/native_xmsg_provenance.h"
+#include "xenia/kernel/native_media_service.h"
 #include "xenia/kernel/native_content_resolve.h"
 
 #include "xenia/base/atomic.h"
@@ -154,14 +161,24 @@ static void NativeAvatarCompletionPublication(PPCContext* c,void*,void*){
 }
 static void NativeIdentityRenderIterationEnd(PPCContext* c,void*,void*){
   xe::kernel::NativeProfileIdentityOwner::ObserveRenderIterationEnd(c);
+  if (xe::kernel::XThread::IsInThread()) {
+    auto* thread = xe::kernel::XThread::GetCurrentThread();
+    if (thread && thread->thread_state()->context() == c) {
+      if (const auto transport =
+              xe::kernel::NativeSystemGraphicsTransport::Lookup(c->kernel_state)) {
+        transport->EndDrawIteration(*thread);
+      }
+    }
+  }
 }
 static void NativeIdentityTaskDiagnostic(PPCContext* c,void* site,void*) {
   xe::kernel::NativeProfileIdentityOwner::ObserveTaskDiagnosticInstruction(
       c,static_cast<uint32_t>(reinterpret_cast<uintptr_t>(site)));
 }
 static void NativeIdentityTaskExecution(PPCContext* c,void* site,void*) {
-  xe::kernel::NativeProfileIdentityOwner::ObserveTaskExecutionInstruction(
-      c,static_cast<uint32_t>(reinterpret_cast<uintptr_t>(site)));
+  const auto index = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(site));
+  if (index == 3) xe::kernel::NativeXmsgProvenance::ObserveDashCallbackReturn(c);
+  xe::kernel::NativeProfileIdentityOwner::ObserveTaskExecutionInstruction(c,index);
 }
 static void NativeIdentityImageObservation(PPCContext* c,void* site,void*) {
   xe::kernel::NativeProfileIdentityOwner::ObserveImageInstruction(
@@ -170,9 +187,50 @@ static void NativeIdentityImageObservation(PPCContext* c,void* site,void*) {
 static void NativeXmsgInstruction(PPCContext* c,void*,void*) {
   xe::kernel::NativeXmsgProvenance::ObserveInstruction(c,0x816A2A1C);
 }
+static void NativeAvatarMipJob(PPCContext* c, void* address, void*) {
+  xe::kernel::NativeAvatarService::ObserveMipJobInstruction(
+      c, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(address)));
+}
+static void NativeAvatarCacheInstruction(PPCContext* c, void* address, void*) {
+  xe::kernel::NativeAvatarService::ObserveCacheInstruction(
+      c, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(address)));
+}
+static void SelectNativeAvatarSettings(PPCContext* c, void*, void*) {
+  c->scratch = kernel::NativeProfileSaveOwner::SelectNativeAvatarSettings(c);
+}
+static void NativeProfileSettingsInstruction(PPCContext* c, void*, void*) {
+  const auto address = static_cast<uint32_t>(c->scratch);
+  if (address == kernel::kNativeSettingsProducer) {
+    kernel::NativeProfileSaveOwner::ObserveSettingsProducer(c);
+  } else {
+    kernel::NativeProfileSaveOwner::ObserveSettingsInstruction(c, address);
+  }
+}
+static void NativeDashXmsgTerminal(PPCContext* c,void* address,void*) {
+  xe::kernel::NativeXmsgProvenance::ObserveDashTerminalInstruction(
+      c,static_cast<uint32_t>(reinterpret_cast<uintptr_t>(address)));
+}
+static void NativeMediaDashRead(PPCContext* c, void* cut, void*) {
+  xe::kernel::NativeMediaService::ObserveDashTitleReadInstruction(
+      c, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cut)));
+}
+static void NativeMediaStockVideo(PPCContext* c, void* cut, void*) {
+  xe::kernel::NativeMediaService::ObserveStockVideoInstruction(
+      c, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cut)));
+}
+static void NativeMediaDashReturn(PPCContext* c,void* cut,void*) {
+  xe::kernel::NativeMediaService::ObserveImportedProviderReturn(
+      c,static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cut)));
+}
 static void NativeContentResolveProducer(PPCContext* c,void*,void*) {
   xe::kernel::NativeContentResolve::ObserveProducerInstruction(c,
       xe::kernel::NativeContentResolve::kProducerInstruction);
+}
+static void NativeProfileStorageReturn(PPCContext* c, void*, void*) {
+  xe::kernel::NativeProfileCreationWorker::FinishOriginalStorage(c);
+}
+static void NativeProfileStatusFree(PPCContext* c, void*, void*) {
+  xe::kernel::NativeProfileCreationWorker::BeforeStatusFree(c);
 }
 bool PPCFrontend::Initialize() {
   void* arg0 = reinterpret_cast<void*>(&xe::global_critical_region::mutex());
@@ -208,7 +266,7 @@ bool PPCFrontend::Initialize() {
       std::extent_v<decltype(PPCBuiltins::native_identity_task_execution)>);
   for(uintptr_t i=0;i<std::size(execution_names);++i)builtins_.native_identity_task_execution[i]=processor_->DefineBuiltin(
       execution_names[i],NativeIdentityTaskExecution,reinterpret_cast<void*>(i),nullptr);
-  constexpr const char* image_names[17]={
+  constexpr const char* image_names[] = {
     "NativeImageOperand0",
     "NativeImageOperand1",
     "NativeImageOperand2",
@@ -225,14 +283,79 @@ bool PPCFrontend::Initialize() {
     "NativeImageOperand13",
     "NativeImageOperand14",
     "NativeImageOperand15",
-    "NativeImageOperand16"};
-  static_assert(xe::kernel::NativeProfileIdentityOwner::kImageObservationSites.size()==17);
-  for(uintptr_t i=0;i<17;++i)builtins_.native_identity_image_observation[i]=processor_->DefineBuiltin(
+    "NativeImageOperand16",
+    "NativeTileRequest",
+    "NativeTileRead",
+    "NativeTileReadReturn"};
+  static_assert(std::size(image_names) ==
+                xe::kernel::NativeProfileIdentityOwner::kImageObservationSites.size());
+  static_assert(std::size(image_names) ==
+                std::extent_v<decltype(PPCBuiltins::native_identity_image_observation)>);
+  for(uintptr_t i=0;i<std::size(image_names);++i)builtins_.native_identity_image_observation[i]=processor_->DefineBuiltin(
       image_names[i],NativeIdentityImageObservation,reinterpret_cast<void*>(i),nullptr);
   builtins_.native_xmsg_instruction=processor_->DefineBuiltin(
       "NativeXmsgProviderOperands",NativeXmsgInstruction,nullptr,nullptr);
+  constexpr const char* cache_names[]{"NativeAvatarCacheOpen", "NativeAvatarCacheClose",
+      "NativeAvatarCacheOpenDispatch", "NativeAvatarCacheCloseDispatch",
+      "NativeAvatarCacheMountReused", "NativeAvatarCacheContextRetained",
+      "NativeAvatarCacheRawCloseReturned"};
+  constexpr auto cache_sites = xe::kernel::NativeAvatarService::kCacheInstructions;
+  static_assert(std::size(cache_names) == cache_sites.size());
+  static_assert(std::size(cache_names) ==
+                std::extent_v<decltype(PPCBuiltins::native_avatar_cache)>);
+  for (size_t i = 0; i < cache_sites.size(); ++i) {
+    builtins_.native_avatar_cache[i] = processor_->DefineBuiltin(cache_names[i],
+        NativeAvatarCacheInstruction, reinterpret_cast<void*>(uintptr_t(cache_sites[i].address)), nullptr);
+  }
+  constexpr auto mip_sites = xe::kernel::NativeAvatarService::kMipJobSites;
+  static_assert(mip_sites.size() == std::extent_v<decltype(PPCBuiltins::native_avatar_mip_job)>);
+  for (size_t i = 0; i < mip_sites.size(); ++i) {
+    builtins_.native_avatar_mip_job[i] = processor_->DefineBuiltin(
+        "NativeAvatarMipJob", NativeAvatarMipJob,
+        reinterpret_cast<void*>(uintptr_t(mip_sites[i].address)), nullptr);
+  }
+  const auto dash_terminal=xe::kernel::NativeXmsgProvenance::DashTerminalSites();
+  static_assert(std::extent_v<decltype(builtins_.native_xmsg_dash_terminal)> ==
+      xe::kernel::NativeXmsgProvenance::kDashTerminalSiteCount);
+  for(size_t i=0;i<dash_terminal.size();++i)
+    builtins_.native_xmsg_dash_terminal[i]=processor_->DefineBuiltin(
+        "NativeDashXmsgTerminal",NativeDashXmsgTerminal,
+        reinterpret_cast<void*>(uintptr_t(dash_terminal[i].address)),nullptr);
+  builtins_.native_media_dash_return[0]=processor_->DefineBuiltin(
+      "NativeMediaDashRowReturn",NativeMediaDashReturn,reinterpret_cast<void*>(0x818631C4),nullptr);
+  builtins_.native_media_dash_return[1]=processor_->DefineBuiltin(
+      "NativeMediaDashBackendReturn",NativeMediaDashReturn,reinterpret_cast<void*>(0x8170676C),nullptr);
+  const auto& dash_read = xe::kernel::NativeMediaTitleReadOrdinal::kCuts;
+  static_assert(std::size(dash_read) == std::extent_v<decltype(builtins_.native_media_dash_read)>);
+  if (xe::kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement) {
+    for (size_t i = 0; i < std::size(dash_read); ++i) {
+      builtins_.native_media_dash_read[i] = processor_->DefineBuiltin(
+          "NativeMediaDashReadObservation", NativeMediaDashRead,
+          reinterpret_cast<void*>(uintptr_t(dash_read[i].address)), nullptr);
+    }
+  }
+  using Media = xe::kernel::NativeMediaService;
+  static_assert(std::size(Media::kStockVideoSites) ==
+                std::extent_v<decltype(builtins_.native_media_stock_video)>);
+  if constexpr (Media::kEnableStockDashVideoOpen) {
+    for (size_t i = 0; i < std::size(Media::kStockVideoSites); ++i) {
+      builtins_.native_media_stock_video[i] = processor_->DefineBuiltin(
+          "NativeMediaStockVideo", NativeMediaStockVideo,
+          reinterpret_cast<void*>(uintptr_t(Media::kStockVideoSites[i].address)), nullptr);
+    }
+  }
+  builtins_.native_profile_storage_return = processor_->DefineBuiltin(
+      "NativeProfileStorageReturn", NativeProfileStorageReturn, nullptr, nullptr);
+  builtins_.native_profile_status_free = processor_->DefineBuiltin(
+      "NativeProfileStatusFree", NativeProfileStatusFree, nullptr, nullptr);
   builtins_.native_content_resolve_producer=processor_->DefineBuiltin(
       "NativeContentResolveProducer",NativeContentResolveProducer,nullptr,nullptr);
+  builtins_.select_native_avatar_settings = processor_->DefineBuiltin(
+      "SelectNativeAvatarSettings", SelectNativeAvatarSettings, nullptr,
+      nullptr);
+  builtins_.native_profile_settings_instruction = processor_->DefineBuiltin(
+      "NativeProfileSettingsInstruction", NativeProfileSettingsInstruction,
+      nullptr, nullptr);
   return true;
 }
 

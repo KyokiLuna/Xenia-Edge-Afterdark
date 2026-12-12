@@ -11,6 +11,7 @@
 #include "xenia/kernel/native_media_service.h"
 #include "xenia/kernel/native_media_counted_object.h"
 #include "xenia/kernel/xboxkrnl/ob_symbolic_link.h"
+#include "xenia/kernel/xam/initial_profile_stfs_mount.h"
 #include "xenia/kernel/xfile.h"
 
 #include <atomic>
@@ -24,6 +25,7 @@
 #include "xenia/base/logging.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/native_content_storage_driver.h"
 #include "xenia/kernel/native_content_resolve.h"
 #include "xenia/kernel/native_profile_identity_owner.h"
 #include "xenia/kernel/xboxkrnl/ob_waitable_object.h"
@@ -395,7 +397,7 @@ bool NativeMediaCountedBodyAccess::Adopt(NativeMediaObjectInsertion& receipt,
       receipt.actual_outcome_.load(std::memory_order_acquire)!=NativeMediaObjectInsertion::ActualOutcome::kPending ||
       !XThread::IsInThread() || XThread::GetCurrentThread()->kernel_state()!=receipt.kernel_ ||
       receipt.admission_->issuer_.expired() || receipt.admission_->kernel_!=receipt.kernel_ ||
-      receipt.admission_->serial_!=receipt.creation_ || receipt.bytes_!=0x14F8)return false;
+      receipt.admission_->serial_!=receipt.creation_)return false;
   auto& kernel=*receipt.kernel_;
   auto global=global_critical_region::AcquireDirect();
   const auto actual=kernel.object_table()->LookupObject<XObject>(handle,true);
@@ -409,14 +411,23 @@ bool NativeMediaCountedBodyAccess::Adopt(NativeMediaObjectInsertion& receipt,
   receipt.actual_outcome_.store(NativeMediaObjectInsertion::ActualOutcome::kInserted,std::memory_order_release);
   // A genuinely fresh native24E allocation must bind a wrapper constructed
   // NOW by this exact primitive/current Kernel, never stale global by_body.
-  if(!actual_new_wrapper)return false;
-  const auto mapped=XGuestObject::FromBody(receipt.body_);
-  auto& memory=*kernel.memory();
-  if(!mapped || mapped.get()!=&object || receipt.body_<sizeof(X_OBJECT_HEADER) ||
-      (uint32_t(memory.QueryRangeAccess(receipt.body_-sizeof(X_OBJECT_HEADER),sizeof(X_OBJECT_HEADER)+receipt.bytes_)) & uint32_t(memory::PageAccess::kReadWrite))!=uint32_t(memory::PageAccess::kReadWrite) ||
+  if (!actual_new_wrapper) return false;
+  // CaptureObjectCreation matched this exact body's size against its cursor's
+  // authenticated query family before ObCreateObject. Carry that extent into
+  // the object manager, where the guest header and body must still be mapped.
+  constexpr uint32_t header_bytes = sizeof(X_OBJECT_HEADER);
+  const uint64_t allocation_bytes = uint64_t(receipt.bytes_) + header_bytes;
+  if (receipt.body_ < header_bytes || allocation_bytes > UINT32_MAX ||
+      uint64_t(receipt.body_) + receipt.bytes_ > (uint64_t{1} << 32)) return false;
+  const uint32_t header_address = receipt.body_ - header_bytes;
+  const auto mapped = XGuestObject::FromBody(receipt.body_);
+  auto& memory = *kernel.memory();
+  constexpr auto rw = uint32_t(memory::PageAccess::kReadWrite);
+  if(!mapped || mapped.get()!=&object ||
+      (uint32_t(memory.QueryRangeAccess(header_address, uint32_t(allocation_bytes))) & rw) != rw ||
       (object.native_media_admission_ && object.native_media_admission_!=receipt.admission_) ||
       receipt.admission_->handles_closed_.load() || receipt.admission_->body_detached_.load())return false;
-  auto* header=memory.TranslateVirtual<X_OBJECT_HEADER*>(receipt.body_-sizeof(X_OBJECT_HEADER));
+  auto* header = memory.TranslateVirtual<X_OBJECT_HEADER*>(header_address);
   if(header->object_type_ptr!=0x81A85494 || header->pointer_count<=0 ||
       header->pointer_count==std::numeric_limits<int32_t>::max() || header->handle_count<=0)return false;
   if(receipt.admission_->body_ && receipt.admission_->body_!=receipt.body_)return false;
@@ -929,6 +940,8 @@ dword_result_t ObReferenceObjectByHandle_entry(dword_t handle,
 
   if (out_object_ptr.guest_address()) {
     *out_object_ptr = native_ptr;
+    NativeContentStorageDriver::ObservePortableNameReference(
+        *object, *context.value(), out_object_ptr.guest_address());
   }
 
   return X_STATUS_SUCCESS;
@@ -1159,6 +1172,10 @@ dword_result_t ObCreateSymbolicLink_entry(pointer_t<X_ANSI_STRING> path_ptr,
           kernel_state(), path, target)) {
     return *native;
   }
+  if (const auto canonical = kernel_state()->file_system()->
+          RegisterCanonicalDirectorySymbolicLink(path, target)) {
+    return *canonical;
+  }
 
   // 4D5307DC expects success.
   if (kernel_state()->file_system()->FindSymbolicLink(path, target)) {
@@ -1256,6 +1273,14 @@ uint32_t NtClose(uint32_t handle) {
   // The handle leaves the table before the close procedure runs.
   if (XSUCCEEDED(result) && body && closed) {
     CloseCounted(body);
+  }
+  if (result == X_STATUS_SUCCESS && closed && object->type() == XObject::Type::File) {
+    auto* file = static_cast<XFile*>(object.get())->file();
+    if (file) {
+      if (auto initial = xam::InitialProfileStfsMount::FromRawFile(*file)) {
+        initial->ObserveRawHandleClose(*file, handle);
+      }
+    }
   }
   return result;
 }

@@ -159,6 +159,12 @@ class XexModule : public xe::cpu::Module {
   bool BindGuestExportToHost(uint16_t ordinal, std::string_view host_library,
                              uint16_t host_ordinal, uint32_t full_size,
                              std::string_view full_sha256);
+  // Keep the authenticated guest body for a pre-call dispatcher. The
+  // original host export still supplies the fallback ABI.
+  bool BindGuestExportToHost(uint16_t ordinal, std::string_view host_library,
+                             uint16_t host_ordinal, uint32_t full_size,
+                             std::string_view full_sha256,
+                             bool preserve_guest_body);
   // Bind a signature-verified internal entry (at least two instructions).
   // Requires a concrete BL target in this image's mapped code and a complete
   // terminal extent, with no interior entry or overlapping function. Only
@@ -344,10 +350,12 @@ class XexModule : public xe::cpu::Module {
       uint32_t size = 0;
     };
     std::array<Dependency, 2> dependencies{};
+    bool preserve_guest_body = false;
   };
   enum class EntryWitness {
     kExport,
     kExportFullExtent,
+    kExportWithGuestBody,
     kDirectCall,
     kNativeTaskRegistration
   };

@@ -8,12 +8,14 @@
 #include "xenia/kernel/xam/content_manager.h"
 #include "xenia/app/title_metadata_cache.h"
 #include "xenia/base/cvar.h"
+#include "xenia/config.h"
 #include "xenia/kernel/xam/tile_service.h"
 #include "xenia/base/content_mutation_owner.h"
 #include "xenia/base/math.h"
 #include <thread>
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/xenumerator.h"
 #include "xenia/kernel/testing/isolated_kernel_runtime_settings.h"
 #include "xenia/vfs/file.h"
 
@@ -767,7 +769,7 @@ TEST_CASE("Owned storage writes do not imply a guest mount context",
           X_ERROR_NOT_SUPPORTED);
   REQUIRE_FALSE(content.ResolvePackage("probe", 1, data));
   REQUIRE(content.CloseContent("probe") == X_ERROR_NOT_SUPPORTED);
-  REQUIRE(content.ListLibraryContent().empty());
+  REQUIRE(content.ListLibraryContent().rows.empty());
   REQUIRE(content.ResolveGameUserContentPath(1).empty());
   auto current = data;
   current.title_id = kCurrentlyRunningTitleId;
@@ -2191,6 +2193,366 @@ void ReadRestartPayload(ContentRestartRuntime& runtime, std::string_view root,
   REQUIRE(count == expected.size()); REQUIRE(std::equal(bytes.begin(), bytes.end(), expected.begin()));
 }
 }
+TEST_CASE("Dashboard catalog rows retain exact launch identity across physical filters",
+          "[kernel][content][catalog][native_library_launch]") {
+  ContentRestartRuntime runtime;
+  auto physical = [&](std::string_view name, uint32_t title, uint32_t media,
+                      uint32_t version, uint64_t token, XContentType type) {
+    TitleCatalogVariant variant;
+    variant.path = runtime.scratch.root / name;
+    std::ofstream(variant.path) << name;
+    variant.title_id = title;
+    variant.media_id = media;
+    variant.version = version;
+    variant.variant_id = token;
+    variant.name = "Package";
+    variant.content_type = type;
+    variant.family_id = 0x4D530A81;
+    variant.verified_family = true;
+    variant.available = true;
+    variant.metadata_valid = true;
+    const auto files = InspectCatalogFiles(variant.path);
+    REQUIRE(files);
+    variant.physical_files = *files;
+    variant.presentation.kind = vfs::TitleSemanticKind::kGame;
+    return variant;
+  };
+  auto disc = physical("disc", 0x4D530A81, 0x292AC81B, 5, 1,
+                       XContentType::kXbox360Title);
+  auto digital = physical("digital", 0x584111F7, 0x7CD33B56, 1, 2,
+                          XContentType::kArcadeTitle);
+  digital.presentation.entitlement = vfs::TitleEntitlement::kFull;
+  runtime.emulator->SetLibraryTitles({disc, digital});
+
+  const auto all = runtime.content().ListLibraryContent();
+  const auto optical = runtime.content().ListLibraryContent(XContentType::kXbox360Title);
+  const auto downloadable = runtime.content().ListLibraryContent(XContentType::kArcadeTitle);
+  REQUIRE(all.rows.size() == 1);
+  REQUIRE(optical.rows.size() == 1);
+  REQUIRE(downloadable.rows.size() == 1);
+  CHECK(all.rows.front() == downloadable.rows.front());
+  CHECK(optical.rows.front().title_id == disc.title_id);
+  CHECK(optical.represented_families.size() == 1);
+  CHECK(runtime.content().ListLibraryContent(XContentType::kGameDemo).rows.empty());
+
+  std::optional<TitleCatalogVariant> resolved;
+  const auto row = downloadable.rows.front();
+  REQUIRE(runtime.content().ResolveLibraryContent(row, resolved) == X_ERROR_SUCCESS);
+  REQUIRE(resolved);
+  CHECK(resolved->path == digital.path);
+  CHECK(resolved->media_id == digital.media_id);
+  CHECK(resolved->version == digital.version);
+  CHECK(resolved->variant_id == digital.variant_id);
+
+  // 17559 Dash's cross-title enumerator emits the category-bearing record.
+  // Its category and license fields must never become a different XUID or Title ID.
+  XCONTENT_DATA_INTERNAL native{};
+  static_cast<XCONTENT_DATA&>(native) = row;
+  native.category = 5;
+  native.xuid = row.xuid;
+  native.title_id = row.title_id;
+  native.license_mask = 0xA5A50001;
+  const auto native_identity = ProjectInternalContentIdentity(native);
+  REQUIRE(native_identity == row);
+  CHECK(native_identity.xuid == row.xuid);
+  REQUIRE(runtime.content().ResolveLibraryContent(native_identity, resolved) == X_ERROR_SUCCESS);
+  REQUIRE(resolved);
+  CHECK(resolved->variant_id == digital.variant_id);
+  native.xuid = 0xE000000000000001ull;
+  CHECK(ProjectInternalContentIdentity(native).xuid == native.xuid);
+  CHECK(runtime.content().ResolveLibraryContent(ProjectInternalContentIdentity(native),
+                                                resolved) == X_ERROR_INVALID_PARAMETER);
+
+  auto forged = row;
+  forged.title_id = disc.title_id;
+  CHECK(runtime.content().ResolveLibraryContent(forged, resolved) == X_ERROR_INVALID_PARAMETER);
+  CHECK_FALSE(resolved);
+  forged = row;
+  forged.content_type = XContentType::kXbox360Title;
+  CHECK(runtime.content().ResolveLibraryContent(forged, resolved) == X_ERROR_INVALID_PARAMETER);
+  forged = row;
+  forged.xuid = 1;
+  CHECK(runtime.content().ResolveLibraryContent(forged, resolved) == X_ERROR_INVALID_PARAMETER);
+  forged = row;
+  forged.device_id = static_cast<uint32_t>(DummyDeviceId::ODD);
+  CHECK(runtime.content().ResolveLibraryContent(forged, resolved) == X_ERROR_INVALID_PARAMETER);
+  forged = row;
+  forged.set_file_name(row.file_name().substr(0, 20));
+  CHECK(runtime.content().ResolveLibraryContent(forged, resolved) == X_ERROR_INVALID_PARAMETER);
+  forged = row;
+  auto malformed_name = row.file_name();
+  malformed_name.back() = 'Z';
+  forged.set_file_name(malformed_name);
+  CHECK(runtime.content().ResolveLibraryContent(forged, resolved) == X_ERROR_INVALID_PARAMETER);
+  forged.set_file_name("XLIB ordinary package");
+  CHECK(runtime.content().ResolveLibraryContent(forged, resolved) == X_ERROR_SUCCESS);
+  CHECK_FALSE(resolved);
+
+  auto duplicate = digital;
+  runtime.emulator->SetLibraryTitles({disc, digital, duplicate});
+  CHECK(runtime.content().ResolveLibraryContent(row, resolved) == X_ERROR_FILE_NOT_FOUND);
+  runtime.emulator->SetLibraryTitles({disc, digital});
+  std::filesystem::rename(digital.path, runtime.scratch.root / "retired");
+  std::ofstream(digital.path) << "replaced";
+  CHECK(runtime.content().ResolveLibraryContent(row, resolved) == X_ERROR_FILE_NOT_FOUND);
+  CHECK_FALSE(resolved);
+  CHECK(runtime.content().ListLibraryContent(XContentType::kArcadeTitle).rows.empty());
+  CHECK(runtime.content().ListLibraryContent(XContentType::kXbox360Title).rows.size() == 1);
+}
+
+TEST_CASE("Ordinary installed Arcade row uses its exact unrestricted license",
+          "[kernel][content][catalog][installed_entitlement]") {
+  ContentRestartRuntime runtime;
+  const auto title_id = 0x12345678u;
+  const auto directory = runtime.scratch.root / "content/0000000000000000/12345678/000D0000";
+  REQUIRE(std::filesystem::create_directories(directory));
+  auto header = std::make_unique<vfs::XContentContainerHeader>();
+  header->content_header.magic = vfs::XContentPackageType::kPirs;
+  header->content_header.header_size = sizeof(*header);
+  auto& metadata = header->content_metadata;
+  metadata.metadata_version = 2;
+  metadata.content_type = XContentType::kArcadeTitle;
+  metadata.execution_info.title_id = title_id;
+  header->content_header.licenses[0].licensee_id = UINT64_MAX;
+  header->content_header.licenses[0].license_bits = 1;
+  header->content_header.licenses[1].licensee_id = 0xE000000000000424ull;
+  header->content_header.licenses[1].license_bits = 0x8000;
+
+  const auto write = [&] {
+    std::ofstream file(directory / "ordinary", std::ios::binary | std::ios::trunc);
+    file.write(reinterpret_cast<const char*>(header.get()), sizeof(*header));
+    REQUIRE(file.good());
+  };
+  write();
+  const auto rows = runtime.content().ListContent(1, 0, title_id,
+                                                   XContentType::kArcadeTitle);
+  REQUIRE(rows.size() == 1);
+  REQUIRE_FALSE(runtime.content().LibraryContentVariant(0, rows.front()));
+
+  const auto active = cvars::license_mask;
+  const auto configured = static_cast<uint32_t>(
+      config::ResolveInt32GameConfig(title_id, "license_mask").value_or(0));
+  const auto enumerate = [&] {
+    ContentAggregateEnumerator cursor(runtime.emulator->kernel_state(), 1,
+                                      sizeof(XCONTENT_DATA_INTERNAL));
+    cursor.AppendItem(rows.front(), false);
+    XCONTENT_DATA_INTERNAL wire{};
+    uint32_t count = 0;
+    REQUIRE(cursor.WriteItems(reinterpret_cast<uint8_t*>(&wire), sizeof(wire),
+                             &count) == X_ERROR_SUCCESS);
+    REQUIRE(count == 1);
+    return wire;
+  };
+  ContentManager::MetadataLicense observed;
+  std::vector<uint8_t> bytes;
+  REQUIRE(runtime.content().GetContentMetadata(0, rows.front(), &bytes, false, &observed) ==
+          X_ERROR_SUCCESS);
+  CHECK_FALSE(observed.catalog_effective);
+  REQUIRE(observed.installed_unrestricted);
+  CHECK(*observed.installed_unrestricted == 1);
+  CHECK(enumerate().license_mask == (configured | 1u));
+
+  // A real header at the same path with a different title is not a license for
+  // the existing aggregate row. Preserve the source and the active option.
+  metadata.execution_info.title_id = title_id + 1;
+  write();
+  CHECK(enumerate().license_mask == 0);
+  CHECK(cvars::license_mask == active);
+}
+
+TEST_CASE("Native catalog metadata and thumbnail share bounded embedded art",
+          "[kernel][content][catalog][embedded_artwork]") {
+  ContentRestartRuntime runtime;
+  auto& content = runtime.content();
+  auto header = std::make_unique<vfs::XContentContainerHeader>();
+  header->content_header.magic = vfs::XContentPackageType::kPirs;
+  header->content_header.header_size = sizeof(*header);
+  auto& original = header->content_metadata;
+  original.metadata_version = 2;
+  original.content_type = XContentType::kArcadeTitle;
+  original.execution_info.title_id = 0x584111F7;
+  original.execution_info.media_id = 0x7CD33B56;
+  original.execution_info.version_value = 0x100;
+  original.display_name_ex_raw.uint[0][0] = 'F';
+  original.description_ex_raw.uint[1][0] = 'D';
+
+  const std::vector<uint8_t> embedded{
+      137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0,
+      0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13,
+      73, 68, 65, 84, 120, 156, 99, 16, 20, 112, 254, 15, 0, 1, 254, 1, 100,
+      233, 4, 131, 92, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130};
+  const std::vector<uint8_t> existing{
+      137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0,
+      0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13,
+      73, 68, 65, 84, 120, 156, 99, 48, 10, 108, 248, 15, 0, 3, 191, 2, 3,
+      169, 53, 128, 117, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130};
+  TitleCatalogVariant variant;
+  variant.path = runtime.scratch.root / "package";
+  variant.icon_path = runtime.scratch.root / "unscoped-art";
+  std::ofstream(variant.icon_path) << "different release";
+  variant.title_id = original.execution_info.title_id;
+  variant.media_id = original.execution_info.media_id;
+  variant.version = original.execution_info.version_value;
+  variant.name = "Arcade release";
+  variant.content_type = original.content_type;
+  variant.native_category = original.category;
+  variant.available = variant.metadata_valid = true;
+  variant.presentation.kind = vfs::TitleSemanticKind::kGame;
+  variant.embedded_artwork =
+      std::make_shared<const std::vector<uint8_t>>(embedded);
+
+  const auto publish = [&] {
+    {
+      std::ofstream file(variant.path, std::ios::binary);
+      file.write(reinterpret_cast<const char*>(header.get()), sizeof(*header));
+      REQUIRE(file.good());
+    }
+    const auto files = InspectCatalogFiles(variant.path);
+    REQUIRE(files);
+    variant.physical_files = *files;
+    ++variant.variant_id;
+    runtime.emulator->SetLibraryTitles({variant});
+    const auto rows = content.ListLibraryContent();
+    REQUIRE(rows.rows.size() == 1);
+    return rows.rows.front();
+  };
+  const auto read_metadata = [&](const XCONTENT_AGGREGATE_DATA& row,
+                                 bool artwork = true) {
+    std::vector<uint8_t> bytes;
+    REQUIRE(content.GetContentMetadata(0, row, &bytes, artwork) ==
+            X_ERROR_SUCCESS);
+    auto metadata = std::make_unique<vfs::XContentMetadata>();
+    REQUIRE(bytes.size() == sizeof(*metadata));
+    std::memcpy(metadata.get(), bytes.data(), bytes.size());
+    return metadata;
+  };
+
+  const auto empty_slot = publish();
+  const auto original_file = filesystem::ReadAllBytes(variant.path);
+  const auto metadata = read_metadata(empty_slot);
+  REQUIRE(metadata->thumbnail_size == embedded.size());
+  REQUIRE(metadata->title_thumbnail_size == embedded.size());
+  CHECK(std::equal(embedded.begin(), embedded.end(), metadata->thumbnail));
+  CHECK(std::equal(embedded.begin(), embedded.end(), metadata->title_thumbnail));
+  CHECK(metadata->display_name_ex_raw.uint[0][0] == 'F');
+  CHECK(metadata->description_ex_raw.uint[1][0] == 'D');
+  CHECK(read_metadata(empty_slot, false)->thumbnail_size == 0);
+  std::vector<uint8_t> thumbnail;
+  REQUIRE(content.GetContentThumbnail(0, empty_slot, &thumbnail) ==
+          X_ERROR_SUCCESS);
+  CHECK(thumbnail == embedded);
+  CHECK(filesystem::ReadAllBytes(variant.path) == original_file);
+
+  original.volume_type = vfs::XContentVolumeType::kSvod;
+  original.content_type = XContentType::kInstalledGame;
+  variant.content_type = original.content_type;
+  auto companion_dir = variant.path;
+  companion_dir += ".data";
+  REQUIRE(std::filesystem::create_directory(companion_dir));
+  const auto companion_file = companion_dir / "Data0000";
+  std::ofstream(companion_file) << "synthetic SVOD data member";
+  const auto svod = publish();
+  REQUIRE(variant.physical_files.size() == 2);
+  CHECK(read_metadata(svod)->thumbnail_size == embedded.size());
+  REQUIRE(content.GetContentThumbnail(0, svod, &thumbnail) == X_ERROR_SUCCESS);
+  CHECK(thumbnail == embedded);
+  std::ofstream(companion_file, std::ios::app) << " replaced";
+  CHECK(content.GetContentThumbnail(0, svod, &thumbnail) == X_ERROR_FILE_NOT_FOUND);
+  REQUIRE(std::filesystem::remove(companion_file));
+  REQUIRE(std::filesystem::remove(companion_dir));
+  original.volume_type = vfs::XContentVolumeType::kStfs;
+  original.content_type = XContentType::kArcadeTitle;
+  variant.content_type = original.content_type;
+
+  // The original general and title fields are independent.
+  original.title_thumbnail_size = existing.size();
+  std::copy(existing.begin(), existing.end(), original.title_thumbnail);
+  const auto title_only = publish();
+  const auto title_metadata = read_metadata(title_only);
+  REQUIRE(title_metadata->title_thumbnail_size == existing.size());
+  CHECK(std::equal(existing.begin(), existing.end(),
+                   title_metadata->title_thumbnail));
+  REQUIRE(content.GetContentThumbnail(0, title_only, &thumbnail) ==
+          X_ERROR_SUCCESS);
+  CHECK(thumbnail == embedded);
+
+  original.thumbnail_size = existing.size();
+  std::copy(existing.begin(), existing.end(), original.thumbnail);
+  const auto both_original = publish();
+  REQUIRE(content.GetContentThumbnail(0, both_original, &thumbnail) ==
+          X_ERROR_SUCCESS);
+  CHECK(thumbnail == existing);
+  CHECK(read_metadata(both_original)->thumbnail_size == existing.size());
+
+  original.thumbnail_size = vfs::XContentMetadata::kThumbLengthV2 + 1;
+  const auto malformed = publish();
+  CHECK(content.GetContentThumbnail(0, malformed, &thumbnail) ==
+        X_ERROR_FILE_NOT_FOUND);
+  CHECK(read_metadata(malformed)->thumbnail_size == original.thumbnail_size);
+
+  original.metadata_version = 1;
+  original.thumbnail_size = vfs::XContentMetadata::kThumbLengthV1;
+  original.display_name_ex_raw.uint[2][127] = 0x5678;
+  const auto legacy_header = publish();
+  REQUIRE(content.GetContentThumbnail(0, legacy_header, &thumbnail) ==
+          X_ERROR_SUCCESS);
+  REQUIRE(thumbnail.size() == vfs::XContentMetadata::kThumbLengthV1);
+  CHECK(thumbnail.back() == 0x78);
+  CHECK(read_metadata(legacy_header)->display_name_ex_raw.uint[2][127] ==
+        0x5678);
+
+  original.thumbnail_size = 0;
+  auto larger_artwork = embedded;
+  larger_artwork.resize(vfs::XContentMetadata::kThumbLengthV2 + 1, 0x3E);
+  variant.embedded_artwork =
+      std::make_shared<const std::vector<uint8_t>>(larger_artwork);
+  const auto legacy_projection = publish();
+  REQUIRE(content.GetContentThumbnail(0, legacy_projection, &thumbnail) ==
+          X_ERROR_SUCCESS);
+  CHECK(thumbnail == larger_artwork);
+  CHECK(read_metadata(legacy_projection)->thumbnail_size == thumbnail.size());
+
+  original.metadata_version = 2;
+  const auto smaller_slots = publish();
+  CHECK(read_metadata(smaller_slots)->thumbnail_size == 0);
+  CHECK(content.GetContentThumbnail(0, smaller_slots, &thumbnail) ==
+        X_ERROR_FILE_NOT_FOUND);
+  variant.embedded_artwork =
+      std::make_shared<const std::vector<uint8_t>>(embedded);
+  ++variant.media_id;
+  const auto different_media = publish();
+  CHECK(read_metadata(different_media)->thumbnail_size == 0);
+  CHECK(content.GetContentThumbnail(0, different_media, &thumbnail) ==
+        X_ERROR_FILE_NOT_FOUND);
+  --variant.media_id;
+
+  variant.embedded_artwork.reset();
+  const auto legacy_cache_only = publish();
+  CHECK(read_metadata(legacy_cache_only)->thumbnail_size == 0);
+  CHECK(content.GetContentThumbnail(0, legacy_cache_only, &thumbnail) ==
+        X_ERROR_FILE_NOT_FOUND);
+  std::filesystem::rename(variant.path, runtime.scratch.root / "old-package");
+  std::ofstream(variant.path) << "new package";
+  std::vector<uint8_t> stale_metadata;
+  CHECK(content.GetContentMetadata(0, legacy_cache_only, &stale_metadata) ==
+        X_ERROR_FILE_NOT_FOUND);
+  CHECK(content.GetContentThumbnail(0, legacy_cache_only, &thumbnail) ==
+        X_ERROR_FILE_NOT_FOUND);
+}
+
+TEST_CASE("Named catalog executables stay relative to the selected variant",
+          "[kernel][content][catalog][native_library_launch]") {
+  CHECK(CatalogLaunchModule("") == "");
+  CHECK(CatalogLaunchModule("default.xex") == R"(GAME:\default.xex)");
+  CHECK(CatalogLaunchModule("folder/default.xex") == R"(GAME:\folder\default.xex)");
+  CHECK_FALSE(CatalogLaunchModule("../default.xex"));
+  CHECK_FALSE(CatalogLaunchModule("folder/../default.xex"));
+  CHECK_FALSE(CatalogLaunchModule("folder//default.xex"));
+  CHECK_FALSE(CatalogLaunchModule("folder/"));
+  CHECK_FALSE(CatalogLaunchModule("D:/default.xex"));
+  CHECK_FALSE(CatalogLaunchModule(R"(\Device\default.xex)"));
+}
+
 TEST_CASE("Unclosed managed content packages release old HDD authority across emulator restart",
           "[kernel][content][storage][restart][lifetime]") {
   ContentRestartRuntime runtime;

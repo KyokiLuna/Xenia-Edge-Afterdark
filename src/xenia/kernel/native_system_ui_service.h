@@ -26,6 +26,7 @@ namespace xe::kernel {
 class KernelState;
 class NativeGraphicsDeviceBinding;
 class NativeImportDomain;
+class NativeSystemContent;
 class NativeInputDriver;
 class NativeProfileIdentityOwner;
 class NativeMediaService;
@@ -197,6 +198,9 @@ class NativeSystemUiService
   // No native PPC is executed by external stop/destruction.
   bool StopBeforeCpuAndProviders() noexcept;
   static void StopForKernelOrFailStop(KernelState*) noexcept;
+  static uint32_t InvokeIndexedPackageLookup(KernelState*, std::string_view,
+      uint32_t output, uint32_t capacity, uint32_t auxiliary) noexcept;
+
   // Pre-ClearDialogs phase, before full provider/native teardown.
   static void SealHostUiFallbackForKernelOrFailStop(KernelState*) noexcept;
   // Only kInactive or an explicit host_fallback lease permits HLE. After native
@@ -233,8 +237,12 @@ class NativeSystemUiService
       KernelState*, const char* boundary = "Coordinator") const noexcept;
   friend class NativeSystemUiFirstRecordProbe;
   friend class NativeAvatarService;
+  friend class NativeSystemContent;
+  static std::shared_ptr<const NativeSystemContent> CaptureIndexedContent(KernelState*);
+
   friend class NativeMediaService;
   friend class NativeProfileIdentityOwner;
+  friend class NativeProfileCreationWorker;
   friend class NativeSystemTaskContinuation;
   // Usable by actual admitted bootstrap/cleanup before public BootAdmitted.
   // Lookup supplies ownership only; it creates no native readiness.

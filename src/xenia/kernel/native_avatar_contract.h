@@ -7,8 +7,10 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <utility>
+namespace xe { class NativeAvatarPhysicalAllocation; }
 namespace xe::kernel {
 struct ValidatedGuestRuntimePlan;
 enum class NativeSystemUiPublicCall : uint16_t;
@@ -31,10 +33,12 @@ bool MatchesNativeAvatarRequestScheduleEdge(uint32_t start_sp,uint32_t schedule_
 bool MatchesNativeAvatarRequestAllocationEdge(uint32_t schedule_sp,uint32_t allocation_sp,
     uint32_t allocation_lr,uint32_t parameters,uint32_t expected_parameters,
     uint32_t output) noexcept;
+enum class NativeAvatarBridgeRoute { kHost, kGuest, kAvatarSettings };
 struct NativeAvatarBridgeProfile {
   uint16_t ordinal;
   uint32_t address, bytes;
   std::string_view sha256;
+  NativeAvatarBridgeRoute route = NativeAvatarBridgeRoute::kHost;
 };
 // Counts from one genuine synchronous 5E0 return, not asset readiness or an
 // allocation capability. The Service retains the exact Invocation, caller and
@@ -58,7 +62,8 @@ class NativeAvatarAssetSizes final {
   uint32_t cpu_, gpu_;
 };
 
-// One full-entry family: six common profile exports and real content open/close.
+// Full-entry witnesses for the common profile and content operations. Content
+// close retains native dispatch for mounts owned by the guest.
 std::span<const NativeAvatarBridgeProfile> NativeAvatarBridgeProfiles();
 const NativeAvatarBridgeProfile* NativeAvatarBridge(uint16_t ordinal);
 struct NativeAvatarStartupProfile {
@@ -117,6 +122,7 @@ struct NativeAvatarRequestEntry {
   std::shared_ptr<Request> request;
   uint64_t request_serial = 0, invocation = 0;
   Kind kind{};
+  bool rejected_before_body = false;
   bool Matches(Kind actual) const noexcept {
     return request && request_serial && invocation && actual != Kind{} &&
         kind == actual && request->serial == request_serial;
@@ -174,6 +180,140 @@ std::optional<NativeAvatarAnimationBuffers> CaptureNativeAvatarAnimationBuffers(
 enum class NativeAvatarAnimationEdge { kWorkerJob, kJobCore, kCoreWriter };
 bool MatchesNativeAvatarAnimationEdge(NativeAvatarAnimationEdge,uint32_t parent_sp,
                                      uint32_t child_sp,uint32_t child_lr) noexcept;
+
+// Scalar facts for the stock 17559 Editor and Dashboard render job. The
+// service must obtain the generations from the active title, the original
+// render job and the physical allocator. Coordinates alone do not mint an
+// allocation identity or retain a guest CRT block.
+struct NativeAvatarMipJobIdentity {
+  uint64_t session = 0;
+  uint64_t title = 0;
+  uint64_t job = 0;
+  uint32_t object = 0;
+  bool operator==(const NativeAvatarMipJobIdentity&) const = default;
+};
+
+struct NativeAvatarMipAssetResult {
+  NativeAvatarMipJobIdentity owner;
+  uint64_t gpu_allocation = 0;
+  uint32_t cpu = 0;
+  uint32_t cpu_bytes = 0;
+  uint32_t gpu = 0;
+  uint32_t gpu_bytes = 0;
+  uint32_t overlap = 0;
+  uint32_t native_status = 0xffffffff;
+};
+
+struct NativeAvatarMipCall {
+  NativeAvatarMipJobIdentity owner;
+  uint32_t cpu = 0;
+  uint32_t flags = 0;
+  uint32_t capacity = 0;
+  uint32_t output = 0;
+  uint32_t overlap = 0;
+};
+
+struct NativeAvatarMipGpuAllocation {
+  uint64_t generation = 0;
+  uint32_t base = 0;
+  uint32_t bytes = 0;
+  std::shared_ptr<const NativeAvatarPhysicalAllocation> witness;
+};
+
+struct NativeAvatarMipRange {
+  uint32_t address = 0;
+  uint32_t bytes = 0;
+  bool operator==(const NativeAvatarMipRange&) const = default;
+};
+
+struct NativeAvatarMipBuffers {
+  NativeAvatarMipRange cpu_result;    // Read and write texture descriptors.
+  NativeAvatarMipRange gpu_base;      // Read the genuine 5E1 texture data.
+  NativeAvatarMipRange gpu_mip_tail;  // Write only the caller's mip suffix.
+  NativeAvatarMipRange overlap;      // Native completion owns this record.
+};
+
+// The job snapshot is the current original 5E2 caller's object prefix. It
+// must be taken under that job's lifetime and revalidated when borrowing.
+std::optional<NativeAvatarMipBuffers> CaptureNativeAvatarMipBuffers(
+    const NativeAvatarMipAssetResult& asset, const NativeAvatarMipCall& call,
+    const NativeAvatarMipGpuAllocation& gpu_allocation,
+    std::span<const uint8_t> job) noexcept;
+bool MatchesNativeAvatarMipPacket(std::span<const uint8_t> packet,
+                                  const NativeAvatarMipCall& call) noexcept;
+
+// One NativeAvatarService Session owns this ledger under its existing
+// metadata lock. It stores scalar receipts and holds no guest allocation,
+// backing, code or Task references. Retiring a render job closes its ingress;
+// the independent live Request still observes native cancellation and exit.
+class NativeAvatarMipJobLedger final {
+ public:
+  NativeAvatarMipJobLedger(uint64_t session, uint64_t title)
+      : session_(session), title_(title) {}
+  NativeAvatarMipJobLedger(const NativeAvatarMipJobLedger&) = delete;
+  NativeAvatarMipJobLedger& operator=(const NativeAvatarMipJobLedger&) = delete;
+
+  // Call only after both original allocations have returned on the verified
+  // stock render-job path and the GPU allocation identity is observed.
+  std::optional<NativeAvatarMipJobIdentity> Begin(
+      uint32_t object, NativeAvatarMipRange cpu,
+      NativeAvatarMipGpuAllocation gpu_allocation);
+  bool AdmitBase(const NativeAvatarMipJobIdentity& owner, uint64_t request,
+                 NativeAvatarMipRange cpu, NativeAvatarMipRange gpu,
+                 uint32_t overlap);
+  bool CompleteBase(const NativeAvatarMipJobIdentity& owner, uint64_t request,
+                    uint32_t native_status);
+  std::optional<NativeAvatarMipBuffers> AdmitMip(
+      const NativeAvatarMipCall& call,
+      const NativeAvatarMipGpuAllocation& current_gpu,
+      std::span<const uint8_t> job);
+  std::optional<NativeAvatarMipJobIdentity> Owner(uint32_t object) const;
+  std::optional<NativeAvatarMipGpuAllocation> Gpu(
+      const NativeAvatarMipJobIdentity& owner);
+  bool Retire(const NativeAvatarMipJobIdentity& owner);
+
+ private:
+  struct Job {
+    NativeAvatarMipJobIdentity owner;
+    NativeAvatarMipRange cpu;
+    NativeAvatarMipGpuAllocation gpu;
+    uint64_t base_request = 0;
+    std::optional<NativeAvatarMipAssetResult> base_asset;
+    bool mip_admitted = false;
+  };
+  Job* Find(const NativeAvatarMipJobIdentity& owner);
+  const uint64_t session_;
+  const uint64_t title_;
+  uint64_t next_job_ = 1;
+  std::unordered_map<uint32_t, Job> jobs_;
+};
+
+// 17559 5F3/5F5 use a writable big-endian in/out byte count and a
+// caller-owned buffer. Both native workers consume the same wire packet.
+struct NativeAvatarAssetReadProfile {
+  NativeSystemUiPublicCall call;
+  uint32_t descriptor;
+  uint32_t worker;
+};
+const NativeAvatarAssetReadProfile* NativeAvatarAssetRead(
+    NativeSystemUiPublicCall call) noexcept;
+
+struct NativeAvatarAssetReadBuffers {
+  uint32_t size_address;
+  uint32_t capacity;
+  uint32_t data_address;
+};
+std::optional<NativeAvatarAssetReadBuffers> CaptureNativeAvatarAssetReadBuffers(
+    uint32_t size_address, uint32_t capacity, uint32_t data_address) noexcept;
+bool MatchesNativeAvatarAssetReadPacket(
+    std::span<const uint8_t> packet, std::span<const uint8_t, 16> asset_id,
+    uint32_t flags, const NativeAvatarAssetReadBuffers& buffers) noexcept;
+
+enum class NativeAvatarAssetReadEdge { kQueued, kInline };
+bool MatchesNativeAvatarAssetReadWorkerEdge(NativeAvatarAssetReadEdge edge,
+                                            uint32_t parent_sp,
+                                            uint32_t worker_sp,
+                                            uint32_t worker_lr) noexcept;
 
 enum class NativeAvatarPlanFamily { kAbsent, kComplete, kInvalid };
 NativeAvatarPlanFamily CheckNativeAvatarPlanFamily(

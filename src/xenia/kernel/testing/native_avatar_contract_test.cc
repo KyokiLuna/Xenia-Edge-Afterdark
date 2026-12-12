@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 #include "third_party/catch/include/catch.hpp"
+#include "xenia/base/memory.h"
 #include "xenia/kernel/guest_runtime_plan.h"
 #include "xenia/kernel/native_avatar_contract.h"
 #include "xenia/kernel/native_avatar_service.h"
@@ -347,6 +348,97 @@ TEST_CASE("Avatar animation frame joins distinguish engine worker from request t
 }
 
 
+TEST_CASE("Avatar asset reads require both deferred original-caller contracts",
+          "[kernel][native_avatar_contract][native_avatar_asset_read]") {
+  using Call = NativeSystemUiPublicCall;
+  const auto base = Family();
+  auto both = base;
+  for (const auto call : {Call::kAvatarGetAssetBinary, Call::kAvatarGetAssetIcon}) {
+    const auto* profile = NativeSystemUiPublicProfile(call);
+    REQUIRE(profile);
+    CHECK(profile->argument_count == 5);
+    CHECK(profile->family == NativeSystemPublicFamily::kAvatarEngine);
+    CHECK(NativeAvatarService::HooksFunction(profile->address));
+    const auto* asset = NativeAvatarAssetRead(call);
+    REQUIRE(asset);
+    CHECK(asset->worker == (call == Call::kAvatarGetAssetBinary ? 0x81964D80 : 0x81964DD0));
+    CHECK(asset->descriptor == (call == Call::kAvatarGetAssetBinary ? 0x81632D80 : 0x81632D88));
+    CHECK(NativeAvatarService::HooksFunction(asset->worker));
+    GuestRuntime::Function entry;
+    entry.identity = profile->identity;
+    entry.address = profile->address;
+    entry.arguments.resize(profile->argument_count, 0);
+    entry.return_kind = GuestRuntime::ReturnKind::kUInt32;
+    both.catalog.emplace(entry.identity, entry);
+    ValidatedGuestRuntimePlan::Contract contract;
+    contract.caller = ValidatedGuestRuntimePlan::CallerPolicy::kOriginalTitleOrSystem;
+    contract.result = ValidatedGuestRuntimePlan::ResultPolicy::kAny;
+    both.contracts.emplace(entry.identity, contract);
+  }
+  CHECK(CheckNativeAvatarPlanFamily(base) == NativeAvatarPlanFamily::kComplete);
+  CHECK(CheckNativeAvatarPlanFamily(both) == NativeAvatarPlanFamily::kComplete);
+  for (const auto call : {Call::kAvatarGetAssetBinary, Call::kAvatarGetAssetIcon}) {
+    const std::string identity(NativeSystemUiPublicProfile(call)->identity);
+    auto missing = both;
+    missing.catalog.erase(identity);
+    missing.contracts.erase(identity);
+    Denied(missing);
+    missing = both;
+    missing.contracts.erase(identity);
+    Denied(missing);
+    auto wrong = both;
+    wrong.catalog.at(identity).arguments.pop_back();
+    Denied(wrong);
+    wrong = both;
+    wrong.plan.phases.push_back({"heap", {wrong.catalog.at(identity)}});
+    Denied(wrong);
+  }
+}
+
+TEST_CASE("Avatar asset reads preserve the 28-byte packet and bounded in/out span",
+          "[kernel][native_avatar_contract][native_avatar_asset_read]") {
+  const auto buffers =
+      CaptureNativeAvatarAssetReadBuffers(0x90001000, 0x400, 0x90002000);
+  REQUIRE(buffers);
+  CHECK(CaptureNativeAvatarAssetReadBuffers(0x90001000, 0, 0));
+  CHECK_FALSE(CaptureNativeAvatarAssetReadBuffers(0, 0x400, 0x90002000));
+  CHECK_FALSE(CaptureNativeAvatarAssetReadBuffers(0xFFFFFFFF, 0, 0));
+  CHECK_FALSE(CaptureNativeAvatarAssetReadBuffers(0x90001000, 1, 0));
+  CHECK_FALSE(CaptureNativeAvatarAssetReadBuffers(0x90001000, 0x1000, 0xFFFFF000));
+
+  std::array<uint8_t, 16> id{1, 2, 3, 4};
+  std::array<uint8_t, 28> packet{};
+  std::copy(id.begin(), id.end(), packet.begin());
+  xe::store_and_swap<uint32_t>(packet.data() + 16, 3);
+  xe::store_and_swap<uint32_t>(packet.data() + 20, buffers->size_address);
+  xe::store_and_swap<uint32_t>(packet.data() + 24, buffers->data_address);
+  CHECK(MatchesNativeAvatarAssetReadPacket(packet, id, 3, *buffers));
+  CHECK_FALSE(MatchesNativeAvatarAssetReadPacket(packet, id, 1, *buffers));
+  CHECK_FALSE(MatchesNativeAvatarAssetReadPacket(
+      std::span<const uint8_t>(packet).first(27), id, 3, *buffers));
+  const auto changed = GENERATE(0u, 15u, 16u, 20u, 24u, 27u);
+  packet[changed] ^= 1;
+  CHECK_FALSE(MatchesNativeAvatarAssetReadPacket(packet, id, 3, *buffers));
+}
+
+TEST_CASE("Avatar asset reads join the original queued and inline worker frames",
+          "[kernel][native_avatar_contract][native_avatar_asset_read]") {
+  using Edge = NativeAvatarAssetReadEdge;
+  constexpr uint32_t parent = 0x70840000;
+  CHECK(MatchesNativeAvatarAssetReadWorkerEdge(
+      Edge::kQueued, parent, parent - 0xA0, 0x819651DC));
+  CHECK(MatchesNativeAvatarAssetReadWorkerEdge(
+      Edge::kInline, parent, parent - 0x1C0, 0x8196575C));
+  CHECK_FALSE(MatchesNativeAvatarAssetReadWorkerEdge(
+      Edge::kInline, parent, parent - 0xA0, 0x819651DC));
+  CHECK_FALSE(MatchesNativeAvatarAssetReadWorkerEdge(
+      Edge::kQueued, parent, parent - 0x1C0, 0x8196575C));
+  CHECK_FALSE(MatchesNativeAvatarAssetReadWorkerEdge(
+      Edge::kInline, parent, parent - 0x1B0, 0x8196575C));
+  CHECK_FALSE(MatchesNativeAvatarAssetReadWorkerEdge(
+      Edge::kQueued, parent + 1, parent - 0xA0, 0x819651DC));
+}
+
 TEST_CASE("Avatar shared Request producers join each real wrapper to queued allocation",
           "[kernel][native_avatar_contract][native_avatar_request_producer]") {
   struct Row { NativeSystemUiPublicCall call;uint32_t bytes,lr,input,options,app,message,payload; };
@@ -359,6 +451,8 @@ TEST_CASE("Avatar shared Request producers join each real wrapper to queued allo
     Row{NativeSystemUiPublicCall::kAvatarGetMetadataSignedOutProfileCount,0x70,0x81675328,0x50,0,0xF3,0x600013,4},
     Row{NativeSystemUiPublicCall::kAvatarGetMetadataSignedOutProfile,0x70,0x8167539C,0x50,0,0xF3,0x600014,8},
     Row{NativeSystemUiPublicCall::kAvatarLoadAnimation,0xA0,0x81674DC0,0x50,0,0xF2,0x60000F,24},
+    Row{NativeSystemUiPublicCall::kAvatarGetAssetIcon,0xC0,0x81674C9C,0x50,0,0xF2,0x60000B,28},
+    Row{NativeSystemUiPublicCall::kAvatarGetAssetBinary,0xC0,0x81674BF4,0x50,0,0xF2,0x600008,28},
   };
   for(const auto& row:rows){
     const auto* producer=NativeAvatarRequestStart(row.call);REQUIRE(producer);
@@ -447,6 +541,40 @@ TEST_CASE("Hook rundown refuses missing ownership without claiming a sealed drai
   control->SealParkable();
   REQUIRE(control->Capture().fully_drained());
 }
+TEST_CASE("Listener stop waits for the last actual Object Manager frame",
+          "[native_avatar_contract][listener_object_rundown]") {
+  using Clock = std::chrono::steady_clock;
+  identity_detail::NativeListenerObjectRundown rundown;
+  rundown.Enter();
+  rundown.Enter();
+  REQUIRE(rundown.active());
+  REQUIRE_FALSE(rundown.WaitUntil(Clock::now()));
+
+  std::promise<void> started;
+  auto starting = started.get_future();
+  auto joined = std::async(std::launch::async, [&] {
+    started.set_value();
+    return rundown.WaitUntil(Clock::now() + std::chrono::seconds(3));
+  });
+  starting.wait();
+  rundown.Leave();
+  CHECK(rundown.active());
+  CHECK(joined.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+  rundown.Leave();
+  REQUIRE(joined.get());
+  CHECK_FALSE(rundown.active());
+}
+
+TEST_CASE("Listener release before stop arms the waiter is visible immediately",
+          "[native_avatar_contract][listener_object_rundown]") {
+  identity_detail::NativeListenerObjectRundown rundown;
+  rundown.Enter();
+  std::thread returning([&] { rundown.Leave(); });
+  returning.join();
+  REQUIRE(rundown.WaitUntil(std::chrono::steady_clock::now()));
+  CHECK_FALSE(rundown.active());
+}
+
 TEST_CASE("Hook rundown seals parkable admission while preserving real cleanup frames",
           "[native_avatar_contract][hook_rundown]") {
   auto control = std::make_shared<HookRundown>();

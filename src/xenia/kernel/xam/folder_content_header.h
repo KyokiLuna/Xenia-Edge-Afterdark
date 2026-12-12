@@ -22,6 +22,12 @@
 #include "xenia/kernel/xboxkrnl/xecrypt_rsa.h"
 #include "xenia/vfs/devices/stfs_xbox.h"
 namespace xe::kernel::xam::folder_content_detail {
+inline std::filesystem::path PackageHeaderPath(
+    const std::filesystem::path& package) {
+  const auto type_directory = package.parent_path();
+  return type_directory.parent_path() / "Headers" / type_directory.filename() /
+         package.filename().concat(".header");
+}
 // Bounded decoded format facts ONLY; original native 80128 still performs
 // its complete independent parser/permission checks. The actual CM source/header/member/File issuer
 // supplies all access rights, source-generation admission and real backing.
@@ -309,6 +315,9 @@ class NativeFolderHeaderFormat final : public filesystem::ContentMutationOwner::
     // flush/descriptor duties remain unsupported until their real owner exists.
     return {};
   }
+  std::error_code ValidateCanonicalReplay(const filesystem::ManagedDeviceIdentity&,
+      const std::filesystem::path& package, std::span<const uint8_t> before,
+      std::span<const uint8_t> intended, filesystem::ContentPackageStreamSource&) const override;
  private:
   const ConsoleSigningIdentity::Certificate trusted_;
 };

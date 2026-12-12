@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <iterator>
 #include <map>
@@ -23,15 +24,119 @@
 #include "third_party/catch/include/catch.hpp"
 #include "third_party/mbedtls/include/mbedtls/sha1.h"
 #include "xenia/base/filesystem.h"
+#include "xenia/base/filesystem_wildcard.h"
 #include "xenia/base/math.h"
+#include "xenia/base/mutex.h"
 #include "xenia/base/host_storage.h"
+#include "xenia/base/snapshot_publication_set.h"
 #include "xenia/vfs/devices/host_path_device.h"
+#include "xenia/vfs/devices/host_path_file.h"
 #include "xenia/vfs/devices/xcontent_container_entry.h"
 #include "xenia/vfs/devices/xcontent_devices/stfs_container_device.h"
 #include "xenia/vfs/entry.h"
+#include "xenia/vfs/host_storage_errors.h"
 #include "xenia/vfs/stfs_metadata.h"
+#include "xenia/vfs/stfs_metadata_proof.h"
 #include "xenia/vfs/virtual_file_system.h"
 
+namespace xe::vfs {
+class StfsCanonicalMetadataTestAccess final {
+  // Wrap the actual retained descriptor, never a substitute payload/source.
+  class OnRead final : public filesystem::FileHandle {
+   public:
+    OnRead(std::unique_ptr<filesystem::FileHandle> real,
+           std::function<void()> after)
+        : FileHandle(real->path()), real_(std::move(real)),
+          after_(std::move(after)) {}
+    intptr_t native_handle() const override { return real_->native_handle(); }
+    std::shared_ptr<const filesystem::HostStorageFileLease> storage_lease()
+        const override { return real_->storage_lease(); }
+    std::optional<filesystem::FileHandleInfo> QueryInfo(
+        std::error_code& error) const override { return real_->QueryInfo(error); }
+    filesystem::FileIoResult ReadResult(size_t offset,
+        std::span<uint8_t> output) override {
+      const auto result = real_->ReadResult(offset, output);
+      auto after = std::move(after_);
+      if (after) after();
+      return result;
+    }
+    bool Read(size_t offset, void* output, size_t length, size_t* count) override {
+      const auto result = ReadResult(offset,
+          std::span(static_cast<uint8_t*>(output), length));
+      *count = result.bytes; return !result.error;
+    }
+    bool Write(size_t offset, const void* input, size_t length,
+               size_t* count) override {
+      return real_->Write(offset, input, length, count);
+    }
+    bool SetLength(size_t length) override { return real_->SetLength(length); }
+    bool SetTimes(uint64_t created, uint64_t accessed, uint64_t written) override {
+      return real_->SetTimes(created, accessed, written);
+    }
+    void Flush() override { real_->Flush(); }
+   private:
+    std::unique_ptr<filesystem::FileHandle> real_;
+    std::function<void()> after_;
+  };
+ public:
+  static std::unique_ptr<HostPathDevice> PrepareMount(
+      std::shared_ptr<filesystem::HostStorageRoot> member,
+      std::shared_ptr<const StfsCanonicalMetadataView> view,
+      std::shared_ptr<HostPathDevice::AvatarCacheWorkspace> cache = {}) {
+    auto device = std::make_unique<HostPathDevice>(
+        "\\Device\\CanonicalTest", member->path(), false, false, "STFS", member);
+    if (!device->InstallCanonicalMetadataForMount(std::move(view)) ||
+        (cache && !device->InstallAvatarCacheWorkspace(std::move(cache))) ||
+        !device->Initialize()) return {};
+    return device;
+  }
+  static std::shared_ptr<HostPathDevice> Mount(
+      std::shared_ptr<filesystem::HostStorageRoot> member,
+      std::shared_ptr<const StfsCanonicalMetadataView> view) {
+    return PrepareMount(std::move(member), std::move(view));
+  }
+  static std::shared_ptr<HostPathDevice::PreparedCanonicalMetadata> Prepare(
+      HostPathDevice& device, std::shared_ptr<const StfsCanonicalMetadataView> next,
+      std::error_code& error) {
+    return device.PrepareCanonicalMetadata(std::move(next), error);
+  }
+  static size_t DetachedTrees(const HostPathDevice& device) {
+    auto lock = global_critical_region::AcquireDirect();
+    return device.canonical_namespace_->retired.size();
+  }
+  static X_STATUS Withdraw(HostPathDevice& device,
+                            const HostPathDevice::AvatarCacheWorkspace& workspace,
+                            const std::filesystem::path& asset) {
+    return device.WithdrawAvatarCacheFile(workspace, asset);
+  }
+  static X_STATUS AddWorkingAsset(HostPathDevice& device,
+                                  const HostPathDevice::AvatarCacheWorkspace& workspace,
+                                  const std::filesystem::path& asset) {
+    File::Information info{};
+    info.attributes = kFileAttributeNormal;
+    return device.PublishAvatarCacheEntry(workspace, asset, info);
+  }
+  static std::error_code Restore(HostPathDevice& device,
+                                 const HostPathDevice::AvatarCacheWorkspace& workspace) {
+    return device.RestoreAvatarCacheNamespace(workspace);
+  }
+  static void AfterRead(File& file, std::function<void()> after) {
+    auto& host = static_cast<HostPathFile&>(file);
+    host.file_handle_ = std::make_unique<OnRead>(std::move(host.file_handle_),
+                                              std::move(after));
+  }
+  static std::unique_ptr<filesystem::HostStorageContentLayout::Guard> Guard(
+      const filesystem::HostStorageContentLayout& layout,
+      std::shared_ptr<const filesystem::HostStorageSnapshotToken> header,std::error_code& error){
+    return layout.ValidateWithContentHeader(std::move(header),error);
+  }
+  static std::shared_ptr<const StfsCanonicalMetadataView> Bind(
+      std::shared_ptr<const StfsCanonicalMetadataProof> proof,
+      const filesystem::HostStorageContentLayout::Guard& guard,std::error_code& error){
+    return StfsCanonicalMetadataView::Bind(std::move(proof),guard,error);
+  }
+};
+}
 namespace xe::vfs::test {
 namespace {
 
@@ -1010,5 +1115,1173 @@ TEST_CASE("STFS shared backing refusal leaves mutable ownership untouched",
   std::vector<uint8_t> actual((std::istreambuf_iterator<char>(input)), {});
   CHECK(actual == bytes);
 }
+
+
+namespace {
+// Detached synthetic bytes only. Real source/File/PIS authority remains with
+// the production consumer; this fixture executes the actual format producer
+// and the existing full STFS device/reader, not a shadow serializer.
+class LogicalSnapshotSource final
+    : public filesystem::ContentPackageStreamSource {
+ public:
+  void Add(std::filesystem::path path, std::vector<uint8_t> bytes,
+           bool directory = false) {
+    metadata.push_back({path, 0x54CA, 0x9DBD, 0x54CA, 0x9DBD});
+    rows.push_back({std::move(path), bytes.size(), directory});
+    data.push_back(std::move(bytes));
+  }
+  std::span<const filesystem::ContentPackageStreamMember> members()
+      const override {
+    return rows;
+  }
+  filesystem::FileIoResult Read(size_t member, uint64_t offset,
+                                std::span<uint8_t> output) override {
+    ++reads;
+    if (member >= data.size() || offset > data[member].size() ||
+        output.size() > data[member].size() - offset)
+      return {std::make_error_code(std::errc::invalid_argument), 0};
+    size_t count = output.size();
+    if ((short_read || read_error) && count) --count;
+    std::copy_n(data[member].data() + offset, count, output.data());
+    return {read_error ? std::make_error_code(std::errc::io_error)
+                       : std::error_code{},
+            count};
+  }
+  std::error_code CheckCurrent() const override {
+    ++current_checks;
+    return stale_before_read || (change_after_read && reads)
+               ? std::make_error_code(std::errc::state_not_recoverable)
+               : std::error_code{};
+  }
+  std::vector<filesystem::ContentPackageStreamMember> rows;
+  std::vector<std::vector<uint8_t>> data;
+  std::vector<StfsSnapshotMetadata> metadata;
+  size_t reads = 0;
+  mutable size_t current_checks = 0;
+  bool short_read = false, read_error = false, change_after_read = false;
+  bool stale_before_read = false;
+};
+std::unique_ptr<XContentContainerDevice> OpenLogicalSnapshot(
+    const std::filesystem::path& path, const StfsLogicalSnapshot& snapshot) {
+  // Reuse the real package parser; zero signature bytes here make no retail
+  // signing claim and are never used by the native signed-Header producer.
+  StfsFixture header(false);
+  std::memcpy(&header.header->content_metadata.volume_descriptor.stfs,
+              snapshot.descriptor().data(), snapshot.descriptor().size());
+  header.header->content_metadata.content_size = snapshot.payload_bytes();
+  const size_t base =
+      xe::round_up(sizeof(XContentContainerHeader), size_t(4096));
+  std::vector<uint8_t> wire(base + snapshot.block_image().size());
+  std::memcpy(wire.data(), header.header.get(),
+              sizeof(XContentContainerHeader));
+  std::copy(snapshot.block_image().begin(), snapshot.block_image().end(),
+            wire.begin() + base);
+  Write(path, wire);
+  auto device = XContentContainerDevice::CreateContentDevice("", path);
+  REQUIRE(device);
+  REQUIRE(device->Initialize());
+  return device;
+}
+std::vector<uint8_t> ReadLogicalMember(Device& device, const char* path) {
+  auto* entry = device.ResolvePath(path);
+  REQUIRE(entry);
+  File* raw = nullptr;
+  REQUIRE(entry->Open(filesystem::FileAccess::kFileReadData, &raw) ==
+          X_STATUS_SUCCESS);
+  std::unique_ptr<File, void (*)(File*)> file(
+      raw, [](File* owned) { owned->Destroy(); });
+  std::vector<uint8_t> bytes(entry->size());
+  size_t count = 0;
+  if (!bytes.empty()) {
+    REQUIRE(file->ReadSync(bytes, 0, &count) == X_STATUS_SUCCESS);
+    REQUIRE(count == bytes.size());
+  }
+  return bytes;
+}
+}  // namespace
+
+TEST_CASE(
+    "Logical STFS empty format has real directory allocation and a golden "
+    "descriptor",
+    "[stfs][logical_snapshot][empty]") {
+  LogicalSnapshotSource source;
+  std::error_code error;
+  const auto snapshot =
+      StfsLogicalSnapshot::Build(source, source.metadata, error);
+  REQUIRE(snapshot);
+  REQUIRE_FALSE(error);
+  CHECK(snapshot->member_count() == 0);
+  CHECK(snapshot->payload_bytes() == 0);
+  CHECK(source.reads == 0);
+  CHECK(source.current_checks <= 2);
+  const std::array<uint8_t, 36> expected{
+      0x24, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xDA, 0x4F, 0x6D, 0x76,
+      0x0F, 0x4B, 0x80, 0x34, 0x5A, 0xFA, 0x45, 0xFF, 0xB8, 0x89, 0xC3, 0xD4,
+      0xF3, 0x15, 0xC1, 0xB9, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00};
+  // Independent SHA1 golden: zero4096 directory, L0 entry SHA1(directory),
+  // allocation2 + nextFFFFFF; remaining table entries/padding zero.
+  CHECK(snapshot->descriptor() == expected);
+  REQUIRE(snapshot->block_image().size() == 3 * 4096);
+  CHECK(std::equal(snapshot->block_image().begin(),
+                   snapshot->block_image().begin() + 4096,
+                   snapshot->block_image().begin() + 4096));
+  CHECK(std::all_of(snapshot->block_image().begin() + 8192,
+                    snapshot->block_image().end(),
+                    [](uint8_t b) { return b == 0; }));
+  StfsScratch scratch;
+  auto device = OpenLogicalSnapshot(scratch.root / "empty", *snapshot);
+  CHECK_FALSE(static_cast<Device&>(*device).ResolvePath("missing"));
+}
+
+TEST_CASE(
+    "Logical STFS complete members preserve bytes metadata and deterministic "
+    "restart layout",
+    "[stfs][logical_snapshot][roundtrip]") {
+  // Synthetic UTC FILETIME fixture with an explicit creation value. This is
+  // not generic batch ctime or evidence of native filesystem acceptance.
+  filesystem::FileInfo actual{};
+  actual.create_timestamp = 132993639580000000ull;
+  actual.write_timestamp = actual.create_timestamp + 10000000ull;  // odd second
+  std::error_code metadata_error;
+  const auto encoded =
+      StfsSnapshotMetadata::FromFileInfo("payload", actual, metadata_error);
+  REQUIRE(encoded);
+  REQUIRE_FALSE(metadata_error);
+  CHECK(encoded->create_date == 0x54CA);
+  CHECK(encoded->create_time == 0x9DBD);
+  CHECK(encoded->modified_date == 0x54CA);
+  CHECK(encoded->modified_time == 0x9DBD);
+  actual.write_timestamp = 0;
+  CHECK_FALSE(
+      StfsSnapshotMetadata::FromFileInfo("payload", actual, metadata_error));
+  CHECK(metadata_error == std::errc::operation_not_supported);
+  LogicalSnapshotSource source;
+  std::vector<uint8_t> wanted(0x1001);
+  for (size_t i = 0; i < wanted.size(); ++i) wanted[i] = uint8_t(i * 17);
+  source.Add("Assets", {}, true);
+  source.Add("Assets/payload", wanted);
+  source.Add("empty", {});
+  source.Add("other", {0x92, 0, 0xFB});
+  std::error_code error;
+  const auto original =
+      StfsLogicalSnapshot::Build(source, source.metadata, error);
+  REQUIRE(original);
+  REQUIRE_FALSE(error);
+  // The real adapter's currentness check validates every physical byte. Its
+  // invocation count stays bounded independently of member count; repeated
+  // row checks would turn this one complete immutable capture quadratic.
+  CHECK(source.current_checks <= 2);
+  StfsScratch scratch;
+  auto device = OpenLogicalSnapshot(scratch.root / "nested", *original);
+  CHECK(ReadLogicalMember(*device, "Assets\\payload") == wanted);
+  CHECK(ReadLogicalMember(*device, "empty").empty());
+  CHECK(ReadLogicalMember(*device, "other") ==
+        (std::vector<uint8_t>{0x92, 0, 0xFB}));
+  auto* entry = static_cast<Device&>(*device).ResolvePath("Assets\\payload");
+  REQUIRE(entry);
+  CHECK(entry->create_timestamp() == decode_fat_timestamp(0x54CA, 0x9DBD));
+  CHECK(entry->write_timestamp() == decode_fat_timestamp(0x54CA, 0x9DBD));
+  // A fresh producer and different enumeration order reconstruct the SAME
+  // virtual map without rewriting or packing any source folder/library.
+  LogicalSnapshotSource restarted;
+  for (size_t i = source.rows.size(); i-- != 0;)
+    restarted.Add(source.rows[i].relative, source.data[i],
+                  source.rows[i].directory);
+  const auto same =
+      StfsLogicalSnapshot::Build(restarted, restarted.metadata, error);
+  REQUIRE(same);
+  REQUIRE_FALSE(error);
+  CHECK(same->descriptor() == original->descriptor());
+  CHECK(std::equal(same->block_image().begin(), same->block_image().end(),
+                   original->block_image().begin(),
+                   original->block_image().end()));
+  const auto saved = original->descriptor();
+  source.data[1][0] ^= 0x80;  // SAME length/name/date; actual bytes changed.
+  const auto changed =
+      StfsLogicalSnapshot::Build(source, source.metadata, error);
+  REQUIRE(changed);
+  REQUIRE_FALSE(error);
+  CHECK(changed->descriptor() != saved);
+  CHECK(original->descriptor() == saved);
+  auto changed_device = OpenLogicalSnapshot(scratch.root / "changed", *changed);
+  wanted[0] ^= 0x80;
+  CHECK(ReadLogicalMember(*changed_device, "Assets\\payload") == wanted);
+  // A real three-block directory chain also preserves parent ordinals across
+  // table boundaries; zero-size entries never gain fabricated payload bytes.
+  LogicalSnapshotSource many;
+  many.Add("Assets", {}, true);
+  for (unsigned i = 0; i < 129; ++i)
+    many.Add("Assets/file_" + std::to_string(i), {});
+  many.Add("Assets/last", {0xD2});
+  const auto tables = StfsLogicalSnapshot::Build(many, many.metadata, error);
+  REQUIRE(tables);
+  REQUIRE_FALSE(error);
+  StfsVolumeDescriptor table_descriptor{};
+  std::memcpy(&table_descriptor, tables->descriptor().data(),
+              sizeof(table_descriptor));
+  CHECK(table_descriptor.file_table_block_count == 3);
+  auto table_device = OpenLogicalSnapshot(scratch.root / "many", *tables);
+  CHECK(ReadLogicalMember(*table_device, "Assets\\file_0").empty());
+  CHECK(ReadLogicalMember(*table_device, "Assets\\file_128").empty());
+  CHECK(ReadLogicalMember(*table_device, "Assets\\last") ==
+        std::vector<uint8_t>{0xD2});
+}
+
+TEST_CASE(
+    "Logical STFS hash trees round trip exact full levels and their successors",
+    "[stfs][logical_snapshot][hash_boundary]") {
+  for (const uint32_t blocks : {170u, 171u, 28900u, 28901u}) {
+    DYNAMIC_SECTION("logical data blocks " << blocks) {
+      LogicalSnapshotSource source;
+      std::vector<uint8_t> wanted(size_t(blocks - 1) * 4096);
+      wanted.back() = 0xC1;
+      source.Add("payload", std::move(wanted));
+      std::error_code error;
+      const auto snapshot =
+          StfsLogicalSnapshot::Build(source, source.metadata, error);
+      REQUIRE(snapshot);
+      REQUIRE_FALSE(error);
+      StfsVolumeDescriptor descriptor{};
+      std::memcpy(&descriptor, snapshot->descriptor().data(),
+                  sizeof(descriptor));
+      const auto proof_reads=source.reads;
+      const auto metadata_proof=StfsCanonicalMetadataProof::Capture(*snapshot,error);
+      REQUIRE(metadata_proof);REQUIRE_FALSE(error);CHECK(source.reads==proof_reads);
+      const auto proof_wire=metadata_proof->Encode();
+      CHECK(StfsCanonicalMetadataProof::Decode(proof_wire,snapshot->descriptor(),error));
+      CHECK_FALSE(error);
+      REQUIRE(descriptor.total_block_count == blocks);
+      REQUIRE(descriptor.free_block_count == 0);
+      REQUIRE(descriptor.file_table_block_count == 1);
+      const uint64_t top = blocks <= 170 ? 0 : blocks <= 28900 ? 172 : 29242;
+      REQUIRE((top + 2) * 4096 <= snapshot->block_image().size());
+      std::array<uint8_t, 20> digest{};
+      REQUIRE(mbedtls_sha1(snapshot->block_image().data() + top * 4096, 4096,
+                           digest.data()) == 0);
+      CHECK(std::equal(digest.begin(), digest.end(),
+                       descriptor.top_hash_table_hash));
+      // Scalar golden roots were independently derived from the native wire
+      // fields, fixed zero/data hashes, and the exact 170/28900 tree geometry.
+      // The host parser below is structural; this also checks real hash bytes,
+      // rather than merely hashing the producer's own returned root again.
+      const std::map<uint32_t, std::array<uint8_t, 20>> golden{
+          {170, {0x3f, 0xcd, 0x3f, 0xa0, 0x8f, 0xa8, 0xa9, 0x58, 0x0c, 0x57,
+                 0x88, 0xfb, 0xd5, 0x5d, 0x6c, 0x1c, 0xd1, 0x08, 0xfe, 0x59}},
+          {171, {0x60, 0xef, 0x76, 0x06, 0x6f, 0x36, 0x46, 0x36, 0xcf, 0x5a,
+                 0xe9, 0x14, 0x0a, 0x26, 0x0f, 0xb6, 0x14, 0xa9, 0x3e, 0x9f}},
+          {28900, {0x47, 0x09, 0x62, 0x11, 0x2d, 0x74, 0x16, 0xb7, 0x6a, 0xea,
+                   0xb6, 0x1e, 0xf2, 0xad, 0xcf, 0xed, 0xde, 0x06, 0x49, 0xd3}},
+          {28901,
+           {0xd7, 0xf3, 0x36, 0xf0, 0xec, 0x4b, 0x45, 0xcb, 0x2f, 0x83,
+            0x0f, 0x66, 0xc6, 0xf2, 0xc5, 0xe0, 0xe2, 0x0b, 0xec, 0x72}}};
+      CHECK(std::equal(golden.at(blocks).begin(), golden.at(blocks).end(),
+                       descriptor.top_hash_table_hash));
+      // Independent first data-block hash proves directory bytes participate,
+      // and both physical resiliency copies contain the same real table.
+      REQUIRE(mbedtls_sha1(snapshot->block_image().data() + 8192, 4096,
+                           digest.data()) == 0);
+      CHECK(std::equal(digest.begin(), digest.end(),
+                       snapshot->block_image().begin()));
+      CHECK(std::equal(snapshot->block_image().begin(),
+                       snapshot->block_image().begin() + 4096,
+                       snapshot->block_image().begin() + 4096));
+      StfsScratch scratch;
+      auto device = OpenLogicalSnapshot(scratch.root / "boundary", *snapshot);
+      auto* entry = static_cast<Device&>(*device).ResolvePath("payload");
+      REQUIRE(entry);
+      File* raw = nullptr;
+      REQUIRE(entry->Open(filesystem::FileAccess::kFileReadData, &raw) ==
+              X_STATUS_SUCCESS);
+      std::unique_ptr<File, void (*)(File*)> file(
+          raw, [](File* f) { f->Destroy(); });
+      std::array<uint8_t, 16> last{};
+      size_t count = 0;
+      REQUIRE(file->ReadSync(last, entry->size() - last.size(), &count) ==
+              X_STATUS_SUCCESS);
+      CHECK(count == last.size());
+      CHECK(last.back() == 0xC1);
+      CHECK(std::all_of(last.begin(), last.end() - 1,
+                        [](uint8_t b) { return b == 0; }));
+    }
+  }
+}
+
+TEST_CASE(
+    "Logical STFS refuses incomplete sources and unsupported layouts without "
+    "output",
+    "[stfs][logical_snapshot][refusal]") {
+  LogicalSnapshotSource source;
+  source.Add("payload", {1, 0, 0xFF});
+  std::error_code error;
+  const auto old = StfsLogicalSnapshot::Build(source, source.metadata, error);
+  REQUIRE(old);
+  REQUIRE_FALSE(error);
+  const auto unchanged = old->descriptor();
+  std::errc expected = std::errc::operation_not_supported;
+  SECTION("short real source read") {
+    source.short_read = true;
+    expected = std::errc::io_error;
+  }
+  SECTION("source error after copied prefix") {
+    source.read_error = true;
+    expected = std::errc::io_error;
+  }
+  SECTION("source is already stale before any member read") {
+    source.stale_before_read = true;
+    expected = std::errc::state_not_recoverable;
+  }
+  SECTION("source becomes stale during complete capture") {
+    source.reads = 0;
+    source.change_after_read = true;
+    expected = std::errc::state_not_recoverable;
+  }
+  SECTION("missing parent is not fabricated") {
+    source.rows[0].relative = "missing/child";
+    source.metadata[0].relative = "missing/child";
+    expected = std::errc::invalid_argument;
+  }
+  SECTION("case-colliding members are not collapsed") {
+    source.Add("PAYLOAD", {9});
+    expected = std::errc::file_exists;
+  }
+  SECTION("overlong native leaf is not truncated") {
+    source.rows[0].relative = std::string(41, 'x');
+    source.metadata[0].relative = source.rows[0].relative;
+  }
+  SECTION("POSIX UTF8 is not mislabeled as Win1252") {
+    source.rows[0].relative = "name_\xC3\xA9";
+    source.metadata[0].relative = source.rows[0].relative;
+  }
+  SECTION("directory payload is not silently discarded") {
+    source.rows[0].directory = true;
+  }
+  SECTION("missing metadata is not manufactured") { source.metadata.clear(); }
+  SECTION("member capacity refuses before source reads") {
+    for (size_t i = 0; i < StfsLogicalSnapshot::kMaximumMembers; ++i)
+      source.Add("file_" + std::to_string(i), {});
+  }
+  SECTION("metadata must belong to the actual same member") {
+    source.metadata[0].relative = "other";
+  }
+  SECTION(
+      "bounded host snapshot refuses larger content before allocation or "
+      "reads") {
+    source.rows[0].size = StfsLogicalSnapshot::kMaximumPayloadBytes + 1;
+    expected = std::errc::file_too_large;
+  }
+  const auto reads_before_attempt = source.reads;
+  const auto failed =
+      StfsLogicalSnapshot::Build(source, source.metadata, error);
+  if (source.stale_before_read) CHECK(source.reads == reads_before_attempt);
+  CHECK_FALSE(failed);
+  CHECK(error == expected);
+  CHECK(old->descriptor() == unchanged);
+}
+
+TEST_CASE("Canonical metadata proof authenticates native tables without carrying member payloads",
+          "[stfs][canonical_metadata_proof][metadata][integrity]") {
+ LogicalSnapshotSource source;source.Add("Assets",{},true);
+ std::vector<uint8_t> wanted(4099,0xA6);wanted.back()=0x43;
+ source.Add("Assets/picture",wanted);source.Add("unknown",{});
+ source.metadata[2]={"unknown",0,0,0,0};
+ std::error_code error;const auto logical=StfsLogicalSnapshot::Build(source,source.metadata,error);
+ REQUIRE(logical);REQUIRE_FALSE(error);const auto reads=source.reads,checks=source.current_checks;
+ const auto proof=StfsCanonicalMetadataProof::Capture(*logical,error);
+ REQUIRE(proof);REQUIRE_FALSE(error);CHECK(source.reads==reads);CHECK(source.current_checks==checks);
+ const auto encoded=proof->Encode();CHECK(encoded.size()<logical->block_image().size());
+ const auto restarted=StfsCanonicalMetadataProof::Decode(encoded,logical->descriptor(),error);
+ REQUIRE(restarted);REQUIRE_FALSE(error);CHECK(restarted->Encode()==encoded);CHECK(restarted->rows().size()==3);
+ const auto* row=restarted->Find("assets/PICTURE");REQUIRE(row);
+ CHECK(row->relative=="Assets/picture");CHECK(row->size==4099);CHECK(row->entry_index==1);
+ CHECK(row->start_block==1);CHECK(row->block_count==2);CHECK_FALSE(row->directory);
+ const auto* unknown=restarted->Find("unknown");REQUIRE(unknown);
+ const auto times=unknown->metadata.FileTimes(error);REQUIRE(times);CHECK((*times)[0]==0);CHECK((*times)[1]==0);
+ CHECK_FALSE(restarted->Find("Assets/../unknown"));CHECK_FALSE(restarted->Find("/unknown"));
+ std::array<uint8_t,4096> first{},last{};std::copy_n(wanted.data(),4096,first.data());
+ std::copy(wanted.begin()+4096,wanted.end(),last.begin());
+ CHECK_FALSE(restarted->VerifyMemberBlock("Assets/picture",0,first));
+ CHECK_FALSE(restarted->VerifyMemberBlock("Assets/picture",1,last));
+ last.back()=1;CHECK(restarted->VerifyMemberBlock("Assets/picture",1,last)==std::errc::bad_message);
+ CHECK(restarted->VerifyMemberBlock("Assets",0,first)==std::errc::invalid_argument);
+ CHECK(restarted->VerifyMemberBlock("unknown",0,first)==std::errc::invalid_argument);
+ CHECK(restarted->VerifyMemberBlock("Assets/picture",2,first)==std::errc::invalid_argument);
+ auto moved=source.metadata[1].WithCreationFileTime(0,error);REQUIRE(moved);
+ CHECK(moved->create_date==0);CHECK(moved->create_time==0);
+ CHECK(moved->modified_date==source.metadata[1].modified_date);CHECK(moved->modified_time==source.metadata[1].modified_time);
+ CHECK_FALSE(moved->WithCreationFileTime(1,error));CHECK(error==std::errc::operation_not_supported);
+}
+TEST_CASE("Canonical metadata proof refuses damaged detached or noncanonical epochs",
+          "[stfs][canonical_metadata_proof][refusal][restart]") {
+ LogicalSnapshotSource source;source.Add("member",{1,2,3});std::error_code error;
+ const auto logical=StfsLogicalSnapshot::Build(source,source.metadata,error);REQUIRE(logical);
+ const auto proof=StfsCanonicalMetadataProof::Capture(*logical,error);REQUIRE(proof);
+ auto bytes=proof->Encode();auto descriptor=logical->descriptor();
+ SECTION("every selected native block participates in root proof") {
+  for(size_t off=52;off<bytes.size();off+=4100){auto changed=bytes;changed[off+4]^=0x80;
+   CHECK_FALSE(StfsCanonicalMetadataProof::Decode(changed,descriptor,error));CHECK(error==std::errc::bad_message);}
+  return;
+ }
+ SECTION("truncated block") {bytes.pop_back();}
+ SECTION("extra bytes") {bytes.push_back(0);}
+ SECTION("unsupported schema") {bytes[11]=2;}
+ SECTION("proof from another Header epoch") {descriptor[8]^=1;}
+ SECTION("imported read-only native layout is not canonical authority") {descriptor[2]=1;bytes[14]=1;}
+ SECTION("duplicate physical block") {REQUIRE(bytes.size()>=52+8200);std::copy_n(bytes.data()+52,4,bytes.data()+52+4100);}
+ CHECK_FALSE(StfsCanonicalMetadataProof::Decode(bytes,descriptor,error));CHECK(error==std::errc::bad_message);
+ CHECK(proof->Find("member")); // Old immutable epoch remains readable.
+}
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+TEST_CASE("Canonical metadata view joins one real Header census and ordinary source lifetime",
+          "[stfs][canonical_metadata_proof][source][lifetime]") {
+ StfsScratch scratch;const std::filesystem::path package="E000000000000001/FFFE07D1/00010000/E000000000000001";
+ const auto header_path=package.parent_path().parent_path()/"Headers"/package.parent_path().filename()/(package.filename().string()+".header");
+ const auto content=scratch.root/"Content";std::filesystem::create_directories(content/package);
+ std::filesystem::create_directories((content/header_path).parent_path());
+ const std::vector<uint8_t> wanted{1,4,9,16};Write(content/package/"opaque",wanted);
+ LogicalSnapshotSource source;source.Add("opaque",wanted);std::error_code error;
+ const auto logical=StfsLogicalSnapshot::Build(source,source.metadata,error);REQUIRE(logical);
+ const auto proof=StfsCanonicalMetadataProof::Capture(*logical,error);REQUIRE(proof);
+ XContentContainerHeader header{};header.content_header.magic=XContentPackageType::kCon;
+ header.content_header.header_size=sizeof(header);header.content_metadata.volume_type=XContentVolumeType::kStfs;
+ std::memcpy(&header.content_metadata.volume_descriptor.stfs,logical->descriptor().data(),36);
+ std::vector<uint8_t> header_bytes(sizeof(header));std::memcpy(header_bytes.data(),&header,sizeof(header));Write(content/header_path,header_bytes);
+ auto root=filesystem::HostStorageRoot::Open(content,false,error);REQUIRE(root);REQUIRE_FALSE(error);
+ auto member=root->Subroot(package,false,error);REQUIRE(member);
+ auto layout=root->CaptureContentLayout(package,error);REQUIRE(layout);REQUIRE_FALSE(error);
+ auto token=root->CaptureSnapshot(header_path,header_bytes.size(),error,true);REQUIRE(token);REQUIRE_FALSE(error);
+ SECTION("actual source cancellation refuses admission without losing immutable proof") {
+  root->Retire();CHECK_FALSE(StfsCanonicalMetadataTestAccess::Guard(*layout,token,error));
+  CHECK(error==std::errc::no_such_device);CHECK(proof->Find("opaque"));return;
+ }
+ SECTION("metadata IO is refused under actual GCRC") {
+  auto held=global_critical_region::AcquireDirect();
+  CHECK_FALSE(StfsCanonicalMetadataTestAccess::Guard(*layout,token,error));
+  CHECK(error==std::errc::permission_denied);return;
+ }
+ SECTION("complete member census change refuses") {
+  Write(content/package/"added",{7});CHECK_FALSE(StfsCanonicalMetadataTestAccess::Guard(*layout,token,error));
+  CHECK(error==std::errc::state_not_recoverable);return;
+ }
+ SECTION("same-byte foreign Header is not source authority") {
+  const auto foreign=scratch.root/"other";std::filesystem::create_directories((foreign/header_path).parent_path());
+  Write(foreign/header_path,header_bytes);auto other=filesystem::HostStorageRoot::Open(foreign,false,error);REQUIRE(other);
+  auto foreign_header=other->CaptureSnapshot(header_path,header_bytes.size(),error,true);REQUIRE(foreign_header);
+  CHECK_FALSE(StfsCanonicalMetadataTestAccess::Guard(*layout,foreign_header,error));CHECK(error==std::errc::permission_denied);return;
+ }
+ SECTION("actual Header replacement invalidates original token") {
+  Write(content/"new-header",header_bytes);std::filesystem::rename(content/"new-header",content/header_path);
+  CHECK_FALSE(StfsCanonicalMetadataTestAccess::Guard(*layout,token,error));CHECK(error==std::errc::state_not_recoverable);return;
+ }
+ SECTION("metadata proof and lazy payload integrity are distinct") {
+  const auto stamp=std::filesystem::last_write_time(content/package/"opaque");
+  Write(content/package/"opaque",{1,4,9,17});std::filesystem::last_write_time(content/package/"opaque",stamp);
+  auto guard=StfsCanonicalMetadataTestAccess::Guard(*layout,token,error);REQUIRE(guard);REQUIRE_FALSE(error);
+  auto view=StfsCanonicalMetadataTestAccess::Bind(proof,*guard,error);REQUIRE(view);REQUIRE_FALSE(error);
+  std::array<uint8_t,4096> actual{};actual[0]=1;actual[1]=4;actual[2]=9;actual[3]=17;
+  CHECK(proof->VerifyMemberBlock("opaque",0,actual)==std::errc::bad_message);return;
+ }
+ auto guard=StfsCanonicalMetadataTestAccess::Guard(*layout,token,error);REQUIRE(guard);REQUIRE_FALSE(error);
+ auto view=StfsCanonicalMetadataTestAccess::Bind(proof,*guard,error);REQUIRE(view);REQUIRE_FALSE(error);
+ CHECK(view->MatchesMemberSource(*member));CHECK(view->Find("opaque")->size==wanted.size());
+ std::weak_ptr<const filesystem::HostStorageSnapshotToken> weak_header=token;
+ guard.reset();token.reset();layout.reset();CHECK(weak_header.expired()); // No long Header token/reservation.
+ auto same_path_foreign=filesystem::HostStorageRoot::Open(content,false,error);REQUIRE(same_path_foreign);
+ auto foreign_member=same_path_foreign->Subroot(package,false,error);REQUIRE(foreign_member);
+ CHECK_FALSE(view->MatchesMemberSource(*foreign_member)); // Equal path/inode is not source generation.
+ auto parent=root->Subroot(header_path.parent_path(),false,error);REQUIRE(parent);
+ auto before=parent->CaptureSnapshot(header_path.filename(),header_bytes.size(),error,true);REQUIRE(before);
+ auto admitted=parent->ReserveSnapshotFile(before,error);REQUIRE(admitted);REQUIRE_FALSE(error);
+ admitted.reset();before.reset();parent.reset(); // Retained view did not self-conflict with actual Header admission.
+ root->Retire();CHECK_FALSE(view->MatchesMemberSource(*member));CHECK(view->Find("opaque"));
+ auto next_layout=same_path_foreign->CaptureContentLayout(package,error);REQUIRE(next_layout);
+ auto next_header=same_path_foreign->CaptureSnapshot(header_path,header_bytes.size(),error,true);REQUIRE(next_header);
+ auto next_guard=StfsCanonicalMetadataTestAccess::Guard(*next_layout,next_header,error);REQUIRE(next_guard);
+ auto next=StfsCanonicalMetadataTestAccess::Bind(proof,*next_guard,error);REQUIRE(next);
+ CHECK(next->MatchesMemberSource(*foreign_member));CHECK_FALSE(next->MatchesMemberSource(*member));
+}
+
+static std::shared_ptr<const StfsCanonicalMetadataView> BindCanonicalFixtureTree(
+    filesystem::HostStorageRoot& root, const std::filesystem::path& package,
+    const std::filesystem::path& header_path, LogicalSnapshotSource& source,
+    std::error_code& error) {
+  const auto logical = StfsLogicalSnapshot::Build(source, source.metadata, error);
+  REQUIRE(logical); REQUIRE_FALSE(error);
+  const auto proof = StfsCanonicalMetadataProof::Capture(*logical, error);
+  REQUIRE(proof); REQUIRE_FALSE(error);
+  XContentContainerHeader header{};
+  header.content_header.magic = XContentPackageType::kCon;
+  header.content_header.header_size = sizeof(header);
+  header.content_metadata.volume_type = XContentVolumeType::kStfs;
+  std::memcpy(&header.content_metadata.volume_descriptor.stfs,
+              logical->descriptor().data(), 36);
+  std::vector<uint8_t> header_bytes(sizeof(header));
+  std::memcpy(header_bytes.data(), &header, sizeof(header));
+  Write(root.path() / header_path, header_bytes);
+  auto layout = root.CaptureContentLayout(package, error);
+  REQUIRE(layout); REQUIRE_FALSE(error);
+  auto token = root.CaptureSnapshot(header_path, header_bytes.size(), error, true);
+  REQUIRE(token); REQUIRE_FALSE(error);
+  auto guard = StfsCanonicalMetadataTestAccess::Guard(*layout, token, error);
+  REQUIRE(guard); REQUIRE_FALSE(error);
+  auto view = StfsCanonicalMetadataTestAccess::Bind(proof, *guard, error);
+  REQUIRE(view); REQUIRE_FALSE(error);
+  return view;
+}
+
+// Detached bytes and the test-only format/source join exercise the actual
+// mounted File/Entry/Device implementation. They grant no production native
+// Header authentication or SAVE authority.
+TEST_CASE("Mounted canonical files follow the same-device epoch without rebinding handles",
+          "[stfs][canonical_metadata_proof][mounted_consumer][lifecycle]") {
+  StfsScratch scratch;
+  const std::filesystem::path package =
+      "E000000000000001/FFFE07D1/00010000/E000000000000001";
+  const auto header_path = package.parent_path().parent_path() / "Headers" /
+      package.parent_path().filename() / (package.filename().string()+".header");
+  const auto content = scratch.root / "Content";
+  std::filesystem::create_directories(content / package);
+  std::filesystem::create_directories((content / header_path).parent_path());
+  std::vector<uint8_t> payload{1, 4, 9, 16};
+  Write(content / package / "opaque", payload);
+  std::error_code error;
+  auto root = filesystem::HostStorageRoot::Open(content, false, error);
+  REQUIRE(root); REQUIRE_FALSE(error);
+  auto member = root->Subroot(package, false, error);
+  REQUIRE(member);
+  bool added = false, changed_time = false;
+  const auto make_view = [&]() {
+    LogicalSnapshotSource source;
+    source.Add("opaque", payload);
+    if (changed_time) source.metadata[0].create_time = 0;
+    if (added) source.Add("new-member", {7, 8});
+    return BindCanonicalFixtureTree(*root, package, header_path, source, error);
+  };
+  auto first = make_view();
+  auto device = StfsCanonicalMetadataTestAccess::Mount(member, first);
+  REQUIRE(device);
+  auto* entry = device->ResolvePath("opaque"); REQUIRE(entry);
+  CHECK_FALSE(entry->can_map()); CHECK_FALSE(entry->allows_namespace_mutation());
+  CHECK(entry->CreateEntry("invalid", kFileAttributeNormal) == nullptr);
+  File* raw = nullptr;
+  REQUIRE(entry->Open(filesystem::FileAccess::kFileReadData, &raw) == X_STATUS_SUCCESS);
+  std::unique_ptr<File, void (*)(File*)> file(raw, [](File* f) { f->Destroy(); });
+  File::Information information{};
+  REQUIRE(file->QueryInformation(&information) == X_STATUS_SUCCESS);
+  CHECK(information.end_of_file == payload.size());
+  const auto original_time = information.create_timestamp;
+  uint64_t allocation = 0;
+  REQUIRE(file->QueryAllocationSize(&allocation) == X_STATUS_SUCCESS);
+  CHECK(allocation == 4096);
+  CHECK(file->Flush() == X_STATUS_ACCESS_DENIED);
+  File* writer = nullptr;
+  CHECK(entry->Open(filesystem::FileAccess::kFileWriteData, &writer) == X_STATUS_ACCESS_DENIED);
+  CHECK(writer == nullptr);
+  std::array<uint8_t, 8192> output{};
+  size_t count = 0;
+  REQUIRE(file->ReadSync(output, 0, &count) == X_STATUS_SUCCESS);
+  CHECK(count == payload.size());
+  CHECK(std::equal(payload.begin(), payload.end(), output.begin()));
+
+  SECTION("ordinary cancellation leaves the old namespace and epoch") {
+    auto next = make_view();
+    auto prepared = StfsCanonicalMetadataTestAccess::Prepare(*device, next, error);
+    REQUIRE(prepared); REQUIRE_FALSE(error);
+    prepared.reset();
+    REQUIRE(file->QueryInformation(&information) == X_STATUS_SUCCESS);
+    CHECK(information.create_timestamp == original_time);
+    CHECK(device->ResolvePath("opaque") == entry);
+    return;
+  }
+  SECTION("namespace closure preserves retained readers and refuses new opens") {
+    device->BeginNamespaceRetirement();
+    REQUIRE(file->QueryInformation(&information) == X_STATUS_SUCCESS);
+    REQUIRE(file->ReadSync(output, 0, &count) == X_STATUS_SUCCESS);
+    CHECK(count == payload.size());
+    CHECK(std::equal(payload.begin(), payload.end(), output.begin()));
+    File* denied = nullptr;
+    CHECK(entry->Open(filesystem::FileAccess::kFileReadData, &denied) == X_STATUS(0xC000009D));
+    CHECK(denied == nullptr);
+    return;
+  }
+  SECTION("retirement invalidates existing and new canonical consumers") {
+    device->BeginNamespaceRetirement(); device->Retire();
+    CHECK(file->QueryInformation(&information) == X_STATUS(0xC000009D));
+    CHECK(file->ReadSync(output, 0, &count) == X_STATUS(0xC000009D)); CHECK(count == 0);
+    File* denied = nullptr;
+    CHECK(entry->Open(filesystem::FileAccess::kFileReadData, &denied) == X_STATUS(0xC000009D));
+    CHECK(denied == nullptr);
+    return;
+  }
+  SECTION("malformed backing exposes no unverified byte") {
+    auto corrupted = payload; corrupted.back() ^= 1;
+    Write(content / package / "opaque", corrupted);
+    CHECK(file->ReadSync(output, 0, &count) == X_STATUS(0xC000003E)); CHECK(count == 0);
+    return;
+  }
+  SECTION("publication during IO preserves the admitted immutable read") {
+    changed_time = true;
+    auto next = make_view();
+    auto prepared = StfsCanonicalMetadataTestAccess::Prepare(*device, next, error);
+    REQUIRE(prepared); REQUIRE_FALSE(error);
+    REQUIRE(prepared->TryLock(error)); REQUIRE_FALSE(error);
+    prepared->Apply(); prepared->ReleaseLocksAfterApply();
+    // This File now follows a same-inode successor, not its immutable original.
+    changed_time = false;
+    auto second_next = make_view();
+    auto second = StfsCanonicalMetadataTestAccess::Prepare(*device, second_next, error);
+    REQUIRE(second); REQUIRE_FALSE(error);
+    StfsCanonicalMetadataTestAccess::AfterRead(*file, [&, second]() {
+      REQUIRE(second->TryLock(error)); REQUIRE_FALSE(error);
+      second->Apply(); second->ReleaseLocksAfterApply();
+    });
+    REQUIRE(file->ReadSync(output, 0, &count) == X_STATUS_SUCCESS);
+    CHECK(count == payload.size());
+    CHECK(std::equal(payload.begin(), payload.end(), output.begin()));
+    REQUIRE(file->QueryInformation(&information) == X_STATUS_SUCCESS);
+    CHECK(information.create_timestamp == original_time);
+    REQUIRE(file->ReadSync(output, 0, &count) == X_STATUS_SUCCESS);
+    CHECK(count == payload.size());
+    return;
+  }
+  bool replaced = false;
+  SECTION("same physical handle follows growth and created rows") {
+    payload.resize(4099, 0xD2); payload.back() = 0x31;
+    Write(content / package / "opaque", payload);
+    added = true; changed_time = true;
+    Write(content / package / "new-member", {7, 8});
+  }
+  SECTION("same-byte replacement never adopts the old descriptor") {
+    changed_time = true;
+    Write(content / "replacement", payload);
+    std::filesystem::rename(content / "replacement", content / package / "opaque");
+    replaced = true;
+  }
+  auto next = make_view();
+  auto prepared = StfsCanonicalMetadataTestAccess::Prepare(*device, next, error);
+  REQUIRE(prepared); REQUIRE_FALSE(error);
+  REQUIRE(prepared->TryLock(error)); REQUIRE_FALSE(error);
+  prepared->Apply(); prepared->ReleaseLocksAfterApply();
+  CHECK(device->ResolvePath("opaque") == entry);
+  if (replaced) {
+    // The original immutable reader remains valid after atomic replacement.
+    REQUIRE(file->QueryInformation(&information) == X_STATUS_SUCCESS);
+    CHECK(information.end_of_file == payload.size());
+    CHECK(information.create_timestamp == original_time);
+    REQUIRE(file->ReadSync(output, 0, &count) == X_STATUS_SUCCESS);
+    CHECK(count == payload.size());
+    CHECK(std::equal(payload.begin(), payload.end(), output.begin()));
+  } else {
+    REQUIRE(file->QueryInformation(&information) == X_STATUS_SUCCESS);
+    CHECK(information.end_of_file == payload.size());
+    CHECK(information.create_timestamp != original_time);
+    REQUIRE(file->QueryAllocationSize(&allocation) == X_STATUS_SUCCESS);
+    CHECK(allocation == 8192);
+    REQUIRE(file->ReadSync(output, 0, &count) == X_STATUS_SUCCESS);
+    CHECK(count == payload.size());
+    CHECK(std::equal(payload.begin(), payload.end(), output.begin()));
+    REQUIRE(device->ResolvePath("new-member"));
+    const auto grown_time = information.create_timestamp;
+    Write(content / "replacement", payload);
+    std::filesystem::rename(content / "replacement", content / package / "opaque");
+    changed_time = false;
+    next = make_view();
+    auto replacement = StfsCanonicalMetadataTestAccess::Prepare(*device, next, error);
+    REQUIRE(replacement); REQUIRE_FALSE(error);
+    REQUIRE(replacement->TryLock(error)); REQUIRE_FALSE(error);
+    replacement->Apply(); replacement->ReleaseLocksAfterApply();
+    REQUIRE(file->QueryInformation(&information) == X_STATUS_SUCCESS);
+    CHECK(information.create_timestamp == grown_time);
+    REQUIRE(file->ReadSync(output, 0, &count) == X_STATUS_SUCCESS);
+    CHECK(count == payload.size());
+    CHECK(std::equal(payload.begin(), payload.end(), output.begin()));
+  }
+  // Restart/open uses the SAME admitted successor, not a guessed path view.
+  auto reopened = StfsCanonicalMetadataTestAccess::Mount(member, next);
+  REQUIRE(reopened);
+  auto* reopened_entry = reopened->ResolvePath("opaque"); REQUIRE(reopened_entry);
+  File* reopened_raw = nullptr;
+  REQUIRE(reopened_entry->Open(filesystem::FileAccess::kFileReadData, &reopened_raw) == X_STATUS_SUCCESS);
+  std::unique_ptr<File, void (*)(File*)> reopened_file(reopened_raw, [](File* f) { f->Destroy(); });
+  REQUIRE(reopened_file->ReadSync(output, 0, &count) == X_STATUS_SUCCESS);
+  CHECK(count == payload.size());
+  CHECK(std::equal(payload.begin(), payload.end(), output.begin()));
+}
+TEST_CASE("Canonical STFS publication installs a verified directory with its children",
+          "[stfs][canonical_metadata_proof][canonical_subtree][lifecycle]") {
+  StfsScratch scratch;
+  const std::filesystem::path package =
+      "E000000000000001/FFFE07D1/00010000/E000000000000001";
+  const auto header_path = package.parent_path().parent_path() / "Headers" /
+      package.parent_path().filename() / (package.filename().string()+".header");
+  const auto content = scratch.root / "Content";
+  const auto physical = content / package;
+  std::filesystem::create_directories(physical);
+  std::filesystem::create_directories((content / header_path).parent_path());
+  const std::vector<uint8_t> old_bytes{1, 4, 9, 16}, cache_bytes{7, 8};
+  Write(physical / "opaque", old_bytes);
+  std::error_code error;
+  auto root = filesystem::HostStorageRoot::Open(content, false, error);
+  REQUIRE(root); REQUIRE_FALSE(error);
+  auto member = root->Subroot(package, false, error);
+  REQUIRE(member); REQUIRE_FALSE(error);
+  LogicalSnapshotSource source;
+  source.Add("opaque", old_bytes);
+  auto first = BindCanonicalFixtureTree(*root, package, header_path, source, error);
+  auto device = StfsCanonicalMetadataTestAccess::Mount(member, first);
+  REQUIRE(device);
+  auto* old_entry = device->ResolvePath("opaque"); REQUIRE(old_entry);
+  File* opened = nullptr;
+  REQUIRE(old_entry->Open(filesystem::FileAccess::kFileReadData, &opened) ==
+          X_STATUS_SUCCESS);
+  const auto close = [](File* file) { file->Destroy(); };
+  std::unique_ptr<File, decltype(close)> old_file(opened, close);
+
+  std::filesystem::create_directories(physical / "AvatarAssets/Cache");
+  Write(physical / "AvatarAssets/Cache/record", cache_bytes);
+  source.Add("AvatarAssets", {}, true);
+  source.Add("AvatarAssets/Cache", {}, true);
+  source.Add("AvatarAssets/Cache/record", cache_bytes);
+  auto next = BindCanonicalFixtureTree(*root, package, header_path, source, error);
+  auto prepared = StfsCanonicalMetadataTestAccess::Prepare(*device, next, error);
+  REQUIRE(prepared); REQUIRE_FALSE(error);
+  CHECK_FALSE(device->ResolvePath("AvatarAssets"));
+  prepared.reset();
+  CHECK_FALSE(device->ResolvePath("AvatarAssets"));
+  CHECK(device->ResolvePath("opaque") == old_entry);
+
+  prepared = StfsCanonicalMetadataTestAccess::Prepare(*device, next, error);
+  REQUIRE(prepared); REQUIRE_FALSE(error);
+  REQUIRE(prepared->TryLock(error)); REQUIRE_FALSE(error);
+  prepared->Apply(); prepared->ReleaseLocksAfterApply();
+
+  auto reopened = StfsCanonicalMetadataTestAccess::Mount(member, next);
+  REQUIRE(reopened);
+  std::array<uint8_t, 16> output{};
+  size_t count = 0;
+  for (auto* mount : {device.get(), reopened.get()}) {
+    auto* directory = mount->ResolvePath("AvatarAssets/Cache");
+    REQUIRE(directory);
+    CHECK(directory->attributes() & kFileAttributeDirectory);
+    CHECK_FALSE(directory->allows_namespace_mutation());
+    auto* child = mount->ResolvePath("AvatarAssets/Cache/record");
+    REQUIRE(child);
+    opened = nullptr;
+    REQUIRE(child->Open(filesystem::FileAccess::kFileReadData, &opened) ==
+            X_STATUS_SUCCESS);
+    std::unique_ptr<File, decltype(close)> cached(opened, close);
+    REQUIRE(cached->ReadSync(output, 0, &count) == X_STATUS_SUCCESS);
+    CHECK(count == cache_bytes.size());
+    CHECK(std::equal(cache_bytes.begin(), cache_bytes.end(), output.begin()));
+  }
+  CHECK(device->ResolvePath("opaque") == old_entry);
+  REQUIRE(old_file->ReadSync(output, 0, &count) == X_STATUS_SUCCESS);
+  CHECK(count == old_bytes.size());
+  CHECK(std::equal(old_bytes.begin(), old_bytes.end(), output.begin()));
+
+  bool remove_subtree = false;
+  SECTION("prune one asset while retaining its directory") {}
+  SECTION("detach the whole cache subtree") { remove_subtree = true; }
+  auto* directory = device->ResolvePath("AvatarAssets/Cache");
+  auto* cached_entry = device->ResolvePath("AvatarAssets/Cache/record");
+  REQUIRE(directory); REQUIRE(cached_entry);
+  REQUIRE(cached_entry->Open(filesystem::FileAccess::kFileReadData, &opened) ==
+          X_STATUS_SUCCESS);
+  std::unique_ptr<File, decltype(close)> retained(opened, close);
+  // Model the storage owner's completed rename. The old reader still owns
+  // the original inode while the new asset list omits it.
+  const auto removed = remove_subtree ? "AvatarAssets" : "AvatarAssets/Cache/record";
+  std::filesystem::rename(physical / removed, scratch.root / "detached");
+  VirtualFileSystem fs;
+  FileAction action{};
+  File* denied = nullptr;
+  const auto collision = fs.OpenFile(directory, "record", FileDisposition::kCreate,
+                                    filesystem::FileAccess::kFileReadData,
+                                    false, true, &denied, &action);
+  CHECK(collision == X_STATUS_OBJECT_NAME_COLLISION);
+  CHECK(action == FileAction::kExists);
+  CHECK(denied == nullptr);
+  LogicalSnapshotSource pruned;
+  pruned.Add("opaque", old_bytes);
+  if (!remove_subtree) {
+    pruned.Add("AvatarAssets", {}, true);
+    pruned.Add("AvatarAssets/Cache", {}, true);
+  }
+  auto after_prune = BindCanonicalFixtureTree(*root, package, header_path, pruned, error);
+  auto prune = StfsCanonicalMetadataTestAccess::Prepare(*device, after_prune, error);
+  REQUIRE(prune); REQUIRE_FALSE(error);
+  CHECK(device->ResolvePath("AvatarAssets/Cache/record") == cached_entry);
+  REQUIRE(prune->TryLock(error)); REQUIRE_FALSE(error);
+  prune->Apply(); prune->ReleaseLocksAfterApply();
+
+  CHECK_FALSE(device->ResolvePath(removed));
+  if (!remove_subtree) CHECK(device->ResolvePath("AvatarAssets/Cache") == directory);
+  CHECK(device->ResolvePath("opaque") == old_entry);
+  CHECK(StfsCanonicalMetadataTestAccess::DetachedTrees(*device) == 1);
+  REQUIRE(retained->ReadSync(output, 0, &count) == X_STATUS_SUCCESS);
+  CHECK(count == cache_bytes.size());
+  CHECK(std::equal(cache_bytes.begin(), cache_bytes.end(), output.begin()));
+  CHECK(cached_entry->Open(filesystem::FileAccess::kFileReadData, &denied) ==
+        X_STATUS(0xC000009D));
+  CHECK(fs.OpenFile(directory, "record", FileDisposition::kOpen,
+                    filesystem::FileAccess::kFileReadData, false, true,
+                    &denied, &action) ==
+        (remove_subtree ? X_STATUS(0xC000009D) : X_STATUS_OBJECT_NAME_NOT_FOUND));
+  CHECK(denied == nullptr);
+  retained.reset();
+  CHECK(StfsCanonicalMetadataTestAccess::DetachedTrees(*device) == 0);
+  reopened = StfsCanonicalMetadataTestAccess::Mount(member, after_prune);
+  REQUIRE(reopened);
+  CHECK_FALSE(reopened->ResolvePath(removed));
+}
+
+TEST_CASE("A signed profile cache alias retains its directory generation",
+          "[stfs][canonical_cache_alias][source_alias][lifetime]") {
+  StfsScratch scratch;
+  const std::filesystem::path package =
+      "E000000000000001/FFFE07D1/00010000/E000000000000001";
+  const auto header = package.parent_path().parent_path() / "Headers" /
+      package.parent_path().filename() / (package.filename().string() + ".header");
+  const auto content = scratch.root / "Content";
+  const auto tree = content / package;
+  const auto cache = tree / "AvatarAssets";
+  const std::vector<uint8_t> original{4, 8, 15, 16}, replacement{23, 42};
+  std::filesystem::create_directories(cache);
+  std::filesystem::create_directories((content / header).parent_path());
+  Write(cache / "asset", original);
+  std::error_code error;
+  auto root = filesystem::HostStorageRoot::Open(content, false, error);
+  REQUIRE(root); REQUIRE_FALSE(error);
+  auto member = root->Subroot(package, false, error);
+  REQUIRE(member); REQUIRE_FALSE(error);
+  LogicalSnapshotSource first;
+  first.Add("AvatarAssets", {}, true);
+  first.Add("AvatarAssets/asset", original);
+  auto view = BindCanonicalFixtureTree(*root, package, header, first, error);
+  auto reopened = BindCanonicalFixtureTree(*root, package, header, first, error);
+  REQUIRE(view != reopened);
+  CHECK(view->MatchesRevision(*reopened, *member));
+  CHECK_FALSE(view->MatchesRevision(*reopened, *root));
+  auto prepared = StfsCanonicalMetadataTestAccess::PrepareMount(member, view);
+  VirtualFileSystem fs;
+  REQUIRE(prepared); REQUIRE(fs.RegisterDevice(std::move(prepared)));
+  const auto device = std::static_pointer_cast<HostPathDevice>(fs.AcquireDevice("\\Device\\CanonicalTest"));
+  REQUIRE(device);
+  const auto apply = [&](LogicalSnapshotSource& source) {
+    auto next = BindCanonicalFixtureTree(*root, package, header, source, error);
+    auto epoch = StfsCanonicalMetadataTestAccess::Prepare(*device, next, error);
+    REQUIRE(epoch); REQUIRE_FALSE(error);
+    REQUIRE(epoch->TryLock(error)); REQUIRE_FALSE(error);
+    epoch->Apply(); epoch->ReleaseLocksAfterApply();
+    return next;
+  };
+
+  const std::string profile = "\\System??\\ProfileAssetCache0001_profile:";
+  const std::string alias = "\\System??\\ProfileAssetCache0001:";
+  const auto linked_file = alias + "\\asset";
+  std::shared_ptr<const SymbolicLinkToken> profile_link;
+  REQUIRE(fs.RegisterDeviceSymbolicLink(profile, device->mount_path(), device,
+                                       profile_link) == X_STATUS_SUCCESS);
+  const auto target = profile + "\\AvatarAssets";
+  REQUIRE(fs.RegisterCanonicalDirectorySymbolicLink(alias, target) == X_STATUS_SUCCESS);
+  REQUIRE(fs.RegisterSymbolicLink("Lexical:", "\\Device\\CanonicalTest\\AvatarAssets"));
+  CHECK(fs.RegisterCanonicalDirectorySymbolicLink(alias, target) == X_STATUS_OBJECT_NAME_COLLISION);
+  CHECK(fs.RegisterCanonicalDirectorySymbolicLink("Bad:", target + "\\absent") ==
+        X_STATUS_OBJECT_NAME_NOT_FOUND);
+  CHECK(fs.RegisterCanonicalDirectorySymbolicLink("Bad:", target + "\\asset") ==
+        X_STATUS_NOT_A_DIRECTORY);
+  REQUIRE(fs.UnregisterSymbolicLink(*profile_link));
+  REQUIRE(fs.ResolvePath(linked_file) == device->ResolvePath("AvatarAssets/asset"));
+
+  // Stock XAM splits the wildcard search into an open of the exact SYSTEM
+  // alias (with its trailing separator), then a query on that directory handle.
+  File* directory = nullptr;
+  FileAction action{};
+  const FileOpenContext cache_source{device};
+  constexpr uint32_t kListDirectoryAndSynchronize = 0x00100001;
+  REQUIRE(fs.OpenFile(nullptr, alias + "\\", FileDisposition::kOpen,
+                      kListDirectoryAndSynchronize, true, false, &directory,
+                      &action, cache_source) ==
+          X_STATUS_SUCCESS);
+  REQUIRE(directory);
+  std::unique_ptr<File, void (*)(File*)> retained_directory(
+      directory, [](File* file) { file->Destroy(); });
+  CHECK(action == FileAction::kOpened);
+  CHECK(directory->entry() == device->ResolvePath("AvatarAssets"));
+  filesystem::WildcardEngine query;
+  query.SetRule("*");
+  size_t index = 0;
+  REQUIRE(directory->entry()->IterateChildren(query, &index) ==
+          device->ResolvePath("AvatarAssets/asset"));
+  CHECK_FALSE(directory->entry()->IterateChildren(query, &index));
+
+  Write(cache / "asset", replacement);
+  LogicalSnapshotSource changed;
+  changed.Add("AvatarAssets", {}, true);
+  changed.Add("AvatarAssets/asset", replacement);
+  const auto successor = apply(changed);
+  CHECK_FALSE(view->MatchesRevision(*successor, *member));
+  auto* asset = fs.ResolvePath(linked_file);
+  REQUIRE(asset); REQUIRE(asset == device->ResolvePath("AvatarAssets/asset"));
+  File* opened = nullptr;
+  REQUIRE(fs.OpenFile(directory->entry(), "asset", FileDisposition::kOpen,
+                      filesystem::FileAccess::kFileReadData, false, true,
+                      &opened, &action, cache_source) == X_STATUS_SUCCESS);
+  REQUIRE(opened->entry() == asset);
+  std::unique_ptr<File, void (*)(File*)> retained(opened, [](File* f) { f->Destroy(); });
+
+  std::filesystem::rename(cache, scratch.root / "retained-cache");
+  LogicalSnapshotSource removed;
+  apply(removed);
+  CHECK_FALSE(fs.ResolvePath(linked_file));
+  CHECK(StfsCanonicalMetadataTestAccess::DetachedTrees(*device) == 1);
+  std::array<uint8_t, 2> result{};
+  size_t read = 0;
+  REQUIRE(retained->ReadSync(result, 0, &read) == X_STATUS_SUCCESS);
+  CHECK(read == replacement.size());
+  CHECK(std::ranges::equal(result, replacement));
+
+  // The stock avatar cache opens a missing AvatarAssets directory with
+  // FILE_CREATE and list/synchronize access. Reusing the profile mount
+  // and retaining its readers cannot grant a workspace by themselves.
+  std::shared_ptr<const SymbolicLinkToken> reused_profile_link;
+  REQUIRE(fs.RegisterDeviceSymbolicLink(profile, device->mount_path(), device,
+                                       reused_profile_link) == X_STATUS_SUCCESS);
+  File* unowned = nullptr;
+  CHECK(fs.OpenFile(nullptr, target, FileDisposition::kCreate,
+                    kListDirectoryAndSynchronize, true, false, &unowned,
+                    &action, cache_source) == X_STATUS_ACCESS_DENIED);
+  CHECK_FALSE(unowned);
+  CHECK_FALSE(fs.ResolvePath(target));
+  CHECK_FALSE(std::filesystem::exists(cache));
+  REQUIRE(fs.UnregisterSymbolicLink(*reused_profile_link));
+
+  REQUIRE(std::filesystem::create_directory(cache));
+  Write(cache / "asset", original);
+  apply(first);
+  REQUIRE(device->ResolvePath("AvatarAssets/asset"));
+  CHECK(fs.ResolvePath("Lexical:\\asset") == device->ResolvePath("AvatarAssets/asset"));
+  CHECK_FALSE(fs.ResolvePath(linked_file));
+  const auto disconnected =
+      HostStorageError(std::make_error_code(std::errc::no_such_device));
+  File* refused = nullptr;
+  CHECK(fs.OpenFile(nullptr, alias + "\\", FileDisposition::kOpen,
+                    kListDirectoryAndSynchronize, true, false, &refused,
+                    &action, cache_source) == disconnected);
+  CHECK(fs.OpenFile(directory->entry(), "asset", FileDisposition::kOpen,
+                    filesystem::FileAccess::kFileReadData, false, true,
+                    &refused, &action, cache_source) == disconnected);
+  CHECK_FALSE(refused);
+  CHECK(fs.IsSymbolicLinkRegistered(alias));
+  REQUIRE(fs.UnregisterSymbolicLink(alias));
+  REQUIRE(fs.RegisterCanonicalDirectorySymbolicLink(alias, "\\Device\\CanonicalTest\\AvatarAssets") ==
+          X_STATUS_SUCCESS);
+  CHECK(fs.ResolvePath(linked_file) == device->ResolvePath("AvatarAssets/asset"));
+}
+
+TEST_CASE("A mounted cache withdrawal joins its signed successor or rolls back",
+          "[stfs][canonical_cache_prune_join]") {
+  const bool abort = GENERATE(false, true);
+  class CacheWorkspace final : public HostPathDevice::AvatarCacheWorkspace {
+   public:
+    X_STATUS Open(const std::shared_ptr<HostPathDevice>&,
+                  const std::filesystem::path&, FileDisposition, uint32_t,
+                  bool, bool, File**, FileAction*) override {
+      return X_STATUS_ACCESS_DENIED;
+    }
+    void Cancel() noexcept override { canceled = true; }
+    bool AcceptsSuccessor(
+        const StfsCanonicalMetadataView& view) const noexcept override {
+      return !canceled && accepted == view.proof().get();
+    }
+    const StfsCanonicalMetadataProof* accepted = nullptr;
+    bool canceled = false;
+  };
+
+  StfsScratch scratch;
+  const std::filesystem::path package =
+      "E000000000000001/FFFE07D1/00010000/E000000000000001";
+  const auto header = package.parent_path().parent_path() / "Headers" /
+      package.parent_path().filename() / (package.filename().string() + ".header");
+  const auto content = scratch.root / "Content";
+  const std::filesystem::path asset = "AvatarAssets/asset";
+  const auto on_disk = content / package / asset;
+  const std::vector<uint8_t> original{4, 8, 15, 16};
+  std::filesystem::create_directories(on_disk.parent_path());
+  std::filesystem::create_directories((content / header).parent_path());
+  Write(on_disk, original);
+  std::error_code error;
+  auto root = filesystem::HostStorageRoot::Open(content, false, error);
+  REQUIRE(root);
+  auto member = root->Subroot(package, false, error);
+  REQUIRE(member);
+  LogicalSnapshotSource first;
+  first.Add("AvatarAssets", {}, true);
+  first.Add(asset.generic_string(), original);
+  auto view = BindCanonicalFixtureTree(*root, package, header, first, error);
+  REQUIRE(view);
+  auto workspace = std::make_shared<CacheWorkspace>();
+  VirtualFileSystem fs;
+  auto prepared =
+      StfsCanonicalMetadataTestAccess::PrepareMount(member, view, workspace);
+  REQUIRE(prepared);
+  REQUIRE(fs.RegisterDevice(std::move(prepared)));
+  const auto device = std::static_pointer_cast<HostPathDevice>(
+      fs.AcquireDevice("\\Device\\CanonicalTest"));
+  REQUIRE(device);
+  auto* entry = device->ResolvePath(asset.generic_string());
+  REQUIRE(entry);
+  File* file = nullptr;
+  REQUIRE(entry->Open(filesystem::FileAccess::kFileReadData, &file) ==
+          X_STATUS_SUCCESS);
+  REQUIRE(file);
+  std::unique_ptr<File, void (*)(File*)> retained(
+      file, [](File* open) { open->Destroy(); });
+  REQUIRE(StfsCanonicalMetadataTestAccess::Withdraw(*device, *workspace, asset) ==
+          X_STATUS_SUCCESS);
+  CHECK_FALSE(device->ResolvePath(asset.generic_string()));
+  CHECK(std::filesystem::exists(on_disk));
+
+  if (abort) {
+    const std::filesystem::path staged = "AvatarAssets/pending";
+    REQUIRE(StfsCanonicalMetadataTestAccess::AddWorkingAsset(*device, *workspace, staged) ==
+            X_STATUS_SUCCESS);
+    REQUIRE(device->ResolvePath(staged.generic_string()));
+    CacheWorkspace unrelated;
+    CHECK(StfsCanonicalMetadataTestAccess::Restore(*device, unrelated) ==
+          std::errc::operation_canceled);
+    REQUIRE_FALSE(StfsCanonicalMetadataTestAccess::Restore(*device, *workspace));
+    CHECK(workspace->canceled);
+    REQUIRE(device->ResolvePath(asset.generic_string()));
+    CHECK_FALSE(device->ResolvePath(staged.generic_string()));
+    CHECK_FALSE(std::filesystem::exists(content / package / staged));
+    std::array<uint8_t, 4> result{};
+    size_t bytes = 0;
+    REQUIRE(retained->ReadSync(result, 0, &bytes) == X_STATUS_SUCCESS);
+    CHECK(bytes == original.size());
+    CHECK(std::ranges::equal(result, original));
+    return;
+  }
+
+  workspace->accepted = view->proof().get();
+  CHECK_FALSE(StfsCanonicalMetadataTestAccess::Prepare(*device, view, error));
+  CHECK(error == std::errc::state_not_recoverable);
+
+  // Simulate the durable transaction's physical step before binding its view.
+  std::filesystem::rename(on_disk, scratch.root / "retained-asset");
+  LogicalSnapshotSource pruned;
+  pruned.Add("AvatarAssets", {}, true);
+  auto next = BindCanonicalFixtureTree(*root, package, header, pruned, error);
+  REQUIRE(next);
+  CHECK_FALSE(StfsCanonicalMetadataTestAccess::Prepare(*device, next, error));
+  CHECK(error == std::errc::device_or_resource_busy);
+
+  workspace->accepted = next->proof().get();
+  auto epoch = StfsCanonicalMetadataTestAccess::Prepare(*device, next, error);
+  REQUIRE(epoch);
+  REQUIRE(epoch->TryLock(error));
+  epoch->Apply();
+  epoch->ReleaseLocksAfterApply();
+  CHECK(workspace->canceled);
+  CHECK_FALSE(device->ResolvePath(asset.generic_string()));
+  std::array<uint8_t, 4> result{};
+  size_t bytes = 0;
+  REQUIRE(retained->ReadSync(result, 0, &bytes) == X_STATUS_SUCCESS);
+  CHECK(bytes == original.size());
+  CHECK(std::ranges::equal(result, original));
+}
+
+TEST_CASE("A signed member reader survives actual durable replacement or deletion",
+          "[stfs][canonical_retained_publication]") {
+  const bool erase = GENERATE(false, true);
+  StfsScratch scratch;
+  const std::filesystem::path package =
+      "E000000000000001/FFFE07D1/00010000/E000000000000001";
+  const auto header = package.parent_path().parent_path() / "Headers" /
+      package.parent_path().filename() / (package.filename().string() + ".header");
+  const std::filesystem::path leaf = "00000000000000020000000000000022";
+  const auto cache_path = std::filesystem::path("AvatarAssets") / leaf;
+  const std::vector<uint8_t> original{4, 8, 15, 16}, replacement{23, 42};
+  std::filesystem::create_directories(scratch.root / package / "AvatarAssets");
+  std::filesystem::create_directories((scratch.root / header).parent_path());
+  Write(scratch.root / package / cache_path, original);
+  std::error_code error;
+  auto root = filesystem::HostStorageRoot::Open(scratch.root, false, error);
+  REQUIRE(root);
+  auto recovery = filesystem::SnapshotRecoveryOwner::Open(root);
+  REQUIRE(recovery->root());
+  REQUIRE_FALSE(recovery->error());
+  auto member = root->Subroot(package, false, error);
+  REQUIRE(member);
+  auto cache = member->Subroot("AvatarAssets", false, error);
+  REQUIRE(cache);
+  LogicalSnapshotSource first;
+  first.Add("AvatarAssets", {}, true);
+  first.Add(cache_path.generic_string(), original);
+  auto view = BindCanonicalFixtureTree(*root, package, header, first, error);
+  REQUIRE(view);
+  auto mount = StfsCanonicalMetadataTestAccess::Mount(member, view);
+  REQUIRE(mount);
+  auto* entry = mount->ResolvePath(cache_path.generic_string());
+  REQUIRE(entry);
+  File* file = nullptr;
+  REQUIRE(entry->Open(filesystem::FileAccess::kFileReadData, &file) ==
+          X_STATUS_SUCCESS);
+  REQUIRE(file);
+  const std::unique_ptr<File, void (*)(File*)> retained(
+      file, [](File* open) { open->Destroy(); });
+
+  auto before = cache->CaptureSnapshot(leaf, 64, error, true);
+  REQUIRE(before);
+  auto ordinary = cache->OpenFile(leaf, filesystem::FileAccess::kGenericRead,
+                                   error);
+  REQUIRE(ordinary);
+  CHECK_FALSE(filesystem::SnapshotPublicationSet::Reserve(cache, {before}, error));
+  CHECK(error == std::errc::device_or_resource_busy);
+  ordinary.reset();
+  // Ordinary namespace deletion still honors the signed reader's open handle.
+  CHECK(cache->Remove(leaf, false) == std::errc::device_or_resource_busy);
+  auto set = filesystem::SnapshotPublicationSet::Reserve(cache, {before}, error);
+  REQUIRE(set);
+  REQUIRE(set->Validate({before}, error));
+  REQUIRE(set->ObserveDurability(before).durable);
+  const auto receipt = erase ? set->Delete(*recovery, before)
+                             : set->Publish(*recovery, before, replacement);
+  INFO(receipt.error.message());
+  REQUIRE(receipt.published);
+  REQUIRE(receipt.durable);
+  REQUIRE(receipt.recovery_durable);
+  REQUIRE(receipt.current);
+  CHECK(receipt.current->exists() == !erase);
+  REQUIRE(set->Validate({receipt.current}, error));
+  const auto retry = set->RetryDurability(receipt.current);
+  REQUIRE_FALSE(retry.error);
+  REQUIRE(retry.durable);
+  REQUIRE(retry.current);
+  REQUIRE(set->ObserveDurability(retry.current).durable);
+  set.reset();
+
+  LogicalSnapshotSource after;
+  after.Add("AvatarAssets", {}, true);
+  if (!erase) after.Add(cache_path.generic_string(), replacement);
+  auto next = BindCanonicalFixtureTree(*root, package, header, after, error);
+  REQUIRE(next);
+  auto epoch = StfsCanonicalMetadataTestAccess::Prepare(*mount, next, error);
+  REQUIRE(epoch);
+  REQUIRE(epoch->TryLock(error));
+  epoch->Apply();
+  epoch->ReleaseLocksAfterApply();
+  if (erase) {
+    CHECK_FALSE(mount->ResolvePath(cache_path.generic_string()));
+  } else {
+    CHECK(ReadLogicalMember(*mount, cache_path.generic_string().c_str()) == replacement);
+  }
+  std::array<uint8_t, 4> actual{};
+  size_t bytes = 0;
+  REQUIRE(retained->ReadSync(actual, 0, &bytes) == X_STATUS_SUCCESS);
+  CHECK(bytes == original.size());
+  CHECK(std::ranges::equal(actual, original));
+}
+
+#endif
 
 } // namespace xe::vfs::test

@@ -6,6 +6,8 @@ namespace xe::kernel::identity_detail {
 // from the sealed native image contracts. Raw words, not VMX interpretations.
 struct NativeImageCodeExtent {uint32_t address,bytes,frame_bytes;const char* sha256;};
 inline constexpr NativeImageCodeExtent kNativeImageCode[]{
+  {0x81670B68,152,144,"06dc3440354eba7bfb3eedad63a1cf4734db6eb01f322ce8bb40596c61157552"},
+  {0x8191BD50,840,496,"3db4b89453e2a9ec3ea4fce95deec7113e429286a4f1f08cde3a3759217175d0"},
   {0x816B0B50,88,112,"19272810c13e294f7a64b6afa8745e0d21f157ae090efffda1eeeec908b036a0"},
   {0x816C82C8,96,128,"f7eb05fd3d712f9801e659f9d7adb03d9ee80d348ac34f699c500b7b57746b81"},
   {0x816C8328,292,240,"14a54886b71aeb9cc99a22a8f6ba6602ff5438e427ac4d0b027b0809c6b4d207"},

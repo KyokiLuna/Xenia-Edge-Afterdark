@@ -173,6 +173,76 @@ code must remain preserved behind disabled paths under the fork's policy.
 These decisions are deferrals for adaptation and validation, not a claim that
 the upstream implementations perform worse.
 
+## Current signed Dashboard and Guide replay
+
+On the December 11 Linux Release candidate, the stock 17559 Dashboard
+reached Home with the retained local signed profile. One isolated
+controller Guide press was assigned to slot 0. The native Guide accepted
+the request and reported visible. Its 852×480 draw batches and Vulkan
+copies completed, but the completed images were withdrawn before
+presentation. The last captured window still showed Dashboard Home. The
+process exited normally and the Account, Header and GPD hashes matched.
+
+The identity job remained in hidden refresh. The latest readiness samples
+had completed the render refresh but still showed an outstanding type
+`0xB` image-provider read. That provider had an issued output record, with
+no completed output for the current source. The next cut is the actual
+tile request's output and the enclosing native Query's completion. Keep
+the existing publication gate while tracing that join. This replay
+stopped before testing close, reopen, OSK or title continuation.
+
+See `hdd-gate/ordinary-signed-profile-20261211-v1/dashboard-native-guide-close-reopen-local/result.json`,
+`xenia.log` and `last-frame.png` in the same directory. The build receipt
+is `native-runtime/build/hdd-avatar-native-content-close-20261211-v2.json`.
+
+The follow-up on the same ELF and signed fixture used targeted tile call
+traces. The stock tile request returned pending. The original Query later
+observed success and used the returned tile address and encoded size.
+The Guide became visible, closed, reopened and closed again, with native
+visibility notifications in the order 1, 0, 1, 0. Both Guide captures
+contained the stock menu, and the dashboard painted again after each close.
+The process exited normally and all three profile file hashes matched.
+The two runs had different publication outcomes on the same build. The
+early signed-in startup and image-provider handoff still need repeatable
+acceptance. See
+`hdd-gate/ordinary-signed-profile-20261211-v1/dashboard-native-guide-tile-provider-local/result.json`.
+
+The next replay traced the native FB producer on the same build. The
+`B0030` tile request returned pending. An initial file candidate returned
+`0x80070002`, then the stock provider read its fallback file into the
+caller buffer and returned success. The original Query read a terminal
+extended result of zero and published the buffer URI. The identity owner
+still reported a type `0xB` output with no completed source, and the Guide
+remained hidden. In the earlier passing run, the identity job had already
+opened before this tile request began.
+
+The current output acknowledgment comes from the host tile service. The
+traced request used the stock FB handler and its direct file read, so that
+acknowledgment never covered it. The native join must carry the original
+request, actual completed read and final FB status through the matching
+Query and buffer epoch. An intermediate file miss cannot settle the tile
+request. See
+`hdd-gate/ordinary-signed-profile-20261211-v1/dashboard-native-guide-tile-producer-local/native-tile-ownership.json`.
+
+The next Release replay registered the original FB request, but the file
+helper ran without either of the two read observations. The PPC lowering
+now matches those interior cuts by exact address and instruction word. The
+runtime guard still checks the loaded original body, saved caller, stack,
+FB dispatch, and buffer epoch. It reads the requested capacity from the
+caller's size field and takes the actual byte count from the separate
+ReadFile output slot.
+
+On the resulting Linux Release ELF `9034bb995ebb6861f6ccbd4abf794de3a6b4b1065e7be43614e8551875fbfc55`,
+the signed-in Dashboard replay recorded a 975-byte type 11 stock tile
+while the identity job was still hidden. The same Guide session published
+an image, showed the stock menu twice, and restored Dashboard Home on each
+close. Native visibility was 1, 0, 1, 0. The process exited normally and
+the Account, Header and GPD hashes matched. This run exercised the Dashboard
+regression with the isolated controller. Title continuation, OSK, fresh
+profiles and the packaged AppImage have separate acceptance cases.
+See `hdd-gate/ordinary-signed-profile-20261211-v1/dashboard-native-guide-tile-receipt-v6-local/result.json`
+and `native-runtime/build/hdd-native-guide-tile-receipt-20261211-v6.json`.
+
 ## Remaining acceptance
 
 Native sign-in/Guide and profile/avatar game consumption remain unaccepted
@@ -180,5 +250,19 @@ until the current executable is exercised. Complete SAVE/GPD/container flush
 publication, native profile creation/repair, stock 3D avatars, two-device and
 media runtime acceptance still belong to the combined HDD gate. The supplied
 XNA title update and XMA/GPU/CPU fidelity review remain required before closure.
-Optional Media Update/CodecPack02 remains an explicit native AAC prerequisite.
+The 2011 Optional Media Update is now available for the native AAC test.
+Its `LIVE` package reports title `FFFE07DF`, content type `00000002` and
+SHA-256 `5d256dcc633fae7ae6c6b3d4dc53ed0a6c72226fdc0a4b67c8fcb0e82376e895`.
+The 381,934-byte ZIP has SHA-256
+`268fa24767b64d0b3230f164f11fe600acbb54a4b457cd967602678165753400` and
+contains package bytes identical to the supplied local copy. These pins name
+the exact third-party mirror copy supplied for emulator testing.
+The STFS root hash and 96 accessed blocks verified, including the original
+`CodecPack02.xex` and `AAC.XEX` members. The private Release test verified
+managed installation, cold restart and matching installed bytes. The first
+native codec queries exposed a SYSTEM mount namespace mismatch. The detached
+fix reused the caller's DOS namespace for mount, load and close, and all 54
+fixture assertions passed. Actual H.264/AAC playback and seeking in the
+dashboard player remain pending.
+[Optional Media Update archive](https://digiex.net/attachments/optional-media-update-12-12-2011-zip.7794/)
 MangoHud stays disabled; macOS execution remains unverified.

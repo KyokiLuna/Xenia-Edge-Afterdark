@@ -21,6 +21,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
+#include "xenia/base/native_system_ui_trace.h"
 #include "xenia/base/profiling.h"
 #include "xenia/base/string.h"
 #include "xenia/cpu/cpu_flags.h"
@@ -31,9 +32,14 @@
 #include "xenia/cpu/ppc/ppc_opcode_info.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/xex_module.h"
+#include "xenia/kernel/native_avatar_service.h"
 #include "xenia/kernel/native_profile_identity_owner.h"
+#include "xenia/kernel/native_profile_creation_worker.h"
+#include "xenia/kernel/native_profile_settings_hooks.h"
+#include "xenia/kernel/native_media_contract.h"
 #include "xenia/kernel/native_xmsg_provenance.h"
 #include "xenia/kernel/native_content_resolve.h"
+#include "xenia/kernel/native_media_service.h"
 DEFINE_bool(
     break_on_unimplemented_instructions, true,
     "Break to the host debugger (or crash if no debugger attached) if an "
@@ -130,6 +136,16 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
 
   uint32_t start_address = function_->address();
   uint32_t end_address = function_->end_address();
+  const auto* xex = dynamic_cast<const XexModule*>(module);
+  const bool settings_xam = kernel::IsNativeSettingsRoot(xex);
+  const auto settings_cuts = std::ranges::equal_range(
+      kernel::kNativeSettingsInstructions, settings_xam ? start_address : 0u,
+      {}, &kernel::NativeSettingsInstruction::function);
+  auto settings_cut = settings_cuts.begin();
+  constexpr auto mip_sites = kernel::NativeAvatarService::kMipJobSites;
+  const bool has_mip_cuts = std::ranges::any_of(mip_sites, [&](const auto& site) {
+    return site.address >= start_address && site.address <= end_address;
+  });
   for (uint32_t address = start_address, offset = 0; address <= end_address;
        address += 4, offset++) {
     uint32_t code = xe::load_and_swap<uint32_t>(module->TranslateCode(address));
@@ -186,6 +202,42 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
 
     MaybeBreakOnInstruction(address);
 
+    if (address == start_address &&
+        function_->behavior() == Function::Behavior::kExternWithGuestBody) {
+      // Only the original synchronous F3 call owns a native settings DB
+      // transaction. Every other caller still uses the existing host ABI.
+      auto* fallback = NewLabel();
+      auto* original = NewLabel();
+      BranchFalse(CompareEQ(LoadLR(), LoadConstantUint64(
+                    kernel::kNativeAvatarSettingsReturn)), fallback);
+      ContextBarrier();
+      CallExtern(builtins()->select_native_avatar_settings);
+      BranchTrue(LoadContext(offsetof(PPCContext, scratch), INT64_TYPE),
+                 original);
+      MarkLabel(fallback);
+      ContextBarrier();
+      CallExtern(function_);
+      Return();
+      MarkLabel(original);
+    }
+    if (settings_cut != settings_cuts.end() &&
+        address == settings_cut->address) {
+      if (code == settings_cut->word) {
+        ContextBarrier();
+        StoreContext(offsetof(PPCContext, scratch),
+                     LoadConstantUint64(address));
+        CallExtern(builtins()->native_profile_settings_instruction);
+      }
+      ++settings_cut;
+    }
+    if (settings_xam && start_address == kernel::kNativeSettingsExport &&
+        address == kernel::kNativeSettingsProducer &&
+        code == kernel::kNativeSettingsProducerWord) {
+      ContextBarrier();
+      StoreContext(offsetof(PPCContext, scratch), LoadConstantUint64(address));
+      CallExtern(builtins()->native_profile_settings_instruction);
+    }
+
     if(start_address==0x816A2588 && address==0x816A2630 && code==0x939E0000){
       // Actual 17559 Complete: length/error stores + sync precede this Status
       // store. A real HIR boundary flushes cached GPR/CR state on BOTH backends
@@ -230,14 +282,95 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
     const auto& image_sites=kernel::NativeProfileIdentityOwner::kImageObservationSites;
     for(size_t site=0;site<image_sites.size();++site){
       const auto& cut=image_sites[site];
-      if(start_address==cut.function && address==cut.address && code==cut.word){
-        ContextBarrier();CallExtern(builtins()->native_identity_image_observation[site]);break;
+      if (address != cut.address) continue;
+      // The native tile file helper can execute from a separately translated
+      // block. Its observers independently require the pinned guest body,
+      // saved caller, exact read operands, and matching native FB dispatch.
+      const bool tile_file_read = cut.function == 0x8191BD50;
+      if (tile_file_read && cvars::native_system_ui_trace) {
+        XELOGD("Native tile read translation at {:08X} starts at {:08X}, word {:08X}",
+               address, start_address, code);
       }
+      if (code != cut.word || (!tile_file_read && start_address != cut.function)) continue;
+      ContextBarrier();
+      CallExtern(builtins()->native_identity_image_observation[site]);
+      break;
     }
     for(const auto& site:kernel::NativeXmsgProvenance::InstructionSites()){
       if(start_address==site.function && address==site.address && code==site.word){
         ContextBarrier();CallExtern(builtins()->native_xmsg_instruction);break;
       }
+    }
+    {
+      constexpr auto cache_sites = kernel::NativeAvatarService::kCacheInstructions;
+      for (size_t i = 0; i < cache_sites.size(); ++i) {
+        const auto& site = cache_sites[i];
+        if (start_address == site.function && address == site.address && code == site.word) {
+          ContextBarrier();
+          CallExtern(builtins()->native_avatar_cache[i]);
+          break;
+        }
+      }
+    }
+    if (has_mip_cuts) {
+      for (size_t i = 0; i < mip_sites.size(); ++i) {
+        if (address == mip_sites[i].address && code == mip_sites[i].word) {
+          ContextBarrier();
+          CallExtern(builtins()->native_avatar_mip_job[i]);
+          break;
+        }
+      }
+    }
+    const auto dash_terminal=kernel::NativeXmsgProvenance::DashTerminalSites();
+    for(size_t i=0;i<dash_terminal.size();++i){
+      if (i >= kernel::NativeXmsgProvenance::kDashPrivateTerminalSiteCount &&
+          !kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement) break;
+      const auto& site=dash_terminal[i];
+      if(start_address==site.function && address==site.address && code==site.word){
+        ContextBarrier();CallExtern(builtins()->native_xmsg_dash_terminal[i]);break;
+      }
+    }
+    if (kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
+        start_address == kernel::NativeMediaTitleReadOrdinal::kEntry) {
+      const auto& read = kernel::NativeMediaTitleReadOrdinal::kCuts;
+      for (size_t i = 0; i < std::size(read); ++i) {
+        if (address == read[i].address && code == read[i].word) {
+          ContextBarrier();
+          CallExtern(builtins()->native_media_dash_read[i]);
+          break;
+        }
+      }
+    }
+    using Media = kernel::NativeMediaService;
+    if constexpr (Media::kEnableStockDashVideoOpen) {
+      for (size_t i = 0; i < std::size(Media::kStockVideoSites); ++i) {
+        const auto& site = Media::kStockVideoSites[i];
+        if (start_address == site.function && address == site.address && code == site.word) {
+          ContextBarrier();
+          CallExtern(builtins()->native_media_stock_video[i]);
+          break;
+        }
+      }
+    }
+    // Genuine source-list caller resumes after its BL: the original
+    // instruction uses the row result to choose whether to publish its count.
+    if(start_address==0x81863130 && address==0x818631C4 && code==0x7C7B1B79){
+      ContextBarrier();CallExtern(builtins()->native_media_dash_return[0]);
+    }
+    if(start_address==0x81706738 && address==0x8170676C && code==0x817F0008){
+      ContextBarrier();CallExtern(builtins()->native_media_dash_return[1]);
+    }
+    if (start_address == kernel::NativeProfileCreationWorker::kCreateCallback &&
+        address == kernel::NativeProfileCreationWorker::kStorageReturn &&
+        code == kernel::NativeProfileCreationWorker::kStorageReturnWord) {
+      ContextBarrier();
+      CallExtern(builtins()->native_profile_storage_return);
+    }
+    if (start_address == kernel::NativeProfileCreationWorker::kStatusFunction &&
+        address == kernel::NativeProfileCreationWorker::kStatusFree &&
+        code == kernel::NativeProfileCreationWorker::kStatusFreeWord) {
+      ContextBarrier();
+      CallExtern(builtins()->native_profile_status_free);
     }
     if(start_address==kernel::NativeContentResolve::kProducerFunction &&
        address==kernel::NativeContentResolve::kProducerInstruction &&
@@ -258,6 +391,38 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
       Comment("UNIMPLEMENTED!");
       if (cvars::break_on_unimplemented_instructions) {
         DebugBreak();
+      }
+    } else if (kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
+               (address == kernel::NativeXmsgProvenance::kDashTitleReadCall ||
+                address == kernel::NativeXmsgProvenance::kDashTitleCancelCall ||
+                address == kernel::NativeXmsgProvenance::kDashTitleCancelLink ||
+                address == kernel::NativeMediaDashVideoQuery::kPublicRead.instruction ||
+                address == kernel::NativeMediaDashVideoQuery::kPublicCancel.instruction)) {
+      auto* call = last_instr();
+      if (call->opcode == &OPCODE_CALL_info && !(call->flags & CALL_TAIL)) {
+        using Provenance = kernel::NativeXmsgProvenance;
+        const auto* target = call->src1.symbol;
+        const auto target_address = target->address();
+        const auto behavior = target->behavior();
+        const bool wrapper_link = behavior == Function::Behavior::kDefault &&
+            (Provenance::IsDashTitleReadLink(start_address, address, code, target_address) ||
+             Provenance::IsDashTitleCancelCall(start_address, address, code, target_address));
+        const bool cancel_import = behavior == Function::Behavior::kExtern &&
+            Provenance::IsDashTitleCancelLink(start_address, address, code, target_address);
+        if (wrapper_link || cancel_import) call->flags |= CALL_WITNESS_DASH_IMPORT;
+      }
+    } else if (address == kernel::NativeXmsgProvenance::kDashImportInstruction ||
+               address == kernel::NativeXmsgProvenance::kDashQueryInitSites[0].instruction ||
+               address == kernel::NativeXmsgProvenance::kDashQueryInitSites[1].instruction ||
+               (kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
+                (address == kernel::NativeMediaDashVideoQuery::kInitImport.instruction ||
+                 address == kernel::NativeMediaDashVideoStart::kCall))) {
+      auto* call = last_instr();
+      if (call->opcode == &OPCODE_CALL_info && !(call->flags & CALL_TAIL) &&
+          call->src1.symbol->behavior() == Function::Behavior::kExtern &&
+          kernel::NativeXmsgProvenance::IsDashImportLink(start_address, address, code,
+                                                        call->src1.symbol->address())) {
+        call->flags |= CALL_WITNESS_DASH_IMPORT;
       }
     }
   }

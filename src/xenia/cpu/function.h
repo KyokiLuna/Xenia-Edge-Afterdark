@@ -41,6 +41,7 @@ class Function : public Symbol {
     kEpilogReturn,
     kBuiltin,
     kExtern,
+    kExternWithGuestBody,
   };
 
   ~Function() override;
@@ -51,6 +52,10 @@ class Function : public Symbol {
   void set_end_address(uint32_t value) { end_address_ = value; }
   Behavior behavior() const { return behavior_; }
   void set_behavior(Behavior value) { behavior_ = value; }
+  bool has_extern() const {
+    return behavior_ == Behavior::kExtern ||
+           behavior_ == Behavior::kExternWithGuestBody;
+  }
   bool is_guest() const { return behavior_ != Behavior::kBuiltin; }
 
   void SetSaverest(SaveRestoreType type, bool is_rest, uint8_t index) {
@@ -140,6 +145,11 @@ class GuestFunction : public Function {
   size_t coverage_offset() const { return coverage_offset_; }
   void set_coverage_offset(size_t offset) { coverage_offset_ = offset; }
 
+  // Exact emitted host return of the pinned Flash Dash import call. Zero
+  // means this compiled generation has no such witness.
+  uint32_t dash_import_return_offset() const { return dash_import_return_offset_; }
+  void set_dash_import_return_offset(uint32_t offset) { dash_import_return_offset_ = offset; }
+
   std::vector<SourceMapEntry>& source_map() { return source_map_; }
 
   ExternHandler extern_handler() const { return extern_handler_; }
@@ -162,6 +172,7 @@ class GuestFunction : public Function {
  protected:
   std::unique_ptr<FunctionDebugInfo> debug_info_;
   size_t coverage_offset_ = kInvalidCoverageOffset;
+  uint32_t dash_import_return_offset_ = 0;
   std::vector<SourceMapEntry> source_map_;
   ExternHandler extern_handler_ = nullptr;
   Export* export_data_ = nullptr;

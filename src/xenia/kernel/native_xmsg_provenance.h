@@ -2,8 +2,11 @@
 #ifndef XENIA_KERNEL_NATIVE_XMSG_PROVENANCE_H_
 #define XENIA_KERNEL_NATIVE_XMSG_PROVENANCE_H_
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -11,10 +14,17 @@
 #include <utility>
 #include <vector>
 
+#include "xenia/kernel/native_media_contract.h"
+#include "xenia/kernel/native_media_video_start_contract.h"
 #include "xenia/kernel/native_profile_identity_owner.h"
+
+namespace xe::cpu { class GuestFunction; }
 
 namespace xe::kernel {
 class KernelState;
+class NativeMediaService;
+class NativeAvatarService;
+class NativeMediaTitleReadRequest;
 class NativeContentResolve;
 class NativeProfileSaveOwner;
 class NativeImportDomain;
@@ -50,7 +60,9 @@ class NativeXmsgProvenance final {
     FrameFact frame;
     bool operator==(const PublicInvocationFact&) const=default;
   };
-  enum class ProducerForm { kRequestWrapper, kDirectStart };
+  enum class ProducerForm {
+    kRequestWrapper, kDirectStart, kImportedStart, kMediaTitleStartEx, kMediaVideoStartEx
+  };
   struct ProducerFields {
     RootFact root;
     PublicInvocationFact public_invocation;
@@ -65,12 +77,16 @@ class NativeXmsgProvenance final {
     // Bounded host observation budget, not a guest ABI validation or limit.
     // If copying cannot be observed, the original native call still executes.
     uint32_t copied_bytes_budget=0;
+    bool indexed_package=false; // Exact additional private-overlap ownership.
+
   };
   class AuthenticatedProducer final {
    private:
     friend class NativeContentResolve;
+    friend class NativeSystemContent;
     friend class NativeProfileIdentityOwner;
     friend class NativeProfileSaveOwner;
+    friend class NativeAvatarService;
     friend class test::NativeXmsgProvenanceTestAccess;
     friend class NativeXmsgProvenance;
     explicit AuthenticatedProducer(ProducerFields fields)
@@ -147,6 +163,105 @@ class NativeXmsgProvenance final {
   // Already copied value facts may survive, but confer no current authority.
   static void Release(const Capture&) noexcept;
 
+  // Host linker witness for the original Flash Dash source-list import.
+  // The CALL return is recorded from codegen, not guessed from guest LR or
+  // sampled source-map annotations. Only this actual extern gets the adapter.
+  static constexpr uint32_t kDashImportCaller = 0x922497B0;
+  static constexpr uint32_t kDashImportInstruction = 0x922497E8;
+  static constexpr uint32_t kDashImportInstructionWord = 0x486F0AF5;
+  static constexpr uint32_t kDashImportThunk = 0x9293A2DC;
+  static constexpr uint32_t kDashQueryInitThunk = 0x92939F5C;
+  struct DashQueryInitSite {
+    uint32_t function, instruction, word, message, bytes;
+    const char* sha256;
+  };
+  static constexpr DashQueryInitSite kDashQueryInitSites[] = {
+      {0x92248198, 0x92248288, 0x486F1CD5, 0x7001C, 0x150,
+       "30e6166873989822330e9390f4b48a289abd65f7dce4667e58d67c0f02d3213f"},
+      {0x922482E8, 0x922483D0, 0x486F1B8D, 0x7001F, 0x148,
+       "ae1946889b57104fbd07d43fcde914e20be8b966fe5482238a1d650785215ee9"}};
+  static constexpr DashQueryInitSite kDashVideoInitSite{
+      NativeMediaDashVideoQuery::kInitImport.function,
+      NativeMediaDashVideoQuery::kInitImport.instruction,
+      NativeMediaDashVideoQuery::kInitImport.word,
+      NativeMediaDashVideoQuery::kInit, 0x140,
+      "5cfc9ad3013e884d7f5cb8747e339af4531696b7cc89553dcfddc89bd9fffd23"};
+  static constexpr uint32_t kDashTitleReadCaller = 0x92293810;
+  static constexpr uint32_t kDashTitleReadCall = 0x92293A7C;
+  static constexpr uint32_t kDashTitleReadCallWord = 0x4857E0BD;
+  static constexpr uint32_t kDashTitleReadWrapper = 0x92811B38;
+  static constexpr uint32_t kDashTitleReadTail = 0x92811B4C;
+  static constexpr uint32_t kDashTitleReadTailWord = 0x48128650;
+  static constexpr uint32_t kDashTitleReadThunk = 0x9293A19C;
+  static constexpr uint32_t kDashTitleCancelCaller = 0x92293008;
+  static constexpr uint32_t kDashTitleCancelCall = 0x92293058;
+  static constexpr uint32_t kDashTitleCancelCallWord = 0x4857E011;
+  static constexpr uint32_t kDashTitleCancelWrapper = 0x92811068;
+  static constexpr uint32_t kDashTitleCancelLink = 0x92811078;
+  static constexpr uint32_t kDashTitleCancelLinkWord = 0x48129005;
+  static constexpr uint32_t kDashTitleCancelThunk = 0x9293A07C;
+  static constexpr bool IsDashTitleCancelCall(uint32_t function, uint32_t address,
+                                             uint32_t word, uint32_t target) noexcept {
+    return (function == kDashTitleCancelCaller && address == kDashTitleCancelCall &&
+            word == kDashTitleCancelCallWord && target == kDashTitleCancelWrapper) ||
+           NativeMediaDashVideoQuery::kPublicCancel.Matches(function, address, word, target);
+  }
+  static constexpr bool IsDashTitleCancelLink(uint32_t function, uint32_t address,
+                                             uint32_t word, uint32_t target) noexcept {
+    return function == kDashTitleCancelWrapper && address == kDashTitleCancelLink &&
+           word == kDashTitleCancelLinkWord && target == kDashTitleCancelThunk;
+  }
+  static constexpr bool IsDashTitleReadLink(uint32_t function, uint32_t address,
+                                           uint32_t word, uint32_t target) noexcept {
+    return (function == kDashTitleReadCaller && address == kDashTitleReadCall &&
+            word == kDashTitleReadCallWord && target == kDashTitleReadWrapper) ||
+           NativeMediaDashVideoQuery::kPublicRead.Matches(function, address, word, target);
+  }
+  static constexpr bool IsDashTitleReadTail(uint32_t function, uint32_t address,
+                                           uint32_t word, uint32_t target) noexcept {
+    return function == kDashTitleReadWrapper && address == kDashTitleReadTail &&
+           word == kDashTitleReadTailWord && target == kDashTitleReadThunk;
+  }
+
+  // Enable the linked witness and selected-read preparation together only
+  // when the same capture owns native completion, wait=1 cancel and rundown.
+  // Until then, the original 1F4/1F7 paths and 250 fallback stay in effect.
+  static constexpr bool kDashTitleReadOwnsRetirement = true;
+  static constexpr bool IsDashImportThunk(uint32_t function) noexcept {
+    return function == kDashImportThunk || function == kDashQueryInitThunk ||
+           (kDashTitleReadOwnsRetirement &&
+            (function == kDashTitleReadThunk || function == kDashTitleCancelThunk ||
+             function == NativeMediaDashVideoStart::kThunk));
+  }
+  static constexpr bool HooksDashTitleCancelEntry(uint32_t function) noexcept {
+    return kDashTitleReadOwnsRetirement && function == kDashTitleCancelWrapper;
+  }
+  // Compiled wrapper prolog and own return. The incoming host PC is supplied
+  // directly from this wrapper's host frame before the original PPC runs.
+  static void ObserveDashTitleCancelEntry(void*, uint64_t host_return) noexcept;
+  static void ClearDashTitleCancelEntry(void*) noexcept;
+  static constexpr bool IsDashImportLink(uint32_t function, uint32_t address,
+                                        uint32_t word, uint32_t target) noexcept {
+    if (target == kDashImportThunk) {
+      return function == kDashImportCaller && address == kDashImportInstruction &&
+             word == kDashImportInstructionWord;
+    }
+    if (kDashTitleReadOwnsRetirement &&
+        (NativeMediaDashVideoQuery::kInitImport.Matches(function, address, word, target) ||
+         NativeMediaDashVideoStart::MatchesLink(function, address, word, target))) {
+      return true;
+    }
+    if (target == kDashQueryInitThunk) {
+      for (const auto& site : kDashQueryInitSites) {
+        if (function == site.function && address == site.instruction &&
+            word == site.word) return true;
+      }
+    }
+    return false;
+  }
+  static void DispatchDashImportExtern(void*, uint64_t actual_extern,
+                                      uint64_t host_return);
+
   // Actual original function entry/own-return and narrowly fixed instruction
   // observations. They never deny entry, change registers or replace PPC.
   // The B9A18 own-return runs AFTER the common Task owner observer and consumes
@@ -158,6 +273,13 @@ class NativeXmsgProvenance final {
   struct InstructionSite { uint32_t function,address,word; };
   static std::span<const InstructionSite> InstructionSites() noexcept;
   static void ObserveInstruction(void*, uint32_t address) noexcept;
+  // Also called at the already instrumented common Task post-callback cut.
+  // This consumes no Task reference and never asserts destruction of a Task.
+  static void ObserveDashCallbackReturn(void*) noexcept;
+  static constexpr size_t kDashPrivateTerminalSiteCount = 16;
+  static constexpr size_t kDashTerminalSiteCount = 36;
+  static std::span<const InstructionSite> DashTerminalSites() noexcept;
+  static void ObserveDashTerminalInstruction(void*, uint32_t address) noexcept;
 
   void BeginStop() noexcept;
   bool Drained() const noexcept;
@@ -167,8 +289,175 @@ class NativeXmsgProvenance final {
   bool RetainedForActualKernelStop() const noexcept;
  private:
   friend class NativeSystemUiService;
+  friend class NativeSystemContent;
+  static bool IndexedPackageTerminal(const Capture&, uint32_t original_result) noexcept;
   friend class NativeProfileIdentityOwner;
+  friend class NativeProfileSaveOwner;
+  friend class NativeMediaService;
+  // Retirement-only match at the original callback return instruction.
+  // Native Complete may already have ended ordinary dispatch authority.
+  static bool MatchesProviderCallbackReturn(void*, const Capture&,
+                                            const DispatchFact&) noexcept;
+  // The first function requires the actual compiled
+  // original BL cut. The second requires its actual extern-thunk invocation.
+  // A caller's LR and a looked-up thunk alone cannot issue either proof.
+  class DashImportBranch final {
+   private:
+    friend class NativeXmsgProvenance;
+    DashImportBranch() = default;
+    RootFact root;
+    ModuleFact title;
+    uint64_t foreground_generation = 0;
+    FrameFact branch;
+    void* context = nullptr;
+    const void* thread = nullptr;
+    const void* cpu = nullptr;
+  };
+  static std::unique_ptr<DashImportBranch> ObserveDashImportBranch(
+      void*, const cpu::GuestFunction& actual_caller, uint32_t instruction,
+      uint32_t word) noexcept;
+  static std::optional<Capture> BindDashImportStart(
+      void*, const cpu::GuestFunction& actual_extern,
+      std::unique_ptr<DashImportBranch>) noexcept;
+  // Only the exact witnessed 1F7 can enter the optional typed HLE adapter.
+  // False is valid only before claiming or executing any guest operation.
+  // Explicit scope means an ordinary 1F7 handler cannot borrow an old frame.
+  using DashImportDispatch = bool (*)(void*, const cpu::GuestFunction&,
+                                     std::unique_ptr<DashImportBranch>);
+  using DashImportRetire = void (*)(KernelState*, const Capture&) noexcept;
+  static bool SameCapture(const Capture& a, const Capture& b) noexcept {
+    return a.record_ && a.record_ == b.record_;
+  }
+  static bool HasActiveDashImport() noexcept;
+  static bool CurrentDashStart(void*, const Capture&) noexcept;
+  static bool FinishDashImportCall(void*, const Capture&, bool executed, uint32_t result) noexcept;
+  static void ObserveDashCompleteEntry(void*) noexcept;
+  static void RetireDashIfJoined(const Capture&) noexcept;
+  // Reads the already attached Task birth observation, even after copy/Task
+  // revocation. No new Task lookup and no public overlap or source authority.
+  static bool OriginalTaskRetired(const Capture&) noexcept;
+  // Read joined native eventless request receipts on the exact original
+  // Capture. This cannot revive dispatch or grant guest buffer access.
+  static bool OriginalTitleMediaRetired(const Capture&, uint32_t overlap) noexcept;
+  enum class DashReadDestination { kInFlight, kCompleting, kPublished };
+  static DashReadDestination DashReadDestinationOf(const Capture&) noexcept;
+  // An original mode-2 worker creation rejection permits retaining the
+  // selected heap-owned failure until actual stop. This is not packet free,
+  // Task retirement, a successful cancellation or a source capability.
+  static bool OriginalTitleMediaPostBirthFailureRetainable(
+      const Capture&, uint32_t overlap) noexcept;
+  static bool MatchesDashHostCallReturn(uint64_t base, size_t bytes,
+                                     uint32_t offset, uint64_t actual) noexcept;
+  static bool TryDashQueryInit(void*, const cpu::GuestFunction&, uint64_t host_return) noexcept;
+  static bool MatchesDashVideoFactory(void*, uint32_t output) noexcept;
+  static std::unique_ptr<DashImportBranch> DashImportFromJitReturn(
+      void*, const cpu::GuestFunction& actual_extern, uint64_t host_return) noexcept;
+  struct DashTitleReadBranch {
+    ModuleFact title;
+    uint64_t foreground_generation;
+    FrameFact frame;
+    uint32_t browser, record_index, record_offset, record;
+    uint32_t row_count_slot, rows_slot, row_bytes;
+    std::array<uint32_t, 6> arguments;
+    bool video_owner = false;
+    uint32_t video_phase = 0, video_row_count = 0;
+    bool consumes_video_folder_result = false;
+  };
+  static std::optional<DashTitleReadBranch> DashTitleReadFromJitReturn(
+      void*, const cpu::GuestFunction& actual_extern, uint64_t host_return) noexcept;
+  class DashVideoStartBranch {
+   public:
+    const ModuleFact& title() const noexcept { return title_; }
+    uint64_t foreground_generation() const noexcept { return foreground_generation_; }
+    const FrameFact& frame() const noexcept { return frame_; }
+    const std::array<uint32_t, 6>& arguments() const noexcept { return arguments_; }
+    const std::array<uint32_t, 5>& words() const noexcept { return words_; }
+   private:
+    friend class NativeXmsgProvenance;
+    DashVideoStartBranch() = default;
+    ModuleFact title_;
+    uint64_t foreground_generation_ = 0;
+    FrameFact frame_;
+    std::array<uint32_t, 6> arguments_{};
+    std::array<uint32_t, 5> words_{};
+    const void* context_ = nullptr;
+  };
+  using DashVideoDispatchCallback = bool (*)(void*, const DashVideoStartBranch&);
+  using DashVideoRetireCallback = void (*)(KernelState*, const Capture&) noexcept;
+  static std::optional<DashVideoStartBranch> DashVideoStartFromJitReturn(
+      void*, const cpu::GuestFunction&, uint64_t host_return) noexcept;
+  static std::optional<Capture> BeginDashVideoStart(
+      void*, const DashVideoStartBranch&) noexcept;
+  static bool CurrentDashVideoStart(void*, const Capture&) noexcept;
+  struct DashVideoDispatch {
+    Capture capture;
+    std::shared_ptr<const DispatchFact> fact;
+  };
+  static std::optional<DashVideoDispatch> CurrentDashVideoDispatch(void*) noexcept;
+  enum class DashVideoStartDisposition { kNotEntered, kNativeReturned, kRetained };
+  static DashVideoStartDisposition FinishDashVideoStart(
+      void*, const Capture&, bool executed, uint32_t result) noexcept;
+  static bool DashVideoStartRetired(const Capture&) noexcept;
+  static void NotifyDashVideoIfRetired(const Capture&) noexcept;
+
+  static std::optional<Capture> BeginDashTitleReadStart(
+      void*, const DashTitleReadBranch&, FrameFact ordinal_entry,
+      const NativeMediaTitleReadRequest&) noexcept;
+  static void FinishDashTitleReadOrdinal(const Capture&, uint32_t result) noexcept;
+  static void ObserveDashTitleCompleteEntry(void*) noexcept;
+  static void ObserveDashTitleTerminalInstruction(void*, uint32_t address) noexcept;
+  static void ObserveDashTitleWorkerCreate(void*, uint32_t address) noexcept;
+  static void NotifyDashTitleReadIfRetired(const Capture&) noexcept;
+  static void ObserveDashTitleTaskRetired(KernelState*,
+      const std::shared_ptr<const identity_detail::NativeTaskTerminalReceipt>&) noexcept;
+  static bool CurrentDashTitleReadStart(void*, const Capture&) noexcept;
+  struct DashTitleReadDispatch {
+    Capture capture;
+    std::shared_ptr<const DispatchFact> fact;
+  };
+  // Return a claimed capture even if its expected provider fact became
+  // unavailable. That scope cannot fall through to an unrelated FA route.
+  static std::optional<DashTitleReadDispatch> CurrentDashTitleReadDispatch(void*) noexcept;
+  struct DashTitleCancelBranch {
+    ModuleFact title;
+    uint64_t foreground_generation;
+    FrameFact frame;
+    uint32_t browser, record_offset, record, overlap;
+    bool video_owner = false;
+  };
+  struct DashTitleCancelEntryFact {
+    ModuleFact title;
+    uint64_t foreground_generation;
+    FrameFact frame;
+    const void* context;
+    const void* thread_state;
+    const void* thread;
+    uint32_t browser, record_offset, record, overlap;
+    bool video_owner = false;
+  };
+  static std::optional<DashTitleCancelEntryFact>& DashTitleCancelEntryCell() noexcept;
+  static bool BindDashTitleReadCancel(void*, const Capture&, const DashTitleCancelBranch&) noexcept;
+  // Pre-entry host rollback removes only the proposed cancel, not the
+  // original read or any packet/Task reference.
+  static bool WithdrawUnenteredDashTitleCancel(
+      const Capture&, const DashTitleCancelBranch&) noexcept;
+  static bool DashTitleCancelSettled(const Capture&, const DashTitleCancelBranch&) noexcept;
+  static void ObserveDashTitleNativeCancelEntry(void*) noexcept;
+  static void ObserveDashTitleNativeCancelReturn(void*) noexcept;
+  static void ObserveDashTitleCancelInstruction(void*, uint32_t address) noexcept;
+  // The nested BL overwrites the incoming host PC. Consume the exact entry
+  // observation and the actual inner thunk's independent host return once.
+  static std::optional<DashTitleCancelBranch> TakeDashTitleCancelFromJit(
+      void*, const cpu::GuestFunction& actual_extern, uint64_t wrapper_host_return) noexcept;
   friend class test::NativeXmsgProvenanceTestAccess;
+  // One observer of an exact admitted FB request. The notification may run
+  // immediately when this capture has already lost its dispatch facts. It
+  // reports metadata withdrawal only. The listener must carry weak ownership
+  // and must not perform guest work or rely on an ambient thread/context.
+  // Native hooks keep their rundown borrow through the handoff.
+  static bool SubscribeToTerminal(const Capture&,
+                                  std::function<void()> on_terminal) noexcept;
+  struct TerminalNotice;
   // Optional diagnostic values from ONE existing retained-stop predicate.
   // Scalar-only, caller-owned; no native/Kernel/config lifetime or authority.
   struct RetainedStopObservation {
@@ -176,6 +465,10 @@ class NativeXmsgProvenance final {
     uint64_t hooks=0;
   };
   bool RetainedForActualKernelStop(RetainedStopObservation*) const noexcept;
+  enum class StopDisposition { kBusy, kDrained, kRetained };
+  StopDisposition JoinHookStackForStop(
+      std::chrono::steady_clock::time_point deadline,
+      RetainedStopObservation*) const noexcept;
   // One source-neutral original TITLE producer, observed before its real Task
   // call. The common Task owner still issues the sole allocation Birth and
   // independently authenticates code, output and all later native lifecycle.
@@ -208,6 +501,7 @@ class NativeXmsgProvenance final {
     FrameFact frame;
     uint64_t capture=0, copy=0;
     uint32_t actual_process=0, callback=0, argument=0, parameters=0, output=0;
+    bool requires_terminal_receipt=false;
   };
   static std::optional<TitleTaskProducerFact> CaptureTitleTaskProducer(
       void* actual_context,uint32_t actual_function) noexcept;
@@ -215,6 +509,12 @@ class NativeXmsgProvenance final {
     std::shared_ptr<const NativeSystemUiStartupCatalog> catalog;
     std::shared_ptr<NativeImportDomain> domain;
     std::shared_ptr<NativeSystemAllocationAuthority> allocation;
+    // Registered only when the family can own original provider, backing,
+    // and terminal lifetime. Only the System content plan binds this pair.
+    DashImportDispatch dash_import_dispatch = nullptr;
+    DashImportRetire dash_import_retire = nullptr;
+    DashVideoDispatchCallback dash_video_dispatch = nullptr;
+    DashVideoRetireCallback dash_video_retire = nullptr;
   };
   static std::shared_ptr<NativeXmsgProvenance> CreateBeforeWorkers(
       Config, std::string* error);

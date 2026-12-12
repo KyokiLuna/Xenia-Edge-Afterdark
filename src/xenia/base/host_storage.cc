@@ -6,9 +6,11 @@
 #define _GNU_SOURCE
 #endif
 #include "xenia/base/host_storage.h"
+#include "xenia/base/managed_media_copy_owner.h"
 #include "xenia/base/snapshot_publication_set.h"
 #include "xenia/base/managed_storage_bootstrap.h"
 #include "xenia/base/content_package_mutation_wire.h"
+#include "xenia/base/content_mutation_owner.h"
 #include "xenia/base/content_mutation_wire.h"
 #include "third_party/mbedtls/include/mbedtls/sha256.h"
 #include "third_party/utfcpp/source/utf8.h"
@@ -64,6 +66,33 @@ std::error_code NativeError() {
   return {errno, std::generic_category()};
 #endif
 }
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+std::error_code RenameAtNoReplace(int from_parent, const char* from,
+                                 int to_parent, const char* to,
+                                 bool* mutation_entered = nullptr) {
+#if XE_PLATFORM_LINUX && defined(SYS_renameat2)
+  if (mutation_entered) { *mutation_entered = true; }
+  // RENAME_NOREPLACE is Linux ABI flag 1.
+  const auto result = syscall(SYS_renameat2, from_parent, from, to_parent, to, 1u);
+#elif XE_PLATFORM_MAC && defined(RENAME_EXCL)
+  if (mutation_entered) { *mutation_entered = true; }
+  const auto result = renameatx_np(from_parent, from, to_parent, to, RENAME_EXCL);
+#else
+  return Error(std::errc::operation_not_supported);
+#endif
+#if (XE_PLATFORM_LINUX && defined(SYS_renameat2)) || \
+    (XE_PLATFORM_MAC && defined(RENAME_EXCL))
+  if (!result) { return {}; }
+  const auto error = NativeError();
+  // A target that arrived after preflight cannot have been changed by this
+  // atomic no-replace operation. Preserve this clean checkpoint outcome.
+  if (error == std::errc::file_exists && mutation_entered) {
+    *mutation_entered = false;
+  }
+  return error;
+#endif
+}
+#endif
 bool ContentMutationLeaf(std::string_view leaf) {
   if (leaf == "owner.v1") { return true; }
   if (!leaf.starts_with("content-")) { return false; }
@@ -118,6 +147,28 @@ bool Relative(const std::filesystem::path& path, bool allow_empty = false) {
   }
   return true;
 }
+
+bool AvatarAssetPath(const std::filesystem::path& path,
+                     const std::filesystem::path& cache) {
+  if (path.parent_path() != cache) return false;
+  const auto name = path.filename().generic_string();
+  return name.size() == 32 && std::ranges::all_of(name, [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+           (c >= 'A' && c <= 'F');
+  });
+}
+
+std::filesystem::path RelativeLeasePath(const std::filesystem::path& path,
+                                        const std::filesystem::path& root) {
+  auto relative = path.lexically_relative(root);
+  // The retained directory itself has an empty coordinate. A derived "."
+  // would make the overlap check treat known ancestry as unknown and block
+  // a directory open for any unrelated exclusive descendant reservation.
+  if (relative == ".") {
+    relative.clear();
+  }
+  return relative;
+}
 #if !XE_PLATFORM_WIN32
 FileHandleInfo SnapshotInfo(const struct stat&);
 std::error_code GuestRemovalAlias(const HostStorageRoot&, const struct stat&);
@@ -156,6 +207,48 @@ struct MountIdentity {
   bool local = false;
 #endif
 };
+#if XE_PLATFORM_LINUX
+std::string MountUnescape(std::string_view text);
+
+bool MountPreservesDirectoryAncestry(uint64_t parent_id, uint64_t mount_id,
+                                     const std::filesystem::path& path) {
+  struct Coordinate {
+    uint64_t parent;
+    std::string device;
+    std::filesystem::path root;
+    std::filesystem::path point;
+  };
+  std::optional<Coordinate> parent, mount;
+  std::ifstream mounts("/proc/self/mountinfo");
+  std::string line;
+  size_t rows = 0;
+  while (std::getline(mounts, line)) {
+    if (++rows > 4096 || line.size() > 65536) { return false; }
+    std::istringstream fields(line);
+    uint64_t id, ancestor;
+    std::string device, root, point;
+    if (!(fields >> id >> ancestor >> device >> root >> point) ||
+        (id != parent_id && id != mount_id)) {
+      continue;
+    }
+    Coordinate coordinate{ancestor, std::move(device), MountUnescape(root),
+                          MountUnescape(point)};
+    if (!coordinate.root.is_absolute() || !coordinate.point.is_absolute() ||
+        coordinate.root != coordinate.root.lexically_normal() ||
+        coordinate.point != coordinate.point.lexically_normal()) {
+      return false;
+    }
+    (id == mount_id ? mount : parent) = std::move(coordinate);
+    if (mount && parent) { break; }
+  }
+  if (!mount || !parent || mount->parent != parent_id ||
+      mount->device != parent->device || mount->point != path) {
+    return false;
+  }
+  const auto relative = path.lexically_relative(parent->point);
+  return Relative(relative) && (parent->root / relative) == mount->root;
+}
+#endif
 std::error_code MountForFd(int fd, MountIdentity& output) {
 #if XE_PLATFORM_LINUX
 #if defined(SYS_statx) && defined(STATX_MNT_ID)
@@ -893,13 +986,16 @@ std::error_code RemovePrepared(int parent, const RemovalNode& node,
 bool RemovalLeaseConflict(HostStorageSpace::MutationGuard& guard,
                           const std::filesystem::path& path,
                           const RemovalNode& node,
-                          const std::shared_ptr<const HostStorageFileLease>& permitted = {}) {
+                          const std::shared_ptr<const HostStorageFileLease>& permitted = {},
+                          bool allow_retained_snapshot_readers = false) {
   if (guard.Conflicts(path, false, node.identity.st_dev,
-                       node.identity.st_ino,permitted)) {
+                       node.identity.st_ino, permitted, false, {}, {},
+                       allow_retained_snapshot_readers)) {
     return true;
   }
   for (const auto& child : node.children) {
-    if (RemovalLeaseConflict(guard,path/child.name,child,permitted)) { return true; }
+    if (RemovalLeaseConflict(guard, path / child.name, child, permitted,
+                             allow_retained_snapshot_readers)) return true;
   }
   return false;
 }
@@ -995,6 +1091,9 @@ HostStorageDirectoryIdentity::Capture(const std::filesystem::path& path,
   static std::mutex pool_mutex;
   static std::map<std::pair<uint64_t,uint64_t>,
                   std::weak_ptr<const State::Pin>> pool;
+#if XE_PLATFORM_LINUX
+  auto current_path = path.root_path();
+#endif
   auto retain = [&](Fd fd, std::filesystem::path name) -> bool {
     struct stat info;
     if (fd.value < 0 || fstat(fd.value, &info)) {
@@ -1006,11 +1105,18 @@ HostStorageDirectoryIdentity::Capture(const std::filesystem::path& path,
     MountIdentity mount;
     if (auto observed=MountForFd(fd.value,mount)) { error=observed; return false; }
     const auto key = std::make_pair(uint64_t(info.st_dev), uint64_t(info.st_ino));
-    // A bind mounted across filesystem parents changes BOTH mount and dev.
-    // Record every actual mount edge; final-FS equality is checked only when
-    // assessing ambiguity against another retained namespace identity.
-    const bool alias_edge=!state->lineage.empty() &&
+    // A mount can hide a different physical ancestry. On Linux an in-place
+    // bind retains the parent's filesystem coordinates, even when a sandbox
+    // changes access permissions. Prove that once while capturing the pins.
+    bool alias_edge=!state->lineage.empty() &&
         state->lineage.back().mount!=mount.id;
+#if XE_PLATFORM_LINUX
+    if (!name.empty()) { current_path /= name; }
+    if (alias_edge && state->lineage.back().pin->filesystem == key.first) {
+      alias_edge = !MountPreservesDirectoryAncestry(
+          state->lineage.back().mount, mount.id, current_path);
+    }
+#endif
     auto fresh = std::make_shared<State::Pin>(std::move(fd),key.first,key.second);
     std::shared_ptr<const State::Pin> held;
     {
@@ -1175,6 +1281,10 @@ class HostStorageFileLease {
   mutable Fd identity_pin;
 #endif
   bool exclusive = false, namespace_scope = false, content_io = false;
+  bool observe_committed_layout = false;
+  // Set while still under the admission guard, only for a read-only signed
+  // VFS member. Its descriptor, not its public pathname, owns subsequent IO.
+  mutable bool retained_snapshot_reader = false;
   // Only actual FlushLengthResult under this filesystem's Mutation guard
   // establishes a committed overwrite EOF. Any later write/resize clears it.
   mutable bool clean_overwrite = false;
@@ -1406,7 +1516,8 @@ HostStorageSpace::MutationGuard::TrackOpen(const std::filesystem::path& path,
                                            bool content_io, bool ascii_folded_leaf,
     std::shared_ptr<const HostStorageDirectoryIdentity> namespace_origin,
     std::filesystem::path namespace_entry,
-    std::shared_ptr<const HostStorageDirectoryIdentity> namespace_tree) {
+    std::shared_ptr<const HostStorageDirectoryIdentity> namespace_tree,
+    bool observe_committed_layout) {
   auto token = std::make_shared<HostStorageFileLease>();
   token->space = state_->owner;
   token->path = path.lexically_normal();
@@ -1416,6 +1527,7 @@ HostStorageSpace::MutationGuard::TrackOpen(const std::filesystem::path& path,
   token->namespace_scope = namespace_scope;
   token->parent_permit = std::move(parent_permit);
   token->content_io = content_io;
+  token->observe_committed_layout = observe_committed_layout;
   token->ascii_folded_leaf = ascii_folded_leaf;
   token->namespace_tree.store(std::move(namespace_tree),std::memory_order_relaxed);
   // A batch may guard a target profile while opening its immutable journal
@@ -1433,7 +1545,7 @@ HostStorageSpace::MutationGuard::TrackOpen(const std::filesystem::path& path,
     token->namespace_entry = std::move(namespace_entry);
   } else {
     token->namespace_origin = state_->directory_identity;
-    token->namespace_entry = token->path.lexically_relative(state_->path);
+    token->namespace_entry = RelativeLeasePath(token->path, state_->path);
   }
   auto& files = state_->owner->state_->open_files;
   std::erase_if(files, [](const auto& weak) { return weak.expired(); });
@@ -1456,7 +1568,7 @@ bool HostStorageSpace::MutationGuard::Reserved(
     const std::shared_ptr<const HostStorageFileLease>& permitted,
     bool allow_clean_content_overwrite) {
   const auto normalized = path.lexically_normal();
-  const auto relative = normalized.lexically_relative(state_->path);
+  const auto relative = RelativeLeasePath(normalized, state_->path);
   for (const auto& weak : state_->owner->state_->open_files) {
     const auto lease = weak.lock();
     if (lease && allow_clean_content_overwrite && permitted && permitted->content_io &&
@@ -1485,11 +1597,12 @@ bool HostStorageSpace::MutationGuard::Conflicts(
     const std::shared_ptr<const HostStorageFileLease>& permitted,
     bool allow_existing_content_io,
     std::shared_ptr<const HostStorageDirectoryIdentity> query_identity,
-    std::filesystem::path query_relative) {
+    std::filesystem::path query_relative,
+    bool allow_retained_snapshot_readers) {
   const auto normalized = path.lexically_normal();
   if (!query_identity) {
     query_identity=state_->directory_identity;
-    query_relative=normalized.lexically_relative(state_->path);
+    query_relative = RelativeLeasePath(normalized, state_->path);
   }
   auto& files = state_->owner->state_->open_files;
   std::erase_if(files, [](const auto& weak) { return weak.expired(); });
@@ -1517,13 +1630,17 @@ bool HostStorageSpace::MutationGuard::Conflicts(
          (subtree && Descendant(lease->path, normalized)))) { return true; }
     const bool identities =
         filesystem && file && lease->filesystem && lease->file;
+    const bool retained_reader = allow_retained_snapshot_readers &&
+                                 lease->retained_snapshot_reader;
     if (identities && lease->filesystem == filesystem && lease->file == file) {
-      return true;
+      if (!retained_reader) return true;
     }
     if (!identities && lease->path == normalized) {
-      return true;
+      // The snapshot caller confirms the named slot's actual absence. An
+      // unlinked descriptor has no claim on that slot or on a later inode.
+      if (!retained_reader) return true;
     }
-    if (subtree) {
+    if (subtree && !retained_reader) {
       const auto relative = lease->path.lexically_relative(normalized);
       if (!relative.empty() && !relative.is_absolute() &&
           *relative.begin() != "..") {
@@ -1829,12 +1946,16 @@ struct HostStorageRoot::State {
   bool recovery_private = false;
   bool intent_private = false;
   bool content_mutation_private = false;
+  bool media_copy_private = false;
   bool bootstrap_private = false;
   std::weak_ptr<const uint8_t> bootstrap_owner;
   std::shared_ptr<BootstrapProtectionGroup> bootstrap_group;
   bool snapshot_namespace = false;
+  bool avatar_cache_namespace = false;
   std::shared_ptr<const HostStorageFileLease> content_permit;
   std::shared_ptr<const ProtectionLocation> private_location;
+  // Present only on a verified copy view and its read-only same-root clones.
+  std::shared_ptr<const HostStorageRoot> media_guest_owner;
   std::shared_ptr<const HostStorageGuestMount> guest_mount;
   std::weak_ptr<const HostStorageGuestProjection> projection;
   bool projection_required = false;
@@ -1969,6 +2090,9 @@ struct HostStorageGuestMount::State {
   std::vector<std::shared_ptr<HostStorageRoot>> roots;
   std::vector<std::unique_ptr<FileHandle>> files;
   std::vector<std::shared_ptr<const HostStorageRoot>> private_dependencies;
+  // A single exact backing can overlap this owner. Its source view is not
+  // kept by the mount, because source views may own their own admissions.
+  std::shared_ptr<const HostStorageRoot> media_guest_owner;
 };
 HostStorageGuestMount::HostStorageGuestMount(std::unique_ptr<State> state)
     : state_(std::move(state)) {}
@@ -2264,8 +2388,58 @@ class HostStorageProtection {
     return Error(std::errc::operation_not_supported);
 #endif
   }
+  static std::error_code MediaCopyContents(const HostStorageRoot& root,
+      const FileHandleInfo* guest = nullptr) {
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+    struct stat info;
+    if (fstat(root.state_->directory, &info)) { return NativeError(); }
+    if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid() ||
+        (info.st_mode & 077)) {
+      return Error(std::errc::permission_denied);
+    }
+    // One single-link object outside the private tree cannot alias a private
+    // file. Physical subtree overlap is checked independently by admission.
+    // A possible hardlink takes the original checked alias walk, once.
+    if (guest && guest->regular && guest->links > 1) {
+      size_t remaining = (managed_media_copy::kMaximumMembers + 1) *
+                         MediaReferenceStore::kMaximumReferences * 2 + 1;
+      return PrivateAlias(root.state_->directory, root.state_->mount,
+                          *guest, remaining, 0, 65);
+    }
+    return {};
+#else
+    return Error(std::errc::operation_not_supported);
+#endif
+  }
+  static bool MediaCopyGuestExcluded(const HostStorageRoot& owner,
+      const std::string& leaf, uint64_t inode) {
+    const auto origin = owner.state_->private_location;
+    if (!owner.state_->media_copy_private || !origin) { return false; }
+    auto physical = *origin;
+    physical.canonical /= leaf;
+    physical.filesystem_path /= leaf;
+    physical.inode = inode;
+    physical.physical_ancestors.insert(physical.physical_ancestors.begin(), inode);
+    std::vector<std::shared_ptr<const HostStorageGuestMount>> pins;
+    auto& all = All();
+    std::lock_guard lock(all.mutex);
+    pins.reserve(all.guests.size());
+    for (const auto& weak : all.guests) {
+      auto guest = weak.lock();
+      if (!guest) { continue; }
+      pins.push_back(guest);
+      if (guest->state_->unknown ||
+          std::ranges::any_of(guest->state_->locations, [&](const auto& current) {
+            return Overlaps(physical, current);
+          })) {
+        return false;
+      }
+    }
+    return true;
+  }
   static std::error_code PrivateContents(const HostStorageRoot& root,
       const FileHandleInfo* guest = nullptr, bool initial = false) {
+    if (root.state_->media_copy_private) { return MediaCopyContents(root, guest); }
     if (root.state_->bootstrap_private) { return BootstrapContents(root, guest); }
     return Contents(root, guest, initial,
                     (root.is_recovery_private() || root.is_profile_intent_private() || root.is_content_mutation_private())
@@ -2346,8 +2520,9 @@ class HostStorageProtection {
   }
 #if !XE_PLATFORM_WIN32
   static std::error_code PrivateAlias(int directory, const MountIdentity& mount,
-      const FileHandleInfo& guest, size_t& remaining, unsigned depth) {
-    if (depth > 2) { return Error(std::errc::value_too_large); }
+      const FileHandleInfo& guest, size_t& remaining, unsigned depth,
+      unsigned maximum_depth = 2) {
+    if (depth > maximum_depth) { return Error(std::errc::value_too_large); }
     Fd scan(openat(directory, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     if (scan.value < 0) { return NativeError(); }
     DIR* stream = fdopendir(scan.value);
@@ -2377,7 +2552,8 @@ class HostStorageProtection {
         if (fstat(child.value, &actual) || !SameNode(actual, node)) {
           error = Error(std::errc::state_not_recoverable); break;
         }
-        error = PrivateAlias(child.value, mount, guest, remaining, depth + 1);
+        error = PrivateAlias(child.value, mount, guest, remaining,
+                             depth + 1, maximum_depth);
         if (error) { break; }
       } else if (!S_ISREG(node.st_mode)) {
         error = Error(std::errc::permission_denied); break;
@@ -2521,9 +2697,9 @@ class HostStorageProtection {
                                                   unsigned purpose = 0,
                                                   std::shared_ptr<BootstrapProtectionGroup> media_transfer = {}) {
     const bool recovery = purpose == 1, intents = purpose == 2, content = purpose == 3;
-    const bool bootstrap = purpose == 4;
+    const bool bootstrap = purpose == 4, media_copy = purpose == 5;
     const bool media = bool(media_transfer);
-    if (media && purpose != 0) { error = Error(std::errc::permission_denied); return {}; }
+    if (media && purpose != 0 && !media_copy) { error = Error(std::errc::permission_denied); return {}; }
     const auto bootstrap_owner = root.state_->bootstrap_owner.lock();
     if (bootstrap && !bootstrap_owner) { error = Error(std::errc::permission_denied); return {}; }
     auto view = root.Subroot({}, false, error);
@@ -2544,7 +2720,8 @@ class HostStorageProtection {
     if (error) {
       return {};
     }
-    error = bootstrap ? BootstrapContents(root) :
+    error = media_copy ? MediaCopyContents(root) :
+        bootstrap ? BootstrapContents(root) :
         Contents(root, nullptr, true, (recovery || intents || content) ? 8192 : 64,
                  recovery, intents, content);
     if (error) {
@@ -2599,12 +2776,16 @@ class HostStorageProtection {
               existing->is_recovery_private() != recovery ||
               existing->is_profile_intent_private() != intents ||
               existing->is_content_mutation_private() != content ||
+              existing->state_->media_copy_private != media_copy ||
               (!root.read_only() && existing->read_only()))) {
             error = Error(std::errc::permission_denied);
             return {};
           }
           if (!refining_bootstrap) {
             lock.unlock();
+            if (media_copy) {
+              return std::const_pointer_cast<HostStorageRoot>(existing);
+            }
             auto reused=existing->Subroot({}, root.read_only(), error);
             if (!reused || !refined_bootstrap) { return reused; }
             lock.lock();
@@ -2651,7 +2832,9 @@ class HostStorageProtection {
       }
     }
     view->state_->private_location = std::move(pinned_location);
-    view->state_->flat_private = !recovery && !intents && !content && !bootstrap;
+    view->state_->flat_private = !recovery && !intents && !content &&
+                                 !bootstrap && !media_copy;
+    view->state_->media_copy_private = media_copy;
     view->state_->bootstrap_private = bootstrap;
     view->state_->bootstrap_owner = root.state_->bootstrap_owner;
     view->state_->bootstrap_group = root.state_->bootstrap_group;
@@ -2677,7 +2860,8 @@ class HostStorageProtection {
       std::shared_ptr<BootstrapProtectionGroup> bootstrap_transfer = {},
       const HostStorageRoot* bootstrap_source = nullptr,
       HostStorageFailureObservation* diagnostic = nullptr,
-      HostStoragePreparationWait* preparation = nullptr) {
+      HostStoragePreparationWait* preparation = nullptr,
+      bool selected_media_read_only = false) {
     error.clear();
     HostStorageFailureScope observation{diagnostic,error,4};
     const auto transferred = [&](const auto& root) {
@@ -2699,6 +2883,7 @@ class HostStorageProtection {
       std::vector<std::shared_ptr<const HostStorageRoot>> roots;
     };
     std::vector<PrivateScan> private_scans;
+    std::shared_ptr<const HostStorageRoot> media_guest_source;
     for (const auto& backing :
          backings.value_or(std::vector<GuestHostBacking>{})) {
       if (preparation) {
@@ -2743,6 +2928,36 @@ class HostStorageProtection {
       ProtectionLocation location;
       observation.At(6);
       error = Location(*root, backing.subtree, location);
+      if (backing.source && backing.source->state_->media_guest_owner) {
+        const auto& source = *backing.source;
+        const auto& owner = source.state_->media_guest_owner;
+        if (error || !selected_media_read_only || !backing.subtree ||
+            backing.opened_file || backing.projection || backings->size() != 1 ||
+            !source.read_only() || backing.path != source.path() ||
+            existing != source.path() || (error = source.Validate())) {
+          if (!error) { error = Error(std::errc::permission_denied); }
+          observation.Capture(__LINE__);
+          return {};
+        }
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+        if (root->state_->device != source.state_->device ||
+            root->state_->inode != source.state_->inode ||
+            root->state_->mount.id != source.state_->mount.id ||
+            !owner->state_->media_copy_private ||
+            !owner->state_->private_location ||
+            !ContainsLocation(*owner->state_->private_location, location)) {
+          error = Error(std::errc::permission_denied);
+          observation.Capture(__LINE__);
+          return {};
+        }
+#else
+        error = Error(std::errc::operation_not_supported);
+        observation.Capture(__LINE__);
+        return {};
+#endif
+        media_guest_source = backing.source;
+        state->media_guest_owner = owner;
+      }
       if (error && !protected_roots.empty()) {
         observation.Capture(__LINE__); return {};
       }
@@ -2916,6 +3131,13 @@ class HostStorageProtection {
         bootstrap_transfer->active_owner.lock() != bootstrap_source->state_->bootstrap_owner.lock())) {
       error = Error(std::errc::permission_denied); observation.Capture(__LINE__); return {};
     }
+    if (media_guest_source &&
+        (media_guest_source->retiring() ||
+         mount->state_->media_guest_owner->retiring())) {
+      error = Error(std::errc::no_such_device);
+      observation.Capture(__LINE__);
+      return {};
+    }
     // A prevalidated old observation may have waited for the exact format
     // admission transfer. Never register it after that generation retires.
     for (const auto& p:mount->state_->projections) {
@@ -2951,9 +3173,13 @@ class HostStorageProtection {
         }
       }
     }
+    bool registered_media_owner = false;
     for (const auto& w : all.private_roots) {
       if (auto private_root = w.lock()) {
         if (transferred(private_root)) { continue; }
+        const bool exact_media_owner =
+            private_root == mount->state_->media_guest_owner;
+        registered_media_owner |= exact_media_owner;
         if (mount->state_->unknown) {
           error = Error(std::errc::operation_not_supported);
           observation.Capture(__LINE__); return {};
@@ -2966,7 +3192,8 @@ class HostStorageProtection {
         const auto& location = *private_root->state_->private_location;
         for (size_t i = 0; i != mount->state_->locations.size(); ++i) {
           const auto& guest = mount->state_->locations[i];
-          if (Overlaps(location, guest) && !Permits(*mount, i, location)) {
+          if (Overlaps(location, guest) && !exact_media_owner &&
+              !Permits(*mount, i, location)) {
             error = Error(std::errc::permission_denied);
             observation.Capture(__LINE__); return {};
           }
@@ -2989,6 +3216,11 @@ class HostStorageProtection {
           }
         }
       }
+    }
+    if (mount->state_->media_guest_owner && !registered_media_owner) {
+      error = Error(std::errc::no_such_device);
+      observation.Capture(__LINE__);
+      return {};
     }
     // All checks/allocation precede this exact private->guest metadata transfer.
     all.guests.reserve(all.guests.size() + 1);
@@ -3032,7 +3264,8 @@ bool HostStorageRoot::is_recovery_private() const {
          (state_->parent && state_->parent->is_recovery_private());
 }
 bool HostStorageRoot::is_guest_private() const {
-  return state_->bootstrap_private || state_->flat_private || state_->content_mutation_private || state_->recovery_private ||
+  return state_->bootstrap_private || state_->flat_private ||
+         state_->media_copy_private || state_->content_mutation_private || state_->recovery_private ||
          state_->intent_private ||
          (state_->parent && state_->parent->is_guest_private());
 }
@@ -3043,8 +3276,46 @@ std::shared_ptr<const HostStorageGuestMount> HostStorageRoot::AdmitGuestMount(
     std::optional<std::vector<GuestHostBacking>> backings,
     std::error_code& error, HostStorageFailureObservation* diagnostic,
     HostStoragePreparationWait* preparation) {
-  return HostStorageProtection::Admit(std::move(backings), error, {}, nullptr, diagnostic, preparation);
+  return AdmitGuestMount(std::move(backings), error, diagnostic, preparation,
+                         false);
 }
+
+std::shared_ptr<const HostStorageGuestMount> HostStorageRoot::AdmitGuestMount(
+    std::optional<std::vector<GuestHostBacking>> backings,
+    std::error_code& error, HostStorageFailureObservation* diagnostic,
+    HostStoragePreparationWait* preparation, bool selected_media_read_only) {
+  return HostStorageProtection::Admit(std::move(backings), error, {}, nullptr,
+                                      diagnostic, preparation,
+                                      selected_media_read_only);
+}
+
+std::shared_ptr<HostStorageRoot> HostStorageRoot::CaptureManagedMediaGuestRoot(
+    const std::shared_ptr<HostStorageRoot>& exact_copy,
+    std::error_code& error) const {
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  if (global_critical_region::is_held_by_current_thread() ||
+      !state_->media_copy_private || !state_->private_location || !exact_copy ||
+      exact_copy->state_->dependency.get() != this ||
+      exact_copy->is_guest_private() || exact_copy->has_guest_projection() ||
+      !exact_copy->read_only() || exact_copy->path().parent_path() != path() ||
+      exact_copy->state_->space != state_->space ||
+      exact_copy->state_->device != state_->device ||
+      exact_copy->state_->mount.id != state_->mount.id) {
+    error = Error(std::errc::permission_denied);
+    return {};
+  }
+  auto view = exact_copy->Subroot({}, true, error);
+  if (view) {
+    view->state_->media_guest_owner = shared_from_this();
+    view->state_->format_eligible = false;
+  }
+  return view;
+#else
+  error = Error(std::errc::operation_not_supported);
+  return {};
+#endif
+}
+
 std::shared_ptr<HostStorageRoot> HostStorageRoot::GuestView(
     std::error_code& error) const {
   if (has_guest_projection() && !Projection()) {
@@ -3064,8 +3335,9 @@ std::shared_ptr<HostStorageRoot> HostStorageRoot::GuestView(
   if (!view) {
     return {};
   }
-  view->state_->guest_mount =
-      AdmitGuestMount(std::vector<GuestHostBacking>{GuestBacking()}, error);
+  view->state_->guest_mount = AdmitGuestMount(
+      std::vector<GuestHostBacking>{GuestBacking()}, error, nullptr, nullptr,
+      bool(state_->media_guest_owner));
   return view->state_->guest_mount ? view : nullptr;
 }
 
@@ -3131,7 +3403,12 @@ std::shared_ptr<HostStorageRoot> HostStorageRoot::CaptureGuestDirectory(
 }
 std::error_code HostStorageRoot::CheckGuestAccess(
     const std::filesystem::path& relative, bool structural) const {
-  if (!ContentNamespaceReady(relative, structural)) {
+  return CheckGuestAccessFor(relative, structural, nullptr);
+}
+std::error_code HostStorageRoot::CheckGuestAccessFor(
+    const std::filesystem::path& relative, bool structural,
+    FileHandleInfo* layout_directory) const {
+  if (!layout_directory && !ContentNamespaceReady(relative, structural)) {
     return Error(std::errc::device_or_resource_busy);
   }
   if (!Relative(relative, true)) { return Error(std::errc::invalid_argument); }
@@ -3180,6 +3457,12 @@ std::error_code HostStorageRoot::CheckGuestAccess(
     return errno == ENOENT ? std::error_code{} : NativeError();
   }
   if (S_ISLNK(info.st_mode)) { return Error(std::errc::permission_denied); }
+  if (layout_directory) {
+    *layout_directory = SnapshotInfo(info);
+    if (!ContentNamespaceReadyFor(relative, structural, layout_directory)) {
+      return Error(std::errc::device_or_resource_busy);
+    }
+  }
   if (p && S_ISDIR(info.st_mode)) {
     Fd actual(openat(parent.value, leaf.c_str(),
                      O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -4149,6 +4432,9 @@ std::shared_ptr<HostStorageRoot> HostStorageRoot::Subroot(
   }
   next->read_only = readonly || state_->read_only;
   next->format_eligible = relative.empty() ? state_->format_eligible : true;
+  if (relative.empty()) {
+    next->media_guest_owner = state_->media_guest_owner;
+  }
   next->space = state_->space;
   next->parent = shared_from_this();
   return std::shared_ptr<HostStorageRoot>(new HostStorageRoot(std::move(next)));
@@ -4444,6 +4730,19 @@ std::unique_ptr<FileHandle> HostStorageRoot::OpenFile(
   return OpenFileInternal(relative, access, error, create_exclusive, false,
                           false, false, nullptr, diagnostic);
 }
+std::unique_ptr<FileHandle> HostStorageRoot::OpenRetainedSnapshotReader(
+    const std::filesystem::path& relative, uint32_t access,
+    std::error_code& error) const {
+  constexpr uint32_t writes = FileAccess::kFileWriteData |
+      FileAccess::kFileAppendData | FileAccess::kGenericWrite |
+      FileAccess::kGenericAll | FileAccess::kFileWriteAttributes;
+  if (access & writes) {
+    error = Error(std::errc::permission_denied);
+    return {};
+  }
+  return OpenFileInternal(relative, access, error, false, false, false, false,
+                          nullptr, nullptr, nullptr, true);
+}
 std::unique_ptr<FileHandle> HostStorageRoot::ReserveOverwrite(
     const std::filesystem::path& relative, std::error_code& error) const {
   return OpenFileInternal(relative, FileAccess::kGenericAll, error, false,
@@ -4454,7 +4753,8 @@ std::unique_ptr<FileHandle> HostStorageRoot::OpenFileInternal(
     std::error_code& error, bool create_exclusive, bool overwrite,
     bool nonwaiting_admission, bool stage, bool* created,
     HostStorageFailureObservation* diagnostic,
-    HostStoragePreparationWait* preparation) const {
+    HostStoragePreparationWait* preparation,
+    bool retained_snapshot_reader) const {
   HostStorageFailureScope observation{diagnostic,error,2};
   if(diagnostic && !diagnostic->line){diagnostic->root=uint64_t(reinterpret_cast<uintptr_t>(this));
     diagnostic->space=uint64_t(reinterpret_cast<uintptr_t>(state_->space.get()));diagnostic->available|=24;}
@@ -4517,6 +4817,9 @@ std::unique_ptr<FileHandle> HostStorageRoot::OpenFileInternal(
   if (parent.value < 0) {
     observation.Capture(__LINE__); return {};
   }
+  if ((error = CheckAttachedCacheDirectory(relative.parent_path(), parent.value))) {
+    observation.Capture(__LINE__); return {};
+  }
   if (HostStorageProtection::Guest(*this)) {
     const auto projection = Projection();
     if (has_guest_projection() && !projection) { error = Error(std::errc::no_such_device); observation.Capture(__LINE__); return {}; }
@@ -4549,6 +4852,13 @@ std::unique_ptr<FileHandle> HostStorageRoot::OpenFileInternal(
   }
   if (create_exclusive) {
     flags |= O_CREAT | O_EXCL;
+#if defined(O_NOATIME)
+    // Verification reads on a newly owned snapshot stage are host work.
+    // Keep them from replacing the access time set by the guest.
+    if (stage && read && write) {
+      flags |= O_NOATIME;
+    }
+#endif
   }
   observation.At(2);
   if (!ContentNamespaceReady(relative)) {
@@ -4585,6 +4895,10 @@ std::unique_ptr<FileHandle> HostStorageRoot::OpenFileInternal(
   observation.At(5);
   const auto info = file->QueryInfo(error);
   if (!info) {
+    observation.Capture(__LINE__); return {};
+  }
+  if (retained_snapshot_reader && (!info->regular || info->links != 1)) {
+    error = Error(std::errc::state_not_recoverable);
     observation.Capture(__LINE__); return {};
   }
   if(diagnostic && !diagnostic->line && info){diagnostic->filesystem=info->filesystem_id;diagnostic->file=info->file_id;
@@ -4632,6 +4946,7 @@ std::unique_ptr<FileHandle> HostStorageRoot::OpenFileInternal(
   auto lease = guard->TrackOpen(state_->path / relative, *info,
                                  overwrite || stage, false, ContentPermit());
   lease->identity_pin = std::move(identity_pin);
+  lease->retained_snapshot_reader = retained_snapshot_reader;
   return std::make_unique<PolicyFileHandle>(shared_from_this(), std::move(file),
                                             append, access, std::move(lease));
 #endif
@@ -4809,9 +5124,17 @@ std::error_code HostStorageRoot::ResetDirectory(
 #endif
 }
 
+#if !XE_PLATFORM_WIN32
+namespace {
+std::error_code SnapshotLeaf(int parent, std::string_view requested,
+                             std::string& actual, bool& exists);
+}  // namespace
+#endif
+
 std::error_code HostStorageRoot::Rename(
     const std::filesystem::path& from, const std::filesystem::path& to,
-    bool replace, std::shared_ptr<const HostStorageFileLease> permitted) const {
+    bool replace, std::shared_ptr<const HostStorageFileLease> permitted,
+    bool* mutation_entered, RenameDestinationPolicy destination_policy) const {
   if (HostStorageProtection::Guest(*this)) {
     if (auto denied = CheckGuestAccess(from, true)) { return denied; }
     if (auto denied = CheckGuestAccess(to, true)) { return denied; }
@@ -4863,19 +5186,40 @@ std::error_code HostStorageRoot::Rename(
                        info.st_ino, permitted)) {
     return Error(std::errc::device_or_resource_busy);
   }
-  if (!fstatat(b.value, second.c_str(), &info, AT_SYMLINK_NOFOLLOW)) {
-    if (!replace) {
-      return Error(std::errc::file_exists);
-    }
-    if (guard->Conflicts(state_->path / to, S_ISDIR(info.st_mode), info.st_dev,
-                         info.st_ino)) {
-      return Error(std::errc::device_or_resource_busy);
-    }
-  } else if (errno != ENOENT) {
+  const bool destination_exists =
+      fstatat(b.value, second.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0;
+  if (!destination_exists && errno != ENOENT) {
     return NativeError();
   }
-  if (renameat(a.value, first.c_str(), b.value, second.c_str())) {
-    return NativeError();
+  if (destination_exists && !replace) {
+    return Error(std::errc::file_exists);
+  }
+  if (destination_policy == RenameDestinationPolicy::kGuestAsciiFolded) {
+    // The guest namespace folds ASCII. Inspect the actual destination
+    // directory under this guard. Replacement of an alternate spelling needs
+    // a coordinated host and Entry rebase, so leave that destination intact.
+    std::string physical_name;
+    bool folded_exists = false;
+    error = SnapshotLeaf(b.value, second, physical_name, folded_exists);
+    if (error) { return error; }
+    if (folded_exists && (!destination_exists || physical_name != second)) {
+      return Error(std::errc::file_exists);
+    }
+  }
+  if (destination_exists &&
+      guard->Conflicts(state_->path / to, S_ISDIR(info.st_mode), info.st_dev,
+                       info.st_ino)) {
+    return Error(std::errc::device_or_resource_busy);
+  }
+  if (!replace) {
+    error = RenameAtNoReplace(a.value, first.c_str(), b.value, second.c_str(),
+                             mutation_entered);
+    if (error) { return error; }
+  } else {
+    if (mutation_entered) { *mutation_entered = true; }
+    if (renameat(a.value, first.c_str(), b.value, second.c_str())) {
+      return NativeError();
+    }
   }
   guard->Moved(permitted, state_->path / to);
   return {};
@@ -5027,6 +5371,7 @@ std::shared_ptr<const HostStorageSnapshotToken> HostStorageRoot::CaptureSnapshot
   std::string leaf;
   auto parent = Parent(state_->directory, relative, leaf, error);
   if (parent.value < 0) { return {}; }
+  if ((error = CheckAttachedCacheDirectory(relative.parent_path(), parent.value))) return {};
   bool named_exists = false;
   if (ascii_folded_leaf) {
     std::string actual;
@@ -5095,6 +5440,12 @@ std::error_code HostStorageSnapshotStage::ResizeResult(size_t length) {
   std::lock_guard lock(mutex_);
   return sealed_ ? Error(std::errc::operation_not_permitted)
                  : file_->ResizeResult(length);
+}
+std::error_code HostStorageSnapshotStage::SetTimesResult(uint64_t access,uint64_t write) {
+  std::lock_guard lock(mutex_);
+  if(sealed_)return Error(std::errc::operation_not_permitted);
+  if(file_->SetTimes(0,access,write))return {};
+  const auto error=file_->LastError();return error?error:Error(std::errc::io_error);
 }
 std::optional<RetainedFileMetadata> HostStorageSnapshotStage::QueryMetadata(
     std::error_code& error) {
@@ -5258,18 +5609,74 @@ bool HostStorageRoot::IsPrivateSnapshotTarget(const std::filesystem::path& relat
   }
   return false;
 }
+bool HostStorageRoot::AllowsSnapshotDeletion(
+    const std::filesystem::path& relative) const {
+  if (!Relative(relative)) return false;
+  return !relative.has_parent_path() || IsAdmittedAvatarAsset(relative);
+}
+bool HostStorageRoot::IsAdmittedAvatarAsset(
+    const std::filesystem::path& relative) const {
+  const auto& permit = ContentPermit();
+  return state_->avatar_cache_namespace && permit &&
+      permit->active.load(std::memory_order_acquire) &&
+      AvatarAssetPath(relative, permit->path.lexically_relative(path()));
+}
+std::error_code HostStorageRoot::CheckAvatarAssetStageTarget(
+    const std::filesystem::path& relative, const HostStorageRoot& staging) const {
+  if (!IsAdmittedAvatarAsset(relative) || !staging.is_recovery_private()) {
+    return Error(std::errc::permission_denied);
+  }
+  std::error_code error;
+  auto guard = state_->space->Begin(path(), error, state_->directory_identity);
+  if (!guard || (error = CheckContentPreparationPeer(staging))) return error;
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  // The protected write no longer opens a sibling of the target. Preserve
+  // its early refusal of an already-substituted cache directory.
+  std::string leaf;
+  auto parent = Parent(state_->directory, relative, leaf, error);
+  return parent.value < 0 ? error : CheckAttachedCacheDirectory(relative.parent_path(), parent.value);
+#else
+  return Error(std::errc::operation_not_supported);
+#endif
+}
+std::error_code HostStorageRoot::CheckAttachedCacheDirectory(
+    const std::filesystem::path& relative, int descriptor) const {
+  if (!state_->avatar_cache_namespace) return {};
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  const auto& permit = ContentPermit();
+  if (relative != permit->namespace_entry) return {};
+  const auto directory = permit->namespace_tree.load(std::memory_order_acquire);
+  struct stat info;
+  if (fstat(descriptor, &info)) return NativeError();
+  if (!directory || !directory->MatchesNativeDirectory(info.st_dev, info.st_ino)) {
+    return Error(std::errc::state_not_recoverable);
+  }
+  return ConfinedMount(descriptor, state_->mount);
+#else
+  return Error(std::errc::operation_not_supported);
+#endif
+}
 HostStorageRoot::ReplaceResult HostStorageRoot::CompareAndPublishSnapshotInternal(
     const HostStorageSnapshotToken& expected, HostStorageSnapshotStage& stage,
     std::span<const uint8_t> intended,
     std::shared_ptr<const HostStorageSnapshotToken> recovery,
-    PrivateSnapshotPurpose purpose) const {
+    PrivateSnapshotPurpose purpose, const HostStorageSnapshotBatch* borrowed) const {
   if (purpose!=PrivateSnapshotPurpose::kOrdinary &&
       !IsPrivateSnapshotTarget(expected.relative(), purpose)) {
     return {Error(std::errc::permission_denied)};
   }
-  std::lock_guard stage_lock(stage.mutex_);
+  // A prepared stage is exclusively retained by its publisher. Even so, do
+  // not wait for a stage lock while borrowing a complete-source batch guard.
+  std::unique_lock stage_lock(stage.mutex_, std::defer_lock);
+  if (borrowed) {
+    if (!stage_lock.try_lock()) { return {Error(std::errc::device_or_resource_busy)}; }
+  } else { stage_lock.lock(); }
+  const bool avatar_asset = purpose == PrivateSnapshotPurpose::kOrdinary &&
+                            IsAdmittedAvatarAsset(expected.relative());
+  const bool protected_asset_stage = avatar_asset && stage.root_->is_recovery_private() &&
+      !stage.relative_.has_parent_path() && (!recovery || recovery->root() == stage.root_);
   if (stage.sealed_ || expected.root_.get() != this ||
-      stage.root_.get() != this ||
+      (avatar_asset ? !protected_asset_stage : stage.root_.get() != this) ||
       (expected.exists() && (!recovery || !recovery->exists() ||
        !recovery->root()->is_recovery_private() ||
        recovery->bytes().size() != expected.bytes().size() ||
@@ -5284,7 +5691,7 @@ HostStorageRoot::ReplaceResult HostStorageRoot::CompareAndPublishSnapshotInterna
   const auto& backup_root = recovery ? *recovery->root() : *this;
   return ReplaceFile(stage.relative_, expected.relative_, backup_root,
                      recovery ? recovery->relative() : std::filesystem::path{},
-                     false, &checked);
+                     false, &checked, borrowed);
 }
 // Only the managed identity producer can acquire this file authority. Its
 // marker is protected by an actual exclusive common lease and nonblocking
@@ -6581,8 +6988,7 @@ HostStorageRoot::CompareAndDeleteSnapshotInternal(
   }
   if ((is_guest_private() && purpose==PrivateSnapshotPurpose::kOrdinary) ||
       expected.root_.get() != this ||
-      !expected.exists() || !Relative(expected.relative_) ||
-      expected.relative_.has_parent_path() || !recovery ||
+      !expected.exists() || !AllowsSnapshotDeletion(expected.relative_) || !recovery ||
       !recovery->exists() || !recovery->root()->is_recovery_private() ||
       recovery->bytes().size() != expected.bytes().size() ||
       !std::equal(expected.bytes().begin(), expected.bytes().end(),
@@ -6620,6 +7026,9 @@ HostStorageRoot::CompareAndDeleteSnapshotInternal(
   if (parent.value < 0) {
     return {error};
   }
+  if ((error = CheckAttachedCacheDirectory(expected.relative_.parent_path(), parent.value))) {
+    return {error};
+  }
   if (expected.ascii_folded_leaf()) {
     std::string actual;
     bool exists = false;
@@ -6639,7 +7048,9 @@ HostStorageRoot::CompareAndDeleteSnapshotInternal(
   error = ConfinedMount(original.value, state_->mount);
   if (!error && guard->Conflicts(path() / expected.relative_, false,
                                  expected.info().filesystem_id,
-                                 expected.info().file_id, ContentPermit())) {
+                                 expected.info().file_id, ContentPermit(),
+                                 false, directory_identity(), expected.relative_,
+                                 purpose == PrivateSnapshotPurpose::kOrdinary)) {
     error = Error(std::errc::device_or_resource_busy);
   }
   if (!error) {
@@ -6727,6 +7138,9 @@ HostStorageRoot::ReplaceResult HostStorageRoot::RetrySnapshotDurability(
   std::string leaf;
   auto parent = Parent(state_->directory, token->relative(), leaf, error);
   if (parent.value < 0) { return failed(error); }
+  if ((error = CheckAttachedCacheDirectory(token->relative().parent_path(), parent.value))) {
+    return failed(error);
+  }
   if (token->ascii_folded_leaf()) {
     std::string actual;
     bool exists;
@@ -6737,7 +7151,9 @@ HostStorageRoot::ReplaceResult HostStorageRoot::RetrySnapshotDurability(
     if (error) { return failed(error); }
   }
   if (!token->exists()) {
-    if (guard->Conflicts(path() / token->relative(), false, 0, 0, ContentPermit())) {
+    if (guard->Conflicts(path() / token->relative(), false, 0, 0,
+                          ContentPermit(), false, directory_identity(),
+                          token->relative(), true)) {
       return failed(Error(std::errc::device_or_resource_busy));
     }
     struct stat named;
@@ -6754,7 +7170,9 @@ HostStorageRoot::ReplaceResult HostStorageRoot::RetrySnapshotDurability(
   if (file.value < 0) { return failed(NativeError()); }
   error = ConfinedMount(file.value, state_->mount);
   if (!error && guard->Conflicts(path() / token->relative(), false,
-                        token->info().filesystem_id, token->info().file_id, ContentPermit())) {
+                        token->info().filesystem_id, token->info().file_id,
+                        ContentPermit(), false, directory_identity(),
+                        token->relative(), true)) {
     error = Error(std::errc::device_or_resource_busy);
   }
   if (!error) { error = SnapshotMatches(file.value, *token); }
@@ -6942,6 +7360,23 @@ std::shared_ptr<const HostStorageIntentLease> HostStorageRoot::AcquireIntentLeas
   if (profile_target ? is_guest_private() : !is_profile_intent_private()) {
     error = Error(std::errc::permission_denied); return {};
   }
+  return AcquireNativeDirectoryLease(error);
+}
+
+std::shared_ptr<const HostStorageIntentLease>
+HostStorageRoot::AcquireMediaCatalogLease(std::error_code& error) const {
+  // Only MediaReferenceStore can invoke this path, using its actual Metadata
+  // capsule, not an independently opened directory of the same spelling.
+  if (path().filename() != ".xenia-media-v1" || !IsFlatSnapshotTarget() ||
+      global_critical_region::is_held_by_current_thread()) {
+    error = Error(std::errc::permission_denied);
+    return {};
+  }
+  return AcquireNativeDirectoryLease(error);
+}
+
+std::shared_ptr<const HostStorageIntentLease>
+HostStorageRoot::AcquireNativeDirectoryLease(std::error_code& error) const {
 #if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
   if (!state_->space->NativeAuthorityFor(state_->device)) {
     error = Error(std::errc::operation_not_supported); return {};
@@ -7003,16 +7438,19 @@ std::vector<std::filesystem::path> HostStorageRoot::ListIntentFiles(
 }
 std::shared_ptr<HostStorageRoot> HostStorageRoot::ReserveSnapshotFile(
     std::shared_ptr<const HostStorageSnapshotToken> expected,
-    std::error_code& error) const {
+    std::error_code& error, SnapshotLayoutVisibility visibility) const {
   error.clear();
   if (!expected || expected->root().get() != this ||
       expected->relative().has_parent_path() || expected->relative().empty()) {
     error = Error(std::errc::invalid_argument);
     return {};
   }
+  const auto observe = visibility == SnapshotLayoutVisibility::kCommittedMetadata &&
+      expected->exists() && expected->info().regular;
   auto reserved = ReserveContentNamespace(expected->relative(),
       expected->exists() ? std::optional<FileHandleInfo>(expected->info())
-                         : std::nullopt, false, error, expected->ascii_folded_leaf());
+                         : std::nullopt, false, error, expected->ascii_folded_leaf(),
+      observe, true);
   if (!reserved) { return {}; }
   auto current = reserved->CaptureSnapshot(expected->relative(),
       expected->bytes().size(), error, expected->ascii_folded_leaf());
@@ -7062,6 +7500,9 @@ HostStorageDurableObservation HostStorageRoot::ObserveIntentSnapshot(
   std::string leaf;
   auto parent = Parent(state_->directory, token.relative(), leaf, error);
   if (parent.value < 0) { return {error}; }
+  if ((error = CheckAttachedCacheDirectory(token.relative().parent_path(), parent.value))) {
+    return {error};
+  }
   if (token.ascii_folded_leaf()) {
     std::string actual; bool exists;
     error = SnapshotLeaf(parent.value, leaf, actual, exists);
@@ -7071,7 +7512,9 @@ HostStorageDurableObservation HostStorageRoot::ObserveIntentSnapshot(
     if (error) { return {error}; }
   }
   if (!token.exists()) {
-    if (guard->Conflicts(path() / token.relative(), false, 0, 0, ContentPermit())) {
+    if (guard->Conflicts(path() / token.relative(), false, 0, 0,
+                          ContentPermit(), false, directory_identity(),
+                          token.relative(), true)) {
       return {Error(std::errc::device_or_resource_busy)};
     }
     struct stat named;
@@ -7089,7 +7532,8 @@ HostStorageDurableObservation HostStorageRoot::ObserveIntentSnapshot(
   if (file.value < 0) { return {NativeError()}; }
   error = ConfinedMount(file.value, state_->mount);
   if (!error && guard->Conflicts(path() / token.relative(), false,
-          token.info().filesystem_id, token.info().file_id, ContentPermit())) {
+          token.info().filesystem_id, token.info().file_id, ContentPermit(),
+          false, directory_identity(), token.relative(), true)) {
     error = Error(std::errc::device_or_resource_busy);
   }
   if (!error) { error = SnapshotMatches(file.value, token); }
@@ -7189,6 +7633,9 @@ std::unique_ptr<HostStorageSnapshotBatch> HostStorageRoot::ValidateJoinedSnapsho
     std::string leaf;
     auto parent = Parent(root.state_->directory, token->relative(), leaf, error);
     if (parent.value < 0) { return {}; }
+    if ((error = root.CheckAttachedCacheDirectory(token->relative().parent_path(), parent.value))) {
+      return {};
+    }
     if (token->ascii_folded_leaf()) {
       std::string actual; bool exists = false;
       error = SnapshotLeaf(parent.value, leaf, actual, exists);
@@ -7199,7 +7646,9 @@ std::unique_ptr<HostStorageSnapshotBatch> HostStorageRoot::ValidateJoinedSnapsho
     }
     struct stat named;
     if (!token->exists()) {
-      if (guard->Conflicts(root.path() / token->relative(), false, 0, 0, root.ContentPermit())) {
+      if (guard->Conflicts(root.path() / token->relative(), false, 0, 0,
+                            root.ContentPermit(), false, root.directory_identity(),
+                            token->relative(), true)) {
         error = Error(std::errc::device_or_resource_busy);
         return {};
       }
@@ -7214,7 +7663,8 @@ std::unique_ptr<HostStorageSnapshotBatch> HostStorageRoot::ValidateJoinedSnapsho
     if (file.value < 0) { error = NativeError(); return {}; }
     error = ConfinedMount(file.value, root.state_->mount);
     if (!error && guard->Conflicts(root.path() / token->relative(), false,
-            token->info().filesystem_id, token->info().file_id, root.ContentPermit())) {
+            token->info().filesystem_id, token->info().file_id, root.ContentPermit(),
+            false, root.directory_identity(), token->relative(), true)) {
       error = Error(std::errc::device_or_resource_busy);
     }
     if (!error) { error = SnapshotMatches(file.value, *token); }
@@ -7302,9 +7752,12 @@ std::error_code HostStorageRoot::CheckContentPathCase(
 HostStorageRoot::ReplaceResult HostStorageRoot::ReplaceFile(
     const std::filesystem::path& staged, const std::filesystem::path& target,
     const HostStorageRoot& backup_root, const std::filesystem::path& backup,
-    bool reuse_original, const SnapshotReplacement* checked) const {
+    bool reuse_original, const SnapshotReplacement* checked,
+    const HostStorageSnapshotBatch* borrowed) const {
+  const auto& stage_root = checked ? *checked->stage.root_ : *this;
+  const bool protected_stage = &stage_root != this;
   if (HostStorageProtection::Guest(*this)) {
-    auto error = CheckGuestAccess(staged);
+    auto error = protected_stage ? std::error_code{} : CheckGuestAccess(staged);
     if (!error) { error = CheckGuestAccess(target); }
     if (error) { return {error}; }
   }
@@ -7315,8 +7768,8 @@ HostStorageRoot::ReplaceResult HostStorageRoot::ReplaceFile(
     return {Error(std::errc::permission_denied)};
   }
   if (!Relative(staged) || !Relative(target) ||
-      staged.parent_path() != target.parent_path() ||
-      (!backup.empty() && !Relative(backup)) || staged == target ||
+      (!protected_stage && (staged.parent_path() != target.parent_path() || staged == target)) ||
+      (!backup.empty() && !Relative(backup)) ||
       (&backup_root == this && (backup == target || backup == staged))) {
     return {Error(std::errc::invalid_argument), false};
   }
@@ -7331,10 +7784,29 @@ HostStorageRoot::ReplaceResult HostStorageRoot::ReplaceFile(
   }
 #endif
   std::error_code error;
-  auto guard = Mutation(error);
-  if (!guard) {
-    return {error, false};
+  std::unique_ptr<HostStorageSpace::MutationGuard> owned_guard;
+  HostStorageSpace::MutationGuard* guard = nullptr;
+  if (borrowed) {
+    // A batch is minted only by the actual filesystem owner. Sharing a path
+    // or caller-filled receipt is insufficient. Keep its native guard alive
+    // through all existing CAS/conflict checks and the real rename/barrier.
+    if (!borrowed->guard_ || !borrowed->guard_->IsOwnedByCurrentThread() ||
+        !borrowed->root_ || borrowed->root_->state_->space != state_->space) {
+      return {Error(std::errc::permission_denied)};
+    }
+    error = Validate();
+    if (!error && state_->read_only) { error = Error(std::errc::read_only_file_system); }
+    if (!error && is_guest_private()) {
+      error = HostStorageProtection::PrivateContents(*this, nullptr, true);
+    }
+    if (error) { return {error}; }
+    guard = borrowed->guard_.get();
+  } else {
+    owned_guard = Mutation(error);
+    if (!owned_guard) { return {error, false}; }
+    guard = owned_guard.get();
   }
+  if (protected_stage && (error = CheckContentPreparationPeer(stage_root))) return {error};
   if (!ContentNamespaceReady(target)) {
     return {Error(std::errc::device_or_resource_busy)};
   }
@@ -7365,11 +7837,20 @@ HostStorageRoot::ReplaceResult HostStorageRoot::ReplaceFile(
     return {Error(std::errc::cross_device_link), false};
   }
   std::string source;
-  auto parent = Parent(state_->directory, staged, source, error);
-  if (parent.value < 0) {
+  auto source_parent = Parent(stage_root.state_->directory, staged, source, error);
+  if (source_parent.value < 0) {
     return {error, false};
   }
-  const auto destination = target.filename().string();
+  auto destination = target.filename().string();
+  Fd target_parent;
+  if (protected_stage) {
+    target_parent = Parent(state_->directory, target, destination, error);
+    if (target_parent.value < 0) return {error};
+  }
+  const int parent = protected_stage ? target_parent.value : source_parent.value;
+  if ((error = CheckAttachedCacheDirectory(target.parent_path(), parent))) {
+    return {error, false};
+  }
   std::string saved;
   Fd backup_parent;
   if (!backup.empty()) {
@@ -7389,13 +7870,13 @@ HostStorageRoot::ReplaceResult HostStorageRoot::ReplaceFile(
     }
   }
   struct stat info;
-  if (fstatat(parent.value, source.c_str(), &info, AT_SYMLINK_NOFOLLOW)) {
+  if (fstatat(source_parent.value, source.c_str(), &info, AT_SYMLINK_NOFOLLOW)) {
     return {NativeError(), false};
   }
   if (!S_ISREG(info.st_mode) || info.st_nlink != 1) {
     return {Error(std::errc::permission_denied), false};
   }
-  auto source_pin = PinAt(parent.value, source.c_str());
+  auto source_pin = PinAt(source_parent.value, source.c_str());
   if (source_pin.value < 0) {
     return {NativeError(), false};
   }
@@ -7414,12 +7895,15 @@ HostStorageRoot::ReplaceResult HostStorageRoot::ReplaceFile(
   // noexcept, so a successful rename cannot lose its receipt to allocation.
   std::filesystem::path published_path = (path() / target).lexically_normal();
   const auto target_namespace = ExactNamespace(ContentPermit(), published_path);
-  if (guard->Conflicts(state_->path / staged, false, info.st_dev,
-                       info.st_ino, stage_lease)) {
+  // A borrowed batch may be rooted in the package's member directory.
+  // Compare the source using its actual retained root under the same guard.
+  if (guard->Conflicts(stage_root.path() / staged, false, info.st_dev,
+                       info.st_ino, stage_lease, false,
+                       stage_root.directory_identity(), staged)) {
     return {Error(std::errc::device_or_resource_busy), false};
   }
   Fd input(
-      openat(parent.value, source.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC));
+      openat(source_parent.value, source.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC));
   if (input.value < 0) { return {NativeError(), false}; }
   if (checked) {
     struct stat owned;
@@ -7449,21 +7933,21 @@ HostStorageRoot::ReplaceResult HostStorageRoot::ReplaceFile(
   if (checked && checked->expected.ascii_folded_leaf()) {
     std::string actual;
     bool exists;
-    error = SnapshotLeaf(parent.value, destination, actual, exists);
+    error = SnapshotLeaf(parent, destination, actual, exists);
     if (!error && (exists != checked->expected.exists() ||
                    (exists && actual != destination))) {
       error = Error(std::errc::state_not_recoverable);
     }
     if (error) { return {error}; }
   }
-  if (!fstatat(parent.value, destination.c_str(), &info, AT_SYMLINK_NOFOLLOW)) {
+  if (!fstatat(parent, destination.c_str(), &info, AT_SYMLINK_NOFOLLOW)) {
     if (checked && !checked->expected.exists()) {
       return {Error(std::errc::state_not_recoverable)};
     }
     if (!S_ISREG(info.st_mode) || backup.empty()) {
       return {Error(std::errc::permission_denied), false};
     }
-    auto target_pin = PinAt(parent.value, destination.c_str());
+    auto target_pin = PinAt(parent, destination.c_str());
     if (target_pin.value < 0) {
       return {NativeError(), false};
     }
@@ -7472,11 +7956,13 @@ HostStorageRoot::ReplaceResult HostStorageRoot::ReplaceFile(
       return {error, false};
     }
     if (guard->Conflicts(state_->path / target, false, info.st_dev,
-                         info.st_ino, ContentPermit())) {
+                         info.st_ino, ContentPermit(), false,
+                         state_->directory_identity, target,
+                         checked && checked->purpose == PrivateSnapshotPurpose::kOrdinary)) {
       return {Error(std::errc::device_or_resource_busy), false};
     }
     if (checked) {
-      Fd original(openat(parent.value, destination.c_str(),
+      Fd original(openat(parent, destination.c_str(),
                          O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
       if (original.value < 0) { return {NativeError()}; }
       error = SnapshotMatches(original.value, checked->expected);
@@ -7512,7 +7998,7 @@ HostStorageRoot::ReplaceResult HostStorageRoot::ReplaceFile(
         if (errno != ENOENT || info.st_nlink != 1) {
           return {Error(std::errc::permission_denied), false};
         }
-        if (linkat(parent.value, destination.c_str(), backup_parent.value,
+        if (linkat(parent, destination.c_str(), backup_parent.value,
                    saved.c_str(), 0)) {
           return {NativeError(), false};
         }
@@ -7527,8 +8013,23 @@ HostStorageRoot::ReplaceResult HostStorageRoot::ReplaceFile(
   } else if (checked && checked->expected.exists()) {
     return {Error(std::errc::state_not_recoverable)};
   }
-  if (renameat(parent.value, source.c_str(), parent.value,
-               destination.c_str())) {
+  int renamed = 0;
+  if (protected_stage && !checked->expected.exists()) {
+    // A new asset has no replace right, even if an external writer fills
+    // its slot after preflight and before this syscall.
+#if XE_PLATFORM_LINUX && defined(SYS_renameat2)
+    renamed = int(syscall(SYS_renameat2, source_parent.value, source.c_str(),
+                          parent, destination.c_str(), 1u));
+#elif XE_PLATFORM_MAC && defined(RENAME_EXCL)
+    renamed = renameatx_np(source_parent.value, source.c_str(), parent,
+                           destination.c_str(), RENAME_EXCL);
+#else
+    return {Error(std::errc::operation_not_supported)};
+#endif
+  } else {
+    renamed = renameat(source_parent.value, source.c_str(), parent, destination.c_str());
+  }
+  if (renamed) {
     return {NativeError(), false, backup_created};
   }
   if (target_namespace) {
@@ -7545,7 +8046,8 @@ HostStorageRoot::ReplaceResult HostStorageRoot::ReplaceFile(
     // Same Mutation guard owns the common lease table; no escaping callback.
     stage_lease->path = std::move(published_path);
   }
-  error = SyncStorage(parent.value) ? NativeError() : std::error_code{};
+  error = SyncStorage(parent) ? NativeError() : std::error_code{};
+  if (protected_stage && SyncStorage(source_parent.value) && !error) error = NativeError();
   return {error, true, backup_created, !error,
           checked ? checked->current : nullptr};
 #endif
@@ -7571,8 +8073,9 @@ std::error_code HostStorageRoot::FlushDirectory(
   }
   Fd directory(openat(parent.value, leaf.c_str(),
                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-  return directory.value < 0 || SyncStorage(directory.value) ? NativeError()
-                                                       : std::error_code{};
+  if (directory.value < 0) return NativeError();
+  if ((error = CheckAttachedCacheDirectory(relative, directory.value))) return error;
+  return SyncStorage(directory.value) ? NativeError() : std::error_code{};
 #endif
 }
 std::error_code HostStorageRoot::FlushTree(
@@ -7749,6 +8252,19 @@ std::error_code HostStorageRoot::ValidateExternalContentHeaderWithSnapshotGuard(
   if (!error) { error = batch.root_->Validate(); }
   if (!error) { error = state_->parent->Validate(); }
   if (error) { return error; }
+  return ValidateContentHeaderTokenWithBorrowedGuard(*batch.guard_,token);
+#endif
+}
+
+std::error_code HostStorageRoot::ValidateContentHeaderTokenWithBorrowedGuard(
+    HostStorageSpace::MutationGuard& guard,const HostStorageSnapshotToken& token) const {
+  // Both closed callers already proved exact source/space and Header role.
+  if(global_critical_region::is_held_by_current_thread() || !guard.IsOwnedByCurrentThread() ||
+      token.root().get()!=this || !token.ascii_folded_leaf()) {
+    return Error(std::errc::operation_not_permitted);
+  }
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  std::error_code error;
   std::string leaf;
   auto parent = Parent(state_->directory, token.relative(), leaf, error);
   if (parent.value < 0) { return error; }
@@ -7762,7 +8278,7 @@ std::error_code HostStorageRoot::ValidateExternalContentHeaderWithSnapshotGuard(
   // metadata directory. Keep this retained root's exact coordinate; inferring
   // it from the batch would turn a disjoint ".." path into an unknown conflict.
   if (!exists) {
-    if (batch.guard_->Conflicts(path() / token.relative(), false, 0, 0,
+    if (guard.Conflicts(path() / token.relative(), false, 0, 0,
                                 ContentPermit(), false,
                                 state_->directory_identity, token.relative())) {
       return Error(std::errc::device_or_resource_busy);
@@ -7776,7 +8292,7 @@ std::error_code HostStorageRoot::ValidateExternalContentHeaderWithSnapshotGuard(
                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
   if (file.value < 0) { return NativeError(); }
   error = ConfinedMount(file.value, state_->mount);
-  if (!error && batch.guard_->Conflicts(path() / token.relative(), false,
+  if (!error && guard.Conflicts(path() / token.relative(), false,
       token.info().filesystem_id, token.info().file_id, ContentPermit(), false,
       state_->directory_identity, token.relative())) {
     error = Error(std::errc::device_or_resource_busy);
@@ -7787,6 +8303,8 @@ std::error_code HostStorageRoot::ValidateExternalContentHeaderWithSnapshotGuard(
   if (fstat(file.value, &observed)) { return NativeError(); }
   return SameSnapshotInfo(SnapshotInfo(observed), token.info())
       ? std::error_code{} : Error(std::errc::state_not_recoverable);
+#else
+  return Error(std::errc::operation_not_supported);
 #endif
 }
 
@@ -7796,12 +8314,15 @@ HostStorageRoot::WriteNewProfileDoneWithSnapshotGuard(
     std::span<const uint8_t> bytes) const {
   constexpr std::array<uint8_t, 8> magic04{'X','P','G','D','D','0','4','\n'};
   constexpr std::array<uint8_t, 8> magic05{'X','P','G','D','D','0','5','\n'};
-  // The typed PIS independently validates04/05 roles and joins the actual
-  // external Header under this SAME guard before calling. Do not broaden to
-  // arbitrary versions or change historical04 bytes/03's separate producer.
+  constexpr std::array<uint8_t, 8> magic06{'X','P','G','D','D','0','6','\n'};
+  constexpr std::array<uint8_t, 8> magic07{'X','P','G','D','D','0','7','\n'};
+  // The typed journal validates these roles and joins any external Header
+  // under this same guard before calling. Version 03 has a separate producer.
   if (bytes.size() != 56 ||
       (!std::equal(magic04.begin(), magic04.end(), bytes.begin()) &&
-       !std::equal(magic05.begin(), magic05.end(), bytes.begin()))) {
+       !std::equal(magic05.begin(), magic05.end(), bytes.begin()) &&
+       !std::equal(magic06.begin(), magic06.end(), bytes.begin()) &&
+       !(batch.whole_snapshot_ && std::equal(magic07.begin(), magic07.end(), bytes.begin())))) {
     return {Error(std::errc::invalid_argument)};
   }
   return WriteNewProfileRecordWithSnapshotGuard(batch, relative, bytes, true);
@@ -8092,7 +8613,7 @@ bool HostStorageSpace::ContentNamespaceReserved(
     const std::filesystem::path& path, bool structural,
     const std::shared_ptr<const HostStorageFileLease>& permitted,
     const std::shared_ptr<const HostStorageDirectoryIdentity>& root_identity,
-    const std::filesystem::path& relative) const {
+    const std::filesystem::path& relative, const FileHandleInfo* layout_directory) const {
   const auto normalized = path.lexically_normal();
   std::vector<std::weak_ptr<const HostStorageFileLease>> namespaces;
   {
@@ -8105,9 +8626,18 @@ bool HostStorageSpace::ContentNamespaceReserved(
     const auto lease = weak.lock();
     if (!lease || Permitted(lease, permitted) ||
         !lease->active.load(std::memory_order_acquire)) { continue; }
-    if (NamespaceConflict(*lease,root_identity,relative,structural) ||
+    // The owning directory's census pins only committed metadata while
+    // holding the filesystem guard. Ignore only its descendant lifetime
+    // fence. Equal or covering reservations still exclude the observer.
+    const bool observe_owner = layout_directory && layout_directory->directory &&
+        lease->observe_committed_layout && root_identity && lease->namespace_origin &&
+        lease->namespace_origin->MatchesNativeDirectory(layout_directory->filesystem_id,
+                                                       layout_directory->file_id) &&
+        lease->namespace_origin->SameEntry({}, *root_identity, relative);
+    const bool check_descendants = structural && !observe_owner;
+    if (NamespaceConflict(*lease,root_identity,relative,check_descendants) ||
         normalized == lease->path || Below(lease->path, normalized) ||
-        (structural && Below(normalized, lease->path))) { return true; }
+        (check_descendants && Below(normalized, lease->path))) { return true; }
   }
   return false;
 }
@@ -8120,9 +8650,14 @@ HostStorageRoot::ContentPermit() const {
 }
 bool HostStorageRoot::ContentNamespaceReady(
     const std::filesystem::path& relative, bool structural) const {
+  return ContentNamespaceReadyFor(relative, structural, nullptr);
+}
+bool HostStorageRoot::ContentNamespaceReadyFor(
+    const std::filesystem::path& relative, bool structural,
+    const FileHandleInfo* layout_directory) const {
   return !state_->space->ContentNamespaceReserved(
       path() / relative, structural, ContentPermit(),
-      state_->directory_identity,relative);
+      state_->directory_identity, relative, layout_directory);
 }
 std::shared_ptr<HostStorageRoot> HostStorageRoot::ProtectContentMutations(
     std::error_code& error) const {
@@ -8341,17 +8876,19 @@ HostStorageRoot::ListContentStageDirectories(std::error_code& error) const {
   if (!stream) { error = NativeError(); return {}; }
   fd.Release();
   std::vector<std::pair<std::filesystem::path, uint64_t>> out;
+  size_t entries = 0;
   while (true) {
     errno = 0; const auto* row = readdir(stream);
     if (!row) { if (errno) { error = NativeError(); } break; }
     std::string_view leaf(row->d_name);
     if (leaf == "." || leaf == "..") { continue; }
+    const bool profile_cache = content_mutation_wire::IsAvatarCacheStageLeaf(leaf);
     const bool preserved = leaf.size() == 44 && leaf.starts_with("preserved-") &&
         (leaf.ends_with("-d") || leaf.ends_with("-h")) &&
         std::all_of(leaf.begin()+10,leaf.begin()+42,[](char c) {
           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
         });
-    if (out.size() == 8192 || (!preserved && (leaf.size() != 44 || !leaf.starts_with("package-") ||
+    if (++entries > 8192 || (!profile_cache && !preserved && (leaf.size() != 44 || !leaf.starts_with("package-") ||
         !leaf.ends_with(".tmp") || !std::all_of(leaf.begin()+8, leaf.begin()+40,
           [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })))) {
       error = Error(std::errc::state_not_recoverable); break;
@@ -8373,7 +8910,10 @@ HostStorageRoot::ListContentStageDirectories(std::error_code& error) const {
     if (!SameNode(info, pinned)) { error = Error(std::errc::state_not_recoverable); break; }
     error = ConfinedMount(actual.value, state_->mount);
     if (error) { break; }
-    out.emplace_back(std::filesystem::path(leaf), uint64_t(info.st_ino));
+    // Directory shape and native identity are checked above. The contents
+    // belong to the typed profile intent, including after a process restart.
+    // Package recovery has no authority to preserve or move this other role.
+    if (!profile_cache) out.emplace_back(std::filesystem::path(leaf), uint64_t(info.st_ino));
   }
   closedir(stream);
   return error ? std::vector<std::pair<std::filesystem::path,uint64_t>>{} : out;
@@ -8384,7 +8924,9 @@ HostStorageRoot::ListContentStageDirectories(std::error_code& error) const {
 std::shared_ptr<HostStorageRoot> HostStorageRoot::ReserveContentNamespace(
     const std::filesystem::path& relative,
     const std::optional<FileHandleInfo>& expected, bool subtree,
-    std::error_code& error, bool ascii_folded_leaf) const {
+    std::error_code& error, bool ascii_folded_leaf,
+    bool observe_committed_layout,
+    bool allow_retained_snapshot_readers) const {
   error.clear();
   if (!Relative(relative) || !ContentNamespaceReady(relative, subtree) ||
       is_guest_private() || read_only()) {
@@ -8436,7 +8978,8 @@ std::shared_ptr<HostStorageRoot> HostStorageRoot::ReserveContentNamespace(
     if (error) { return {}; }
   }
   if (guard->Conflicts(path() / relative, subtree, info.filesystem_id,
-                       info.file_id, ContentPermit())) {
+                       info.file_id, ContentPermit(), false, directory_identity(),
+                       relative, allow_retained_snapshot_readers)) {
     error = Error(std::errc::device_or_resource_busy); return {};
   }
   if (exists && info.directory && subtree) {
@@ -8448,7 +8991,8 @@ std::shared_ptr<HostStorageRoot> HostStorageRoot::ReserveContentNamespace(
     error=PreflightRemoval(parent.value,leaf,true,state_->device,state_->mount,
         inventory,&budget,HostStorageProtection::Guest(*this) ? this : nullptr);
     if (error) { return {}; }
-    if (RemovalLeaseConflict(*guard,path()/relative,inventory,ContentPermit())) {
+    if (RemovalLeaseConflict(*guard, path() / relative, inventory, ContentPermit(),
+                             allow_retained_snapshot_readers)) {
       error=Error(std::errc::device_or_resource_busy); return {};
     }
   }
@@ -8473,7 +9017,7 @@ std::shared_ptr<HostStorageRoot> HostStorageRoot::ReserveContentNamespace(
   }
   auto permit = guard->TrackOpen(path()/relative,info,
       true,true,ContentPermit(),false,ascii_folded_leaf,std::move(coordinate),
-      relative.filename(),std::move(tree));
+      relative.filename(), std::move(tree), observe_committed_layout);
   if (!permit) {
     error=Error(std::errc::state_not_recoverable); return {};
   }
@@ -8573,8 +9117,11 @@ HostStorageRoot::RecoverContentSnapshotStage(
       shared_from_this(), relative, std::move(file)));
 }
 HostStorageDurableObservation HostStorageRoot::ObserveContentDirectory(
-    const std::filesystem::path& relative, uint64_t directory) const {
-  if (!directory || !Relative(relative)) {
+    const std::filesystem::path& relative, uint64_t directory,
+    bool require_empty) const {
+  if (!directory || !Relative(relative) ||
+      (!require_empty && (!state_->avatar_cache_namespace ||
+                          relative != ContentPermit()->namespace_entry))) {
     return {Error(std::errc::invalid_argument)};
   }
   std::error_code error;
@@ -8591,9 +9138,9 @@ HostStorageDurableObservation HostStorageRoot::ObserveContentDirectory(
     return {Error(std::errc::state_not_recoverable)};
   }
   error = ConfinedMount(fd.value, state_->mount);
-  Fd scan(openat(fd.value, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-  if (!error && scan.value < 0) { error = NativeError(); }
-  if (!error) {
+  if (!error && require_empty) {
+    Fd scan(openat(fd.value, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (scan.value < 0) return {NativeError()};
     DIR* stream = fdopendir(scan.value);
     if (!stream) { error = NativeError(); }
     else {
@@ -8782,11 +9329,15 @@ std::error_code HostStorageContentLayout::CheckCurrent() const {
 std::unique_ptr<HostStorageContentLayout>
 HostStorageRoot::CaptureContentLayout(const std::filesystem::path& relative,
                                       std::error_code& error) const {
-  return CaptureContentLayoutInternal(relative, false, error);
+  // An empty location refers to this retained root. Nonempty locations keep
+  // the same confined descendant census and pathname validation.
+  return CaptureContentLayoutInternal(relative, relative.empty(), error);
 }
 std::unique_ptr<HostStorageContentLayout>
-HostStorageRoot::CaptureContentLayoutInternal(const std::filesystem::path& relative,
-    bool exact_current_root, std::error_code& error) const {
+HostStorageRoot::CaptureContentLayoutInternal(
+    const std::filesystem::path &relative, bool exact_current_root,
+    std::error_code &error,
+    HostStorageSpace::MutationGuard *borrowed_guard) const {
   error.clear();
   if (xe::global_critical_region::is_held_by_current_thread() ||
       !(exact_current_root && relative.empty() ? Relative(relative, true) : Relative(relative)) ||
@@ -8794,15 +9345,24 @@ HostStorageRoot::CaptureContentLayoutInternal(const std::filesystem::path& relat
     error = Error(std::errc::operation_not_permitted); return {};
   }
   error = Validate();
-  if (!error) { error = CheckGuestAccess(relative, true); }
   if (error) { return {}; }
   // Metadata observation only. Unlike Mutation(), this does not reject a
   // read-only source or acquire a mutation permission. The same filesystem
   // guard excludes cooperating namespace effects during the complete census.
-  auto guard = state_->space->Begin(state_->path, error, state_->directory_identity);
-  if (!guard) { return {}; }
+  // A complete member snapshot borrows ONLY its already-issued batch guard
+  // from the same source/space. Ordinary metadata callers retain this original
+  // guard acquisition; no nested lock or second traversal registry is added.
+  std::unique_ptr<HostStorageSpace::MutationGuard> own_guard;
+  if (!borrowed_guard) {
+    own_guard =
+        state_->space->Begin(state_->path, error, state_->directory_identity);
+    if (!own_guard) {
+      return {};
+    }
+  }
   error = Validate();
-  if (!error) { error = CheckGuestAccess(relative, true); }
+  FileHandleInfo admitted_directory{};
+  if (!error) { error = CheckGuestAccessFor(relative, true, &admitted_directory); }
   if (error) { return {}; }
 #if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
   error = ContentPathCase(state_->directory, relative);
@@ -8818,6 +9378,14 @@ HostStorageRoot::CaptureContentLayoutInternal(const std::filesystem::path& relat
   if (error) { return {}; }
   if (!S_ISDIR(owned->retained.identity.st_mode)) {
     error = Error(std::errc::not_a_directory); return {};
+  }
+  // The no-follow census must pin the directory whose actual inode was
+  // admitted above, including if a host writer replaces the path out of band.
+  const auto& native_directory = owned->retained.identity;
+  if (!admitted_directory.directory ||
+      admitted_directory.filesystem_id != uint64_t(native_directory.st_dev) ||
+      admitted_directory.file_id != uint64_t(native_directory.st_ino)) {
+    error = Error(std::errc::state_not_recoverable); return {};
   }
   auto order = [&](auto&& self, RemovalNode& node) -> void {
     std::sort(node.children.begin(), node.children.end(),
@@ -8891,6 +9459,140 @@ HostStorageRoot::CaptureContentLayoutInternal(const std::filesystem::path& relat
 #else
   error = Error(std::errc::operation_not_supported); return {};
 #endif
+}
+
+struct HostStorageContentLayout::Binding::Data {
+  std::shared_ptr<const HostStorageRoot> source;
+  std::shared_ptr<const HostStorageDirectoryIdentity> package_identity;
+  std::filesystem::path package;
+  std::vector<ContentPackageTreeEntry> entries;
+  FileHandleInfo header_info;
+  std::vector<uint8_t> header;
+};
+HostStorageContentLayout::Binding::Binding(std::unique_ptr<Data> data):data_(std::move(data)){}
+HostStorageContentLayout::Binding::~Binding()=default;
+const std::vector<ContentPackageTreeEntry>& HostStorageContentLayout::Binding::entries() const {return data_->entries;}
+std::span<const uint8_t> HostStorageContentLayout::Binding::header_bytes() const {return data_->header;}
+const FileHandleInfo& HostStorageContentLayout::Binding::header_info() const {return data_->header_info;}
+bool HostStorageContentLayout::Binding::MatchesMemberSource(const HostStorageRoot& source) const {
+  return HostStorageContentLayout::MatchesBinding(*data_,source);
+}
+bool HostStorageContentLayout::MatchesBinding(const Binding::Data& binding,const HostStorageRoot& member) {
+  // Cached lifetime/coordinate proof only. The actual device epoch revokes or
+  // exchanges its view at Apply; no stat/hash/weak-expiry permission here.
+  if(!binding.source || !binding.package_identity || binding.source->retiring() || member.retiring() ||
+      binding.source->state_->space!=member.state_->space || !member.directory_identity())return false;
+  bool descendant=false;
+  for(auto* at=&member;at;at=at->state_->parent.get())if(at==binding.source.get()){descendant=true;break;}
+  return descendant && binding.package_identity->SameEntry({},*member.directory_identity(),{});
+}
+struct HostStorageContentLayout::Guard::Data {
+  std::unique_ptr<HostStorageContentLayout> layout;
+  std::shared_ptr<const HostStorageSnapshotToken> header;
+  std::shared_ptr<const Binding> binding;
+  // Release native guard BEFORE scoped Header tokens and ordinary pins.
+  std::unique_ptr<HostStorageSpace::MutationGuard> guard;
+};
+HostStorageContentLayout::Guard::Guard(std::unique_ptr<Data> data):data_(std::move(data)){}
+HostStorageContentLayout::Guard::~Guard()=default;
+const HostStorageContentLayout& HostStorageContentLayout::Guard::layout() const {return *data_->layout;}
+const std::shared_ptr<const HostStorageSnapshotToken>& HostStorageContentLayout::Guard::header() const {return data_->header;}
+std::shared_ptr<const HostStorageContentLayout::Binding> HostStorageContentLayout::Guard::binding() const {
+  return data_->guard && data_->guard->IsOwnedByCurrentThread()?data_->binding:nullptr;
+}
+std::error_code HostStorageRoot::ValidateContentMetadataHeaderCoordinate(
+    const HostStorageRoot& source,const std::filesystem::path& package,
+    const HostStorageSnapshotToken& header,HostStorageSpace::MutationGuard& guard) {
+  if(global_critical_region::is_held_by_current_thread() || !guard.IsOwnedByCurrentThread() ||
+      !header.exists() || !header.ascii_folded_leaf() || !header.root())return Error(std::errc::permission_denied);
+  content_mutation_wire::Record role;role.kind=content_mutation_wire::Kind::kHeader;role.package=package;
+  role.target=(header.root()->path()/header.relative()).lexically_relative(source.path());
+  const auto target=content_mutation_wire::Target(role);
+  const auto& root=*header.root();
+  // The registry's genuine GuestView is Subroot({}) of the actual MVA
+  // Content root, while CM Header tokens name that authoritative parent.
+  // Require shared CONTENT-root object ancestry at this exact coordinate;
+  // equal paths/inodes/space alone never join an independent source epoch.
+  bool same_content_lineage=false;
+  for(auto* h=&root;h && !same_content_lineage;h=h->state_->parent.get()) {
+    if(h->path()!=source.path())continue;
+    for(auto* s=&source;s;s=s->state_->parent.get())if(h==s){same_content_lineage=true;break;}
+  }
+  const bool ordinary=!root.state_->snapshot_namespace && same_content_lineage &&
+      root.path()==source.path() && header.relative()==target;
+  const bool reserved=root.state_->parent && root.IsSnapshotReservationOf(*root.state_->parent) &&
+      same_content_lineage &&
+      header.relative()==target.filename() && root.state_->path==root.state_->parent->path() &&
+      root.state_->parent->path()==source.path()/target.parent_path() && source.directory_identity() &&
+      source.directory_identity()->SameEntry(target.parent_path(),*root.state_->parent->directory_identity(),{});
+  if(target.empty() || !content_mutation_wire::ValidPackage(package) || (!ordinary&&!reserved) ||
+      root.state_->space!=source.state_->space)return Error(std::errc::permission_denied);
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  if(root.state_->device!=source.state_->device || root.state_->mount.id!=source.state_->mount.id ||
+      !source.state_->space->NativeAuthorityFor(source.state_->device))return Error(std::errc::cross_device_link);
+#endif
+  auto error=source.Validate();
+  if(!error && &root!=&source)error=root.Validate();
+  if(error)return error;
+  return root.ValidateContentHeaderTokenWithBorrowedGuard(guard,header);
+}
+std::unique_ptr<HostStorageContentLayout::Guard> HostStorageContentLayout::ValidateWithContentHeader(
+    std::shared_ptr<const HostStorageSnapshotToken> header, std::error_code& error,
+    std::shared_ptr<const HostStorageRoot> published_source) const {
+  error.clear();
+  if(global_critical_region::is_held_by_current_thread() || !header || !state_->root ||
+      state_->root->state_->snapshot_namespace || state_->root->is_guest_private()){
+    error=Error(std::errc::permission_denied);return {};
+  }
+  for(auto* at=state_->root.get();at;at=at->state_->parent.get())if(at->state_->snapshot_namespace){
+    error=Error(std::errc::permission_denied);return {};
+  }
+  if (published_source) {
+    // The scoped census is a direct Content reservation. Its successor must
+    // descend from the same actual ordinary Content root, so detached roots
+    // at the same spelling cannot borrow the publication's metadata.
+    const auto* parent = state_->root->state_->parent.get();
+    const auto* ancestor = published_source.get();
+    while (ancestor && ancestor != parent) {
+      ancestor = ancestor->state_->parent.get();
+    }
+    if (!parent || ancestor != parent || !state_->root->ContentPermit() ||
+        published_source->ContentPermit() || published_source->is_guest_private() ||
+        published_source->retiring() || published_source->path() != state_->root->path()) {
+      error = Error(std::errc::permission_denied);
+      return {};
+    }
+  }
+  try {
+    // Data declared before the guard so exception/error teardown cannot drop
+    // a scoped Header/source owner beneath that native filesystem guard.
+    auto data=std::make_unique<Guard::Data>();data->header=std::move(header);
+    data->guard=state_->root->state_->space->Begin(state_->root->path(),error,state_->root->directory_identity());
+    if(!data->guard)return {};
+    auto observed=state_->root->CaptureContentLayoutInternal(state_->relative,false,error,data->guard.get());
+    if(!observed)return {};
+    const auto& a=state_->top_info;const auto& b=observed->top_info();
+    if(a.filesystem_id!=b.filesystem_id || a.file_id!=b.file_id || a.regular!=b.regular || a.directory!=b.directory ||
+        a.links!=b.links || a.size!=b.size || state_->entries!=observed->entries() || state_->statistics!=observed->statistics()){
+      error=Error(std::errc::state_not_recoverable);return {};
+    }
+    error=HostStorageRoot::ValidateContentMetadataHeaderCoordinate(*state_->root,state_->relative,*data->header,*data->guard);
+    if(error)return {};
+    auto bound=std::make_unique<Binding::Data>();
+    bound->source = published_source ? std::move(published_source) : state_->root;
+    bound->package=state_->relative;
+    bound->package_identity=HostStorageDirectoryIdentity::Capture(state_->root->path()/state_->relative,error);
+    if(!bound->package_identity)return {};
+    if(!bound->package_identity->MatchesNativeDirectory(a.filesystem_id,a.file_id) ||
+        !bound->source->directory_identity()->SameEntry(state_->relative,*bound->package_identity,{})){
+      error=Error(std::errc::state_not_recoverable);return {};
+    }
+    bound->entries=observed->entries();bound->header_info=data->header->info();
+    bound->header.assign(data->header->bytes().begin(),data->header->bytes().end());
+    data->binding=std::shared_ptr<const Binding>(new Binding(std::move(bound)));
+    data->layout=std::move(observed);
+    return std::unique_ptr<Guard>(new Guard(std::move(data)));
+  }catch(const std::bad_alloc&){error=Error(std::errc::not_enough_memory);return {};}
 }
 
 std::unique_ptr<HostStorageContentLayout> HostStorageRoot::CaptureAdmittedContentLayout(
@@ -9948,6 +10650,15 @@ struct SnapshotPublicationSet::State {
     std::vector<uint8_t> submitted_bytes;
   };
   std::shared_ptr<const HostStorageRoot> base, latest;
+  std::shared_ptr<const HostStorageRoot> avatar_cache;
+  std::filesystem::path avatar_cache_directory;
+  struct CacheDirectoryStage {
+    std::shared_ptr<const HostStorageRoot> staging, staged;
+    uint64_t file = 0;
+    bool published = false, durable = false;
+  };
+  std::optional<CacheDirectoryStage> cache_directory_stage;
+  bool cache_slots_attached = false;
   // Destroy typed admissions after actual token maps/member roots, and after
   // the batch's native guard. Their own flat metadata fences stay genuine.
   std::vector<std::shared_ptr<const void>> joined_owners;
@@ -9960,10 +10671,14 @@ struct SnapshotPublicationSet::State {
            std::shared_ptr<const HostStorageSnapshotToken>,
            std::owner_less<std::shared_ptr<const HostStorageSnapshotToken>>> projected;
   mutable std::mutex mutex;
+  bool accepting = true; // Closed only by the genuine no-fail checkpoint handoff.
   ~State() {
     // Only our newly acquired descendants retire. The Account/base parent is
     // untouched. A projected batch keeps State until AFTER its guard drops.
-    for (auto i = members.rbegin(); i != members.rend(); ++i) {
+    Retire(members);
+  }
+  static void Retire(const std::vector<std::shared_ptr<HostStorageRoot>>& roots) {
+    for (auto i = roots.rbegin(); i != roots.rend(); ++i) {
       (*i)->Retire();
       (*i)->ReleaseRetiredSnapshotReservation();
     }
@@ -9976,11 +10691,40 @@ struct SnapshotPublicationSet::State {
     for (auto& c : value) { if (c >= 'A' && c <= 'Z') { c += 'a' - 'A'; } }
     return value;
   }
+  static std::string SlotKey(const std::filesystem::path& path) {
+    const auto parent = path.parent_path();
+    if (FlatKey(parent) == "avatarassets" && AvatarAssetPath(path, parent)) {
+      return "avatarassets/" + FlatKey(path.filename());
+    }
+    return FlatKey(path);
+  }
+  const std::shared_ptr<const HostStorageRoot>& Authority(
+      const std::filesystem::path& path) const {
+    const auto slot = slots.find(SlotKey(path));
+    if (slot != slots.end() && slot->second.authority) return slot->second.authority;
+    return avatar_cache && Below(avatar_cache_directory, path) ? avatar_cache : latest;
+  }
+  const std::shared_ptr<const HostStorageRoot>& CensusAuthority() const {
+    return avatar_cache ? avatar_cache : latest;
+  }
+  std::shared_ptr<const HostStorageSnapshotToken> CurrentProofAuthority(
+      const std::shared_ptr<const HostStorageSnapshotToken>& original) const {
+    const auto& authority = Authority(original->relative());
+    if (original->root() == authority) return original;
+    if (authority != avatar_cache || original->root() != latest) return {};
+    // The new scope was acquired by this set on the same directory identity.
+    // Carry its own immutable pre-attachment bytes into the guarded verifier.
+    // The verifier still reads and compares the actual named member.
+    return std::shared_ptr<const HostStorageSnapshotToken>(
+        new HostStorageSnapshotToken(authority, original->relative(), original->exists(),
+            original->info(), {original->bytes().begin(), original->bytes().end()},
+            original->ascii_folded_leaf()));
+  }
   static bool Same(const HostStorageSnapshotToken& a,
-                   const HostStorageSnapshotToken& b) {
+                   const HostStorageSnapshotToken& b, bool require_same_lookup = true) {
     const auto& x = a.info(); const auto& y = b.info();
     return a.exists() == b.exists() && a.relative() == b.relative() &&
-        a.ascii_folded_leaf() == b.ascii_folded_leaf() &&
+        (!require_same_lookup || a.ascii_folded_leaf() == b.ascii_folded_leaf()) &&
         (!a.exists() || (x.regular && y.regular && x.links == 1 && y.links == 1 &&
           x.filesystem_id == y.filesystem_id && x.file_id == y.file_id && x.size == y.size)) &&
         a.bytes().size() == b.bytes().size() &&
@@ -9988,10 +10732,8 @@ struct SnapshotPublicationSet::State {
   }
   std::shared_ptr<const HostStorageSnapshotToken> Project(
       const std::shared_ptr<const HostStorageSnapshotToken>& actual) {
-    if (!actual || !actual->root()) { return {}; }
-    const auto slot = slots.find(FlatKey(actual->relative()));
-    if (actual->root() != latest &&
-        (slot == slots.end() || slot->second.authority != actual->root())) { return {}; }
+    if (!accepting || !actual || !actual->root()) { return {}; }
+    if (actual->root() != Authority(actual->relative())) return {};
     if (const auto i = projected.find(actual); i != projected.end()) {
       if (i->first.get() != actual.get()) { return {}; }
       return i->second;
@@ -10009,7 +10751,10 @@ struct SnapshotPublicationSet::State {
   std::shared_ptr<const HostStorageSnapshotToken> Actual(
       const std::shared_ptr<const HostStorageSnapshotToken>& token,
       std::error_code& error) {
-    if (!token || token->root() != base || FlatKey(token->relative()).empty()) {
+    if (!accepting) { error = Error(std::errc::operation_canceled); return {}; }
+    if (!token || token->root() != base ||
+        (FlatKey(token->relative()).empty() &&
+         !slots.contains(SlotKey(token->relative())))) {
       error = Error(std::errc::invalid_argument); return {};
     }
     if (const auto i = pairs.find(token); i != pairs.end()) {
@@ -10020,9 +10765,7 @@ struct SnapshotPublicationSet::State {
     }
     // Unchanged model dependencies may predate this request. Observe them
     // through the real chain and compare exact native identity AND bytes.
-    const auto slot = slots.find(FlatKey(token->relative()));
-    const auto& authority = slot != slots.end() && slot->second.authority
-        ? slot->second.authority : latest;
+    const auto& authority = Authority(token->relative());
     auto actual = authority->CaptureSnapshot(token->relative(), token->bytes().size(),
                                               error, token->ascii_folded_leaf());
     if (!actual) { return {}; }
@@ -10065,9 +10808,93 @@ struct SnapshotPublicationSet::State {
     }
   }
 };
+struct HostStorageContentSnapshot::State {
+  std::shared_ptr<const SnapshotPublicationSet> owner;
+  std::shared_ptr<const HostStorageContentLayout> layout;
+  std::vector<ContentPackageStreamMember> members;
+  // Read snapshots own these exact actual/projected tokens themselves. They
+  // never insert complete read payloads into publication retry's persistent
+  // pairs/projected maps. Releasing this snapshot releases all its byte copies.
+  std::vector<std::shared_ptr<const HostStorageSnapshotToken>> actual;
+  std::vector<std::shared_ptr<const HostStorageSnapshotToken>> tokens;
+  // Directory rows are bound by the complete retained layout. Only regular
+  // members have byte tokens and enter the guarded file-token batch.
+  std::vector<size_t> payload_indices;
+
+  void AddDirectory(const ContentPackageTreeEntry& entry) {
+    members.push_back({entry.relative, 0, true});
+    payload_indices.push_back(0);  // Read rejects directory rows.
+  }
+
+  void AddFile(const ContentPackageTreeEntry& entry,
+               std::shared_ptr<const HostStorageSnapshotToken> native,
+               std::shared_ptr<const HostStorageSnapshotToken> projected) {
+    members.push_back({entry.relative, entry.bytes, false});
+    payload_indices.push_back(tokens.size());
+    actual.push_back(std::move(native));
+    tokens.push_back(std::move(projected));
+  }
+};
+HostStorageContentSnapshot::HostStorageContentSnapshot(
+    std::unique_ptr<State> state)
+    : state_(std::move(state)) {}
+HostStorageContentSnapshot::~HostStorageContentSnapshot() = default;
+std::span<const ContentPackageStreamMember>
+HostStorageContentSnapshot::members() const {
+  return state_->members;
+}
+const HostStorageContentLayout &HostStorageContentSnapshot::layout() const {
+  return *state_->layout;
+}
+FileIoResult HostStorageContentSnapshot::Read(size_t index, uint64_t offset,
+                                              std::span<uint8_t> output) {
+  if (index >= state_->members.size() || state_->members[index].directory) {
+    return {Error(std::errc::invalid_argument), 0};
+  }
+  const auto bytes = state_->tokens[state_->payload_indices[index]]->bytes();
+  if (offset > bytes.size()) {
+    return {Error(std::errc::invalid_argument), 0};
+  }
+  const auto count = std::min(output.size(), bytes.size() - size_t(offset));
+  if (count) {
+    std::copy_n(bytes.data() + size_t(offset), count, output.data());
+  }
+  return {{}, count};
+}
+std::unique_ptr<HostStorageSnapshotBatch>
+HostStorageContentSnapshot::Validate(std::error_code &error) const {
+  return state_->owner->ValidateContentSnapshot(*this, error);
+}
+std::unique_ptr<HostStorageSnapshotBatch>
+HostStorageContentSnapshot::ValidateAfterOwnPublications(
+    std::span<const std::shared_ptr<const HostStorageSnapshotToken>> current,
+    std::error_code& error) const {
+  return state_->owner->ValidateContentSnapshotAfterOwnPublications(*this,current,error);
+}
+std::unique_ptr<HostStorageSnapshotBatch>
+HostStorageContentSnapshot::ValidateOwnPublicationsForMetadata(
+    std::span<const std::shared_ptr<const HostStorageSnapshotToken>> current,
+    std::error_code& error) const {
+  return state_->owner->ValidateContentSnapshotAfterOwnPublications(*this,current,error,true);
+}
+std::error_code HostStorageContentSnapshot::CheckCurrent() const {
+  std::error_code error;
+  const auto batch = Validate(error);
+  return batch ? std::error_code{} : error ? error : Error(std::errc::io_error);
+}
+
 SnapshotPublicationSet::SnapshotPublicationSet(std::shared_ptr<State> value)
     : state_(std::move(value)) {}
 SnapshotPublicationSet::~SnapshotPublicationSet() = default;
+void SnapshotPublicationSet::RetireMembers() {
+  std::vector<std::shared_ptr<HostStorageRoot>> owned;
+  {
+    std::lock_guard lock(state_->mutex);
+    state_->accepting = false;
+    owned.swap(state_->members);
+  }
+  State::Retire(owned);
+}
 const std::shared_ptr<const HostStorageRoot>& SnapshotPublicationSet::base() const {
   return state_->base;
 }
@@ -10129,6 +10956,429 @@ std::shared_ptr<SnapshotPublicationSet> SnapshotPublicationSet::Reserve(
     error = Error(std::errc::not_enough_memory); return {};
   }
 }
+uint64_t SnapshotPublicationSet::PrepareAvatarCacheDirectory(
+    const HostStorageContentSnapshot& captured, const ContentMutationOwner& owner,
+    std::string_view nonce, uint64_t recorded_id, std::error_code& error) try {
+  error.clear();
+  auto state = state_;
+  if (global_critical_region::is_held_by_current_thread() || !captured.state_ ||
+      captured.state_->owner.get() != this || !owner.staging_ ||
+      !RootDescendsFrom(state->base, owner.content_) ||
+      !content_mutation_wire::ValidNonce(nonce)) {
+    error = Error(std::errc::permission_denied);
+    return 0;
+  }
+  if ((error = owner.CheckCurrent()) ||
+      (error = state->base->CheckContentPreparationPeer(*owner.staging_))) return 0;
+  std::unique_lock lock(state->mutex, std::try_to_lock);
+  if (!lock.owns_lock() || state->avatar_cache) {
+    error = Error(std::errc::device_or_resource_busy);
+    return 0;
+  }
+  if (!state->accepting) {
+    error = Error(std::errc::operation_canceled);
+    return 0;
+  }
+
+  std::filesystem::path directory = "AvatarAssets";
+  const auto& layout = *captured.state_->layout;
+  const auto found = std::ranges::find_if(layout.entries(), [](const auto& row) {
+    return State::FlatKey(row.relative) == "avatarassets";
+  });
+  const bool published = found != layout.entries().end();
+  if (published && (!recorded_id || found->relative != directory ||
+                    !found->directory || found->file != recorded_id)) {
+    error = Error(recorded_id ? std::errc::state_not_recoverable : std::errc::file_exists);
+    return 0;
+  }
+  const auto leaf = std::string(content_mutation_wire::kAvatarCacheStagePrefix) +
+                    std::string(nonce) + ".tmp";
+  if (recorded_id) {
+    const auto stage = owner.staging_->ObservePreparationArtifact(leaf, error);
+    if (error) return 0;
+    if (stage.has_value() == published ||
+        (stage && (!stage->directory || stage->file_id != recorded_id))) {
+      error = Error(std::errc::state_not_recoverable);
+      return 0;
+    }
+  }
+
+  state->members.reserve(state->members.size() + 1);
+  const std::optional<FileHandleInfo> expected = published
+      ? std::optional<FileHandleInfo>(FileHandleInfo{
+            0, 1, true, false, layout.top_info().filesystem_id, found->file})
+      : std::nullopt;
+  auto scope = state->latest->ReserveContentNamespace(
+      directory, expected, true, error, /*ascii_folded_leaf=*/true,
+      /*observe_committed_layout=*/false, /*allow_retained_snapshot_readers=*/true);
+  if (!scope) return 0;
+  std::shared_ptr<const HostStorageRoot> staged;
+  uint64_t id = recorded_id;
+  if (!published) {
+    if (!recorded_id && (error = owner.staging_->Create(leaf, true))) return 0;
+    staged = owner.staging_->Subroot(leaf, false, error);
+    if (!staged || (error = staged->PrivateDirectory())) return 0;
+    id = staged->IntentRootIdentity(error).directory;
+    if (!error && (!id || (recorded_id && id != recorded_id))) {
+      error = Error(std::errc::state_not_recoverable);
+    }
+    if (error) return 0;
+    const auto observed = owner.staging_->ObserveContentDirectory(leaf, id);
+    if (observed.error || !observed.matched || !observed.durable) {
+      error = observed.error ? observed.error : Error(std::errc::io_error);
+      return 0;
+    }
+  }
+  scope->state_->snapshot_namespace = true;
+  scope->state_->avatar_cache_namespace = true;
+  state->members.push_back(scope);
+  state->avatar_cache_directory = std::move(directory);
+  state->avatar_cache = std::move(scope);
+  state->cache_directory_stage.emplace(
+      State::CacheDirectoryStage{owner.staging_, std::move(staged), id, published});
+  return id;
+} catch (const std::bad_alloc&) {
+  error = Error(std::errc::not_enough_memory);
+  return 0;
+}
+
+HostStorageDurableObservation SnapshotPublicationSet::PublishAvatarCacheDirectory() {
+  if (global_critical_region::is_held_by_current_thread()) {
+    return {Error(std::errc::operation_not_permitted)};
+  }
+  auto state = state_;
+  std::unique_lock lock(state->mutex, std::try_to_lock);
+  if (!lock.owns_lock()) return {Error(std::errc::device_or_resource_busy)};
+  if (!state->accepting || !state->avatar_cache || !state->cache_directory_stage) {
+    return {Error(std::errc::operation_canceled)};
+  }
+  auto& stage = *state->cache_directory_stage;
+  if (!stage.published) {
+    const auto error = state->avatar_cache->PublishContentDirectory(
+        *stage.staged, stage.file, state->avatar_cache_directory, stage.published);
+    stage.durable = !error && stage.published;
+    return {error, stage.published, stage.durable};
+  }
+  // A recovery hit (or a prior rename with an uncertain barrier) verifies
+  // the original inode. Its legitimate child writes may already be present.
+  auto result = state->avatar_cache->ObserveContentDirectory(
+      state->avatar_cache_directory, stage.file, /*require_empty=*/false);
+  if (!result.error && result.durable && !stage.durable) {
+    result.error = stage.staging->FlushDirectory();
+    result.durable = !result.error;
+  }
+  stage.durable = result.durable;
+  return result;
+}
+
+std::vector<std::shared_ptr<const HostStorageSnapshotToken>>
+SnapshotPublicationSet::AttachAvatarCacheFiles(
+    const HostStorageContentSnapshot& captured,
+    std::span<const std::filesystem::path> paths, std::error_code& error) try {
+  error.clear();
+  if (global_critical_region::is_held_by_current_thread() || !captured.state_ ||
+      captured.state_->owner.get() != this || paths.empty() ||
+      paths.size() > HostStorageRoot::kMaximumSnapshotBatchTokens ||
+      !Relative(paths.front())) {
+    error = Error(std::errc::invalid_argument);
+    return {};
+  }
+  auto state = state_;
+  std::unique_lock lock(state->mutex, std::try_to_lock);
+  if (!lock.owns_lock() || state->cache_slots_attached) {
+    error = Error(std::errc::device_or_resource_busy);
+    return {};
+  }
+  if (!state->accepting) {
+    error = Error(std::errc::operation_canceled);
+    return {};
+  }
+  auto directory = paths.front().parent_path();
+  if (State::FlatKey(directory) != "avatarassets") {
+    error = Error(std::errc::permission_denied);
+    return {};
+  }
+  const auto& layout = *captured.state_->layout;
+  const auto directory_row =
+      std::ranges::find(layout.entries(), directory, &ContentPackageTreeEntry::relative);
+  if (state->avatar_cache &&
+      (!state->cache_directory_stage || !state->cache_directory_stage->durable ||
+       state->avatar_cache_directory != directory)) {
+    error = Error(std::errc::operation_in_progress);
+    return {};
+  }
+  if (!state->avatar_cache &&
+      (directory_row == layout.entries().end() || !directory_row->directory)) {
+    error = Error(std::errc::not_a_directory);
+    return {};
+  }
+  State prepared;
+  for (const auto& path : paths) {
+    if (!Relative(path) || !AvatarAssetPath(path, directory) ||
+        !prepared.slots.try_emplace(State::SlotKey(path)).second) {
+      error = Error(std::errc::invalid_argument);
+      return {};
+    }
+  }
+  auto scope = state->avatar_cache;
+  std::shared_ptr<HostStorageRoot> owned_scope;
+  if (!scope) {
+    state->members.reserve(state->members.size() + 1);
+    const FileHandleInfo directory_info{
+        0, 1, true, false, layout.top_info().filesystem_id, directory_row->file};
+    owned_scope = state->latest->ReserveContentNamespace(directory, directory_info,
+        true, error, /*ascii_folded_leaf=*/true, /*observe_committed_layout=*/false,
+        /*allow_retained_snapshot_readers=*/true);
+    if (!owned_scope) return {};
+    owned_scope->state_->snapshot_namespace = true;
+    owned_scope->state_->avatar_cache_namespace = true;
+    scope = owned_scope;
+  }
+
+  std::vector<std::shared_ptr<const HostStorageSnapshotToken>> expected;
+  expected.reserve(paths.size());
+  std::map<std::string, std::shared_ptr<const HostStorageSnapshotToken>> before;
+  for (const auto& token : captured.state_->tokens) {
+    if (!AvatarAssetPath(token->relative(), directory)) continue;
+    if (!before.try_emplace(State::SlotKey(token->relative()), token).second) {
+      error = Error(std::errc::state_not_recoverable);
+      return {};
+    }
+  }
+  for (const auto& path : paths) {
+    const auto key = State::SlotKey(path);
+    const auto found = before.find(key);
+    const auto prior = found == before.end() ? nullptr : found->second;
+    auto observed = scope->CaptureSnapshot(path, prior ? prior->bytes().size() : 0,
+                                            error, true);
+    if (!observed) return {};
+    if (observed->relative() != path || observed->exists() != bool(prior) ||
+        (prior && (prior->relative() != path || !observed->info().regular ||
+                   observed->info().links != 1 ||
+                   observed->info().filesystem_id != prior->info().filesystem_id ||
+                   observed->info().file_id != prior->info().file_id ||
+                   !std::ranges::equal(observed->bytes(), prior->bytes())))) {
+      error = Error(std::errc::state_not_recoverable);
+      return {};
+    }
+    auto token = std::shared_ptr<const HostStorageSnapshotToken>(
+        new HostStorageSnapshotToken(state->base, path, observed->exists(),
+            observed->info(), {observed->bytes().begin(), observed->bytes().end()}, true));
+    auto& slot = prepared.slots.at(key);
+    slot.before = token;
+    slot.authority = scope;
+    prepared.pairs.emplace(token, observed);
+    prepared.projected.emplace(observed, token);
+    expected.push_back(std::move(token));
+  }
+  if (owned_scope) state->members.push_back(std::move(owned_scope));
+  state->avatar_cache = std::move(scope);
+  state->avatar_cache_directory = std::move(directory);
+  state->cache_slots_attached = true;
+  state->slots.merge(prepared.slots);
+  state->pairs.merge(prepared.pairs);
+  state->projected.merge(prepared.projected);
+  return expected;
+} catch (const std::bad_alloc&) {
+  error = Error(std::errc::not_enough_memory);
+  return {};
+}
+// One already-validated checkpoint continuation, not another namespace owner.
+// Both metadata locks and the SAME actual member batch survive until the whole
+// caller has prepared its genuine native/cache/model transition. All fallible
+// allocation happens before Apply. Old byte/receipt records die after unlock.
+struct SnapshotPublicationSet::PreparedContinuation::Data {
+  std::shared_ptr<SnapshotPublicationSet::State> old;
+  std::shared_ptr<SnapshotPublicationSet> next;
+  std::unique_ptr<SnapshotPublicationSet::State> retired_records;
+  std::vector<std::shared_ptr<const HostStorageSnapshotToken>> before;
+  std::unique_ptr<HostStorageSnapshotBatch> batch;
+  // Reverse destruction drops locks, then native guard, then owned records.
+  std::unique_lock<std::mutex> old_lock, next_lock;
+  bool applied = false, released = false;
+};
+SnapshotPublicationSet::PreparedContinuation::PreparedContinuation(
+    std::unique_ptr<Data> data) : data_(std::move(data)) {}
+SnapshotPublicationSet::PreparedContinuation::~PreparedContinuation() {
+  ReleaseLocksAfterApply();
+}
+const std::shared_ptr<SnapshotPublicationSet>&
+SnapshotPublicationSet::PreparedContinuation::successor() const {
+  return data_->next;
+}
+const std::vector<std::shared_ptr<const HostStorageSnapshotToken>>&
+SnapshotPublicationSet::PreparedContinuation::before() const {
+  return data_->before;
+}
+const HostStorageSnapshotBatch&
+SnapshotPublicationSet::PreparedContinuation::batch() const {
+  return *data_->batch;
+}
+std::unique_ptr<HostStorageContentSnapshot>
+SnapshotPublicationSet::PreparedContinuation::CaptureSuccessorSnapshot(
+    std::error_code& error) const {
+  error.clear();
+  if(data_->applied || data_->released || !data_->batch || !data_->batch->whole_snapshot_ ||
+      !data_->old_lock.owns_lock() || !data_->next_lock.owns_lock()) {
+    error=Error(std::errc::operation_canceled);return {};
+  }
+  try {
+    const auto& before=*data_->batch->whole_snapshot_->state_;
+    auto next=std::make_unique<HostStorageContentSnapshot::State>();
+    next->owner=data_->next;next->layout=before.layout;
+    next->members=before.members;next->actual=before.actual;next->tokens=before.tokens;
+    next->payload_indices=before.payload_indices;
+    return std::unique_ptr<HostStorageContentSnapshot>(new HostStorageContentSnapshot(std::move(next)));
+  } catch(const std::bad_alloc&) {error=Error(std::errc::not_enough_memory);return {};}
+}
+bool SnapshotPublicationSet::PreparedContinuation::Apply() noexcept {
+  if (data_->applied || data_->released || !data_->old_lock.owns_lock() ||
+      !data_->next_lock.owns_lock() || !data_->batch ||
+      !data_->old->accepting || data_->next->state_->accepting ||
+      data_->old->base->retiring() || data_->old->latest->retiring()) return false;
+  auto& old = *data_->old;
+  auto& next = *data_->next->state_;
+  // No reservation is released or reacquired. Existing flat leases remain
+  // continuously owned; only the new immutable operation may use them next.
+  old.accepting = false;
+  next.members.swap(old.members);
+  next.joined_owners.swap(old.joined_owners);
+  data_->retired_records->slots.swap(old.slots);
+  data_->retired_records->pairs.swap(old.pairs);
+  data_->retired_records->projected.swap(old.projected);
+  old.latest.reset();
+  old.avatar_cache.reset();
+  next.accepting = true;
+  data_->applied = true;
+  return true;
+}
+void SnapshotPublicationSet::PreparedContinuation::ReleaseLocksAfterApply() noexcept {
+  if (data_->released) return;
+  // No token/publication/admission destructor runs beneath these locks or the
+  // native filesystem guard. In particular, closed old read snapshots may
+  // outlive this cut without retaining the successor's mutation ownership.
+  if (data_->next_lock.owns_lock()) data_->next_lock.unlock();
+  if (data_->old_lock.owns_lock()) data_->old_lock.unlock();
+  data_->batch.reset();
+  data_->released = true;
+}
+std::unique_ptr<SnapshotPublicationSet::PreparedContinuation>
+SnapshotPublicationSet::PrepareContinuation(
+    const HostStorageContentSnapshot& captured,
+    std::span<const std::shared_ptr<const HostStorageSnapshotToken>> own_current,
+    std::error_code& error) const {
+  error.clear();
+  // Empty updates are a real strictly unchanged checkpoint: the existing
+  // validator takes its exact original full-set path, and the Slot checks
+  // below still reject ANY pending, failed or unreported mutation. This lets
+  // a genuine same-byte/time-map Header epoch transfer continuous custody
+  // without pretending that a member CAS occurred.
+  // The real after-set producer proves exact durable own receipts, all
+  // unchanged byte tuples, the complete member census and original source.
+  auto batch = ValidateContentSnapshotAfterOwnPublications(captured, own_current, error,true);
+  if (!batch) return {};
+  auto old = state_;
+  // Do not wait for the set lock while holding the native guard: another
+  // legitimate operation may already own this mutex and await that guard.
+  std::unique_lock old_lock(old->mutex, std::try_to_lock);
+  if (!old_lock.owns_lock()) { error = Error(std::errc::device_or_resource_busy); return {}; }
+  if (!old->accepting || !old->latest || old->base->retiring() || old->latest->retiring() ||
+      batch->access_owner_.get() != old.get() || batch->root_ != old->base ||
+      !batch->guard_ || !batch->guard_->IsOwnedByCurrentThread()) {
+    error = Error(std::errc::operation_canceled); return {};
+  }
+  try {
+    auto data = std::make_unique<PreparedContinuation::Data>();
+    data->old = old;
+    data->retired_records = std::make_unique<State>();
+    auto next = std::make_shared<State>();
+    next->accepting = false;
+    next->base = old->base;
+    next->latest = old->latest;
+    next->avatar_cache = old->avatar_cache;
+    next->avatar_cache_directory = old->avatar_cache_directory;
+    next->cache_slots_attached = old->cache_slots_attached;
+    data->before.reserve(old->slots.size());
+    std::map<std::string, std::shared_ptr<const HostStorageSnapshotToken>> after;
+    for (const auto& token : own_current) {
+      if (!token || !after.emplace(State::SlotKey(token->relative()), token).second) {
+        error = Error(std::errc::invalid_argument); return {};
+      }
+    }
+    size_t changed = 0;
+    for (const auto& [leaf, slot] : old->slots) {
+      const auto original = old->pairs.find(slot.before);
+      if (original == old->pairs.end() || original->first.get() != slot.before.get() ||
+          !slot.prior_artifacts.empty() || slot.prepared) {
+        // A failed/unknown/entered old stage cannot be dropped at a new epoch.
+        error = Error(std::errc::operation_in_progress); return {};
+      }
+      auto actual = original->second;
+      if (slot.last || slot.submitted_expected || slot.submitted_kind ||
+          slot.submitted_recovery || !slot.submitted_bytes.empty()) {
+        const auto issued = after.find(leaf);
+        if (!slot.last || !slot.last->published || !slot.last->durable ||
+            slot.last->error || slot.last->phase != SnapshotPublicationPhase::kComplete ||
+            !slot.last->current || issued == after.end()) {
+          error = Error(std::errc::operation_in_progress); return {};
+        }
+        const auto pair = old->pairs.find(issued->second);
+        if (pair == old->pairs.end() || pair->first.get() != issued->second.get() ||
+            pair->second != slot.last->current) {
+          error = Error(std::errc::invalid_argument); return {};
+        }
+        actual = pair->second;
+        ++changed;
+      } else if (after.contains(leaf)) {
+        error = Error(std::errc::invalid_argument); return {};
+      }
+      if (!actual || actual->root() != slot.authority || slot.authority->retiring() ||
+          !RootDescendsFrom(slot.authority, old->base)) {
+        // A separately joined external Header is not a flat member. Its typed
+        // producer/next-session transition must be composed separately.
+        error = Error(std::errc::operation_not_supported); return {};
+      }
+      // An unchanged reservation may predate the complete byte census. Join
+      // its exact original tuple/bytes too; a host-side edit before that census
+      // cannot silently become a new before epoch. ASCII observation policy is
+      // retained independently, not inferred from the census token's flag.
+      const auto joined = std::find_if(batch->tokens().begin(), batch->tokens().end(),
+          [&](const auto& token) { return token->relative() == actual->relative(); });
+      if (joined == batch->tokens().end()) {
+        if (actual->exists()) { error = Error(std::errc::state_not_recoverable); return {}; }
+      } else {
+        const auto& token = **joined;
+        const auto& a = actual->info(); const auto& b = token.info();
+        if (actual->exists() != token.exists() ||
+            (actual->exists() && (a.filesystem_id != b.filesystem_id || a.file_id != b.file_id ||
+             a.size != b.size || a.regular != b.regular || a.links != b.links)) ||
+            actual->bytes().size() != token.bytes().size() ||
+            !std::equal(actual->bytes().begin(), actual->bytes().end(), token.bytes().begin())) {
+          error = Error(std::errc::state_not_recoverable); return {};
+        }
+      }
+      auto token = std::shared_ptr<const HostStorageSnapshotToken>(
+          new HostStorageSnapshotToken(old->base, actual->relative(), actual->exists(),
+              actual->info(), {actual->bytes().begin(), actual->bytes().end()},
+              actual->ascii_folded_leaf()));
+      State::Slot fresh;
+      fresh.before = token;
+      fresh.authority = slot.authority;
+      next->slots.emplace(leaf, std::move(fresh));
+      next->pairs.emplace(token, actual);
+      next->projected.emplace(actual, token);
+      data->before.push_back(std::move(token));
+    }
+    if (changed != after.size()) { error = Error(std::errc::invalid_argument); return {}; }
+    data->next = std::shared_ptr<SnapshotPublicationSet>(new SnapshotPublicationSet(std::move(next)));
+    data->batch = std::move(batch);
+    data->old_lock = std::move(old_lock);
+    data->next_lock = std::unique_lock(data->next->state_->mutex);
+    return std::unique_ptr<PreparedContinuation>(new PreparedContinuation(std::move(data)));
+  } catch (const std::bad_alloc&) {
+    error = Error(std::errc::not_enough_memory); return {};
+  }
+}
 std::unique_ptr<HostStorageContentLayout> SnapshotPublicationSet::CaptureContentLayoutForCM(
     const HostStorageRoot& source, const std::filesystem::path& package,
     std::error_code& error) const {
@@ -10137,8 +11387,460 @@ std::unique_ptr<HostStorageContentLayout> SnapshotPublicationSet::CaptureContent
     error = Error(std::errc::operation_not_permitted); return {};
   }
   std::shared_ptr<const HostStorageRoot> scope;
-  { std::lock_guard lock(state_->mutex); scope = state_->latest; }
-  return source.CaptureAdmittedContentLayout(package, std::move(scope), error);
+  { std::lock_guard lock(state_->mutex);
+    if (!state_->accepting) { error = Error(std::errc::operation_canceled); return {}; }
+    scope = state_->CensusAuthority();
+  }
+  auto layout = source.CaptureAdmittedContentLayout(package, scope, error);
+  if (!layout) return {};
+  // Physical metadata IO intentionally runs outside the set mutex. Join its
+  // original scope again so a concurrent checkpoint handoff cannot return a
+  // newly issued old-epoch layout after the old admission has closed.
+  std::unique_lock lock(state_->mutex, std::try_to_lock);
+  if (!lock.owns_lock()) { error = Error(std::errc::device_or_resource_busy); return {}; }
+  if (!state_->accepting || state_->CensusAuthority() != scope) {
+    error = Error(std::errc::operation_canceled); return {};
+  }
+  return layout;
+}
+std::unique_ptr<HostStorageContentSnapshot>
+SnapshotPublicationSet::CaptureContentSnapshotForCM(
+    const HostStorageRoot &source, const std::filesystem::path &package,
+    std::error_code &error) const {
+  error.clear();
+  if (global_critical_region::is_held_by_current_thread()) {
+    error = Error(std::errc::operation_not_permitted);
+    return {};
+  }
+  try {
+    auto captured = std::make_unique<HostStorageContentSnapshot::State>();
+    captured->owner = shared_from_this();
+    captured->layout = CaptureContentLayoutForCM(source, package, error);
+    if (!captured->layout) {
+      return {};
+    }
+    uint64_t total = 0;
+    for (const auto &entry : captured->layout->entries()) {
+      if (entry.relative.empty()) {
+        continue;
+      } // genuine implicit directory
+      if (entry.directory) {
+        captured->AddDirectory(entry);
+        continue;
+      }
+      if (captured->tokens.size() ==
+              HostStorageRoot::kMaximumSnapshotBatchTokens ||
+          entry.bytes > HostStorageRoot::kMaximumSnapshotBatchBytes - total) {
+        error = Error(std::errc::file_too_large);
+        return {};
+      }
+      std::shared_ptr<const HostStorageSnapshotToken> token;
+      std::shared_ptr<const HostStorageSnapshotToken> actual;
+      {
+        // Select only the genuine issued member/latest authority, under the
+        // existing set lock. No raw-root fallback or publication-cache entry.
+        auto state = state_;
+        std::unique_lock lock(state->mutex, std::try_to_lock);
+        if (!lock.owns_lock()) {
+          error = Error(std::errc::device_or_resource_busy);
+          return {};
+        }
+        if (!state->accepting) { error = Error(std::errc::operation_canceled); return {}; }
+        const auto& authority = state->Authority(entry.relative);
+        actual = authority->CaptureSnapshot(entry.relative, entry.bytes, error);
+        if (!actual) {
+          return {};
+        }
+        if (!actual->exists() || actual->relative() != entry.relative ||
+            actual->info().file_id != entry.file ||
+            actual->info().size != entry.bytes) {
+          error = Error(std::errc::state_not_recoverable);
+          return {};
+        }
+        token = std::shared_ptr<const HostStorageSnapshotToken>(
+            new HostStorageSnapshotToken(
+                state->base, actual->relative(), true, actual->info(),
+                {actual->bytes().begin(), actual->bytes().end()}, false));
+      }
+      total += entry.bytes;
+      captured->AddFile(entry, std::move(actual), std::move(token));
+    }
+    auto result = std::unique_ptr<HostStorageContentSnapshot>(
+        new HostStorageContentSnapshot(std::move(captured)));
+    // The last validation joins complete membership with every real immutable
+    // member byte/token under the SAME native source guard, including empty.
+    if (!result->Validate(error)) {
+      return {};
+    }
+    return result;
+  } catch (const std::bad_alloc &) {
+    error = Error(std::errc::not_enough_memory);
+    return {};
+  }
+}
+std::unique_ptr<HostStorageSnapshotBatch>
+SnapshotPublicationSet::ValidateContentSnapshot(
+    const HostStorageContentSnapshot &captured, std::error_code &error,
+    bool retain_after_snapshot) const {
+  error.clear();
+  if (global_critical_region::is_held_by_current_thread() || !captured.state_ ||
+      captured.state_->owner.get() != this) {
+    error = Error(std::errc::operation_not_permitted);
+    return {};
+  }
+  auto state = state_;
+  std::unique_lock lock(state->mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    error = Error(std::errc::device_or_resource_busy);
+    return {};
+  }
+  if (!state->accepting) { error = Error(std::errc::operation_canceled); return {}; }
+  try {
+    // Both views came from this same private producer. Validate the current
+    // admission root but do NOT route a read through State::Actual/Project:
+    // those caches retain immutable publisher/retry facts for the set lifetime.
+    if (captured.state_->actual.size() != captured.state_->tokens.size()) {
+      error = Error(std::errc::state_not_recoverable);
+      return {};
+    }
+    std::vector<std::shared_ptr<const HostStorageSnapshotToken>> rebound_tokens;
+    if (state->avatar_cache) rebound_tokens.reserve(captured.state_->actual.size());
+    for (const auto& token : captured.state_->actual) {
+      auto rebound = state->CurrentProofAuthority(token);
+      if (!rebound) {
+        error = Error(std::errc::operation_canceled);
+        return {};
+      }
+      if (state->avatar_cache) rebound_tokens.push_back(std::move(rebound));
+    }
+    const auto& actual = state->avatar_cache ? rebound_tokens : captured.state_->actual;
+    std::unique_ptr<HostStorageSnapshotBatch> batch;
+    if (actual.empty()) {
+      // An empty directory is real membership, not a fabricated zero token.
+      auto guard = state->base->Mutation(error);
+      if (!guard) {
+        return {};
+      }
+      batch.reset(
+          new HostStorageSnapshotBatch(state->base, {}, {}, std::move(guard)));
+    } else {
+      batch = HostStorageRoot::ValidateJoinedSnapshotBatch(
+          state->base, actual, captured.state_->tokens, error);
+      if (!batch) {
+        return {};
+      }
+    }
+    // Use the actual latest admitted scope and borrow ONLY this batch's exact
+    // source guard. CaptureContentLayoutInternal performs its original full
+    // bounded traversal and checks, including any newly added/removed member.
+    const auto& census = state->CensusAuthority();
+    if (!census || census->state_->space != batch->root()->state_->space ||
+        !census->directory_identity()->SameEntry(
+            {}, *batch->root()->directory_identity(), {})) {
+      error = Error(std::errc::permission_denied);
+      return {};
+    }
+    auto observed = census->CaptureContentLayoutInternal(
+        {}, true, error, batch->guard_.get());
+    if (!observed) {
+      return {};
+    }
+    const auto &before = captured.state_->layout->top_info();
+    const auto &after = observed->top_info();
+    if (before.filesystem_id != after.filesystem_id ||
+        before.file_id != after.file_id || before.regular != after.regular ||
+        before.directory != after.directory || before.links != after.links ||
+        before.size != after.size ||
+        captured.state_->layout->entries() != observed->entries() ||
+        captured.state_->layout->statistics() != observed->statistics()) {
+      error = Error(std::errc::state_not_recoverable);
+      return {};
+    }
+    if(retain_after_snapshot) {
+      batch->whole_snapshot_=SnapshotFromValidatedBatch(*batch,actual,std::move(observed),error);
+      if(!batch->whole_snapshot_)return {};
+    }
+    batch->access_owner_ = state;
+    return batch;
+  } catch (const std::bad_alloc &) {
+    error = Error(std::errc::not_enough_memory);
+    return {};
+  }
+}
+
+std::unique_ptr<HostStorageSnapshotBatch>
+SnapshotPublicationSet::ValidateContentSnapshotAfterOwnPublications(
+    const HostStorageContentSnapshot& captured,
+    std::span<const std::shared_ptr<const HostStorageSnapshotToken>> current,
+    std::error_code& error,bool retain_after_snapshot) const {
+  error.clear();
+  if(global_critical_region::is_held_by_current_thread() || !captured.state_ ||
+      captured.state_->owner.get()!=this) {
+    error=Error(std::errc::operation_not_permitted);return {};
+  }
+  auto state=state_;std::unique_lock lock(state->mutex,std::try_to_lock);
+  if(!lock.owns_lock()) {error=Error(std::errc::device_or_resource_busy);return {};}
+  if(!state->accepting) {error=Error(std::errc::operation_canceled);return {};}
+  const bool created_cache = state->cache_directory_stage &&
+      state->cache_directory_stage->durable &&
+      std::ranges::find(captured.state_->layout->entries(), state->avatar_cache_directory,
+                        &ContentPackageTreeEntry::relative) ==
+          captured.state_->layout->entries().end();
+  // The earlier exact layout path still handles a genuinely unchanged
+  // checkpoint. Directory-only publication has its own real receipt.
+  if (current.empty() && !created_cache) {
+    lock.unlock();
+    return ValidateContentSnapshot(captured, error, retain_after_snapshot);
+  }
+  if(current.size()>HostStorageRoot::kMaximumSnapshotBatchTokens ||
+      captured.state_->actual.size()!=captured.state_->tokens.size()) {
+    error=Error(std::errc::invalid_argument);return {};
+  }
+  try {
+    std::map<std::string,size_t> baseline;
+    for(size_t i=0;i<captured.state_->tokens.size();++i) {
+      const auto& token=captured.state_->tokens[i];
+      const auto key=State::SlotKey(token->relative());
+      // Unadmitted nested members are immutable dependencies of the census.
+      if(key.empty())continue;
+      if(!baseline.emplace(key,i).second) {
+        error=Error(std::errc::state_not_recoverable);return {};
+      }
+    }
+    std::map<std::string,std::shared_ptr<const HostStorageSnapshotToken>> updates;
+    std::map<std::string,std::shared_ptr<const HostStorageSnapshotToken>> physical;
+    bool changed_cache_directory = false;
+    for(const auto& token:current) {
+      const auto key=token?State::SlotKey(token->relative()):std::string{};
+      const auto slot=state->slots.find(key);
+      const auto pair=state->pairs.find(token);
+      if(key.empty() || token->root()!=state->base ||
+          slot==state->slots.end() || pair==state->pairs.end() ||
+          pair->first.get()!=token.get() || !slot->second.last ||
+          !slot->second.last->published || !slot->second.last->durable ||
+          slot->second.last->error || slot->second.last->current!=pair->second ||
+          !updates.emplace(key,token).second) {
+        error=Error(std::errc::invalid_argument);return {};
+      }
+      const auto original=state->pairs.find(slot->second.before);
+      if(original==state->pairs.end() ||
+          original->first.get()!=slot->second.before.get()) {
+        error=Error(std::errc::state_not_recoverable);return {};
+      }
+      const auto found=baseline.find(key);
+      if(found==baseline.end()) {
+        if(original->second->exists()) {
+          error=Error(std::errc::state_not_recoverable);return {};
+        }
+      } else {
+        const auto& before=captured.state_->actual[found->second];
+        // Both tokens are genuinely issued; differing ASCII-fold flags do not
+        // change their exact original physical tuple and complete byte facts.
+        const auto& expected=*original->second;
+        const auto& a=before->info();const auto& b=expected.info();
+        if(!expected.exists() || before->relative()!=expected.relative() ||
+            a.filesystem_id!=b.filesystem_id || a.file_id!=b.file_id ||
+            a.size!=b.size || a.regular!=b.regular || a.links!=b.links ||
+            before->bytes().size()!=expected.bytes().size() ||
+            !std::equal(before->bytes().begin(),before->bytes().end(),expected.bytes().begin())) {
+          error=Error(std::errc::state_not_recoverable);return {};
+        }
+      }
+      physical.emplace(key,pair->second);
+      changed_cache_directory |= pair->second->root() == state->avatar_cache;
+    }
+    std::vector<std::shared_ptr<const HostStorageSnapshotToken>> actual,tokens;
+    std::map<std::filesystem::path,const ContentPackageTreeEntry*> unchanged;
+    for(const auto& entry:captured.state_->layout->entries()) {
+      if(entry.relative.empty())continue;
+      const auto key=State::SlotKey(entry.relative);
+      if(!updates.contains(key))unchanged.emplace(entry.relative,&entry);
+    }
+    uint64_t total=0;
+    const auto append=[&](const auto& native,const auto& projected) {
+      if(tokens.size()==HostStorageRoot::kMaximumSnapshotBatchTokens ||
+          native->bytes().size()>HostStorageRoot::kMaximumSnapshotBatchBytes-total) {
+        error=Error(std::errc::file_too_large);return false;
+      }
+      auto held = state->CurrentProofAuthority(native);
+      if (!held || !RootDescendsFrom(held->root(), state->base)) {
+        error=Error(std::errc::operation_canceled);return false;
+      }
+      total += native->bytes().size();
+      actual.push_back(std::move(held));
+      tokens.push_back(projected);
+      return true;
+    };
+    for(size_t i=0;i<captured.state_->actual.size();++i) {
+      if(!updates.contains(State::SlotKey(captured.state_->tokens[i]->relative())) &&
+          !append(captured.state_->actual[i],captured.state_->tokens[i]))return {};
+    }
+    for(const auto& [key,token]:updates)if(!append(physical.at(key),token))return {};
+    std::unique_ptr<HostStorageSnapshotBatch> batch;
+    if (actual.empty()) {
+      auto guard = state->base->Mutation(error);
+      if (!guard) return {};
+      batch.reset(new HostStorageSnapshotBatch(state->base, {}, {}, std::move(guard)));
+    } else {
+      batch = HostStorageRoot::ValidateJoinedSnapshotBatch(state->base, actual, tokens, error);
+    }
+    if(!batch)return {};
+    const auto& census = state->CensusAuthority();
+    if(!census || census->state_->space!=batch->root()->state_->space ||
+        !census->directory_identity()->SameEntry({},*batch->root()->directory_identity(),{})) {
+      error=Error(std::errc::permission_denied);return {};
+    }
+    auto observed=census->CaptureContentLayoutInternal({},true,error,batch->guard_.get());
+    if(!observed)return {};
+    const auto& before=captured.state_->layout->top_info();const auto& after=observed->top_info();
+    const bool root_links = before.links == after.links ||
+        (created_cache && after.links > before.links && after.links - before.links == 1);
+    if(before.filesystem_id!=after.filesystem_id || before.file_id!=after.file_id ||
+        before.regular!=after.regular || before.directory!=after.directory || !root_links) {
+      error=Error(std::errc::state_not_recoverable);return {};
+    }
+    std::map<std::filesystem::path,const HostStorageSnapshotToken*> expected;
+    for(const auto& token:tokens)if(token->exists())expected.emplace(token->relative(),token.get());
+    size_t regular=0;
+    bool saw_created_cache = false;
+    for(const auto& entry:observed->entries()) {
+      if(entry.relative.empty()) {
+        // Own rename may change directory size/time, never its mode/type.
+        const auto& entries=captured.state_->layout->entries();
+        const auto original=std::find_if(entries.begin(),entries.end(),[](const auto& row){return row.relative.empty();});
+        if(original==entries.end() || entry.mode!=original->mode || entry.directory!=original->directory) {
+          error=Error(std::errc::state_not_recoverable);return {};
+        }
+        continue;
+      }
+      if(const auto old=unchanged.find(entry.relative);old!=unchanged.end()) {
+        const auto& original = *old->second;
+        const bool cache_directory = changed_cache_directory &&
+                                     entry.relative == state->avatar_cache_directory;
+        // Changing children may update the cache directory's native size and
+        // write time. Its exact directory identity and mode stay fixed.
+        const bool matched = cache_directory
+            ? entry.directory && original.directory && entry.file == original.file &&
+                  entry.mode == original.mode
+            : entry == original;
+        if (!matched) {
+          error=Error(std::errc::state_not_recoverable);return {};
+        }
+        unchanged.erase(old);
+      } else if (entry.directory) {
+        if (!created_cache || entry.relative != state->avatar_cache_directory ||
+            entry.file != state->cache_directory_stage->file) {
+          error = Error(std::errc::state_not_recoverable);
+          return {};
+        }
+        saw_created_cache = true;
+      }
+      if(entry.directory)continue;
+      const auto found=expected.find(entry.relative);
+      if(found==expected.end() || entry.file!=found->second->info().file_id ||
+          entry.bytes!=found->second->info().size) {
+        error=Error(std::errc::state_not_recoverable);return {};
+      }
+      ++regular;
+    }
+    if(regular!=expected.size() || !unchanged.empty() ||
+       (created_cache && !saw_created_cache)) {
+      error=Error(std::errc::state_not_recoverable);return {};
+    }
+    if(retain_after_snapshot) {
+      batch->whole_snapshot_=SnapshotFromValidatedBatch(*batch,actual,std::move(observed),error);
+      if(!batch->whole_snapshot_)return {};
+    }
+    batch->access_owner_=state;
+    return batch;
+  } catch(const std::bad_alloc&) {error=Error(std::errc::not_enough_memory);return {};}
+}
+
+std::shared_ptr<const HostStorageContentSnapshot>
+SnapshotPublicationSet::SnapshotFromValidatedBatch(const HostStorageSnapshotBatch& batch,
+    const std::vector<std::shared_ptr<const HostStorageSnapshotToken>>& actual,
+    std::unique_ptr<HostStorageContentLayout> layout,std::error_code& error) const {
+  error.clear();
+  if(!layout || actual.size()!=batch.tokens().size() || batch.root()!=state_->base ||
+      !batch.guard_ || !batch.guard_->IsOwnedByCurrentThread()) {
+    error=Error(std::errc::operation_not_permitted);return {};
+  }
+  try {
+    auto next=std::make_unique<HostStorageContentSnapshot::State>();
+    next->owner=shared_from_this();next->layout=std::move(layout);
+    std::map<std::filesystem::path,size_t> rows;
+    for(size_t i=0;i<actual.size();++i)if(actual[i]->exists()) {
+      if(!rows.emplace(actual[i]->relative(),i).second) {
+        error=Error(std::errc::state_not_recoverable);return {};
+      }
+    }
+    for(const auto& entry:next->layout->entries()) {
+      if(entry.relative.empty())continue;
+      if(entry.directory) {
+        next->AddDirectory(entry);
+        continue;
+      }
+      const auto found=rows.find(entry.relative);
+      if(found==rows.end()) {
+        error=Error(std::errc::state_not_recoverable);return {};
+      }
+      const auto i=found->second;
+      if(!actual[i] || !batch.tokens()[i] || actual[i]->info().file_id!=entry.file ||
+          actual[i]->info().size!=entry.bytes) {
+        error=Error(std::errc::state_not_recoverable);return {};
+      }
+      next->AddFile(entry,actual[i],batch.tokens()[i]);
+    }
+    if(next->tokens.size()!=rows.size()) {
+      error=Error(std::errc::state_not_recoverable);return {};
+    }
+    return std::shared_ptr<const HostStorageContentSnapshot>(new HostStorageContentSnapshot(std::move(next)));
+  } catch(const std::bad_alloc&) {error=Error(std::errc::not_enough_memory);return {};}
+}
+std::shared_ptr<const HostStorageContentLayout::Binding>
+HostStorageContentLayout::BindWithOwnSnapshot(std::shared_ptr<const HostStorageRoot> source,
+    const std::filesystem::path& package,const HostStorageSnapshotBatch& batch,
+    std::shared_ptr<const HostStorageSnapshotToken> header,std::error_code& error) {
+  if(!batch.whole_snapshot_){error=Error(std::errc::permission_denied);return {};}
+  return BindWithSnapshot(std::move(source),package,*batch.whole_snapshot_,batch,std::move(header),error);
+}
+std::shared_ptr<const HostStorageContentLayout::Binding>
+HostStorageContentLayout::BindWithSnapshot(std::shared_ptr<const HostStorageRoot> source,
+    const std::filesystem::path& package,const HostStorageContentSnapshot& captured,
+    const HostStorageSnapshotBatch& batch,std::shared_ptr<const HostStorageSnapshotToken> header,
+    std::error_code& error) {
+  error.clear();
+  // whole_snapshot_ is minted ONLY by the existing full-census continuation
+  // validator. An arbitrary equal token array/empty ValidateSnapshotBatch is
+  // not that proof. The successor clone preserves these exact immutable
+  // layout/actual/projected tuples while replacing only its operation owner.
+  if(global_critical_region::is_held_by_current_thread() || !source || !header ||
+      source->state_->snapshot_namespace || source->is_guest_private() ||
+      !batch.guard_ || !batch.guard_->IsOwnedByCurrentThread() || !batch.root_ || !batch.whole_snapshot_ ||
+      !captured.state_ || captured.state_->layout!=batch.whole_snapshot_->state_->layout ||
+      captured.state_->actual!=batch.whole_snapshot_->state_->actual ||
+      captured.state_->tokens!=batch.whole_snapshot_->state_->tokens ||
+      batch.root_->state_->space!=source->state_->space || !source->directory_identity() ||
+      !batch.root_->directory_identity() || !source->directory_identity()->SameEntry(package,*batch.root_->directory_identity(),{})) {
+    error=Error(std::errc::permission_denied);return {};
+  }
+  for(auto* at=source.get();at;at=at->state_->parent.get())if(at->state_->snapshot_namespace){
+    error=Error(std::errc::permission_denied);return {};
+  }
+  bool descendant=false;
+  for(auto* at=batch.root_.get();at;at=at->state_->parent.get())if(at==source.get()){descendant=true;break;}
+  if(!descendant){error=Error(std::errc::permission_denied);return {};}
+  // Exact Header bytes still need their source-owned borrowed-guard join:
+  // unlike the full census, this batch has no persisted external-Header
+  // receipt. This reads Header metadata bytes only, never member payloads.
+  error=HostStorageRoot::ValidateContentMetadataHeaderCoordinate(*source,package,*header,*batch.guard_);
+  if(error)return {};
+  try {
+    auto out=std::make_unique<Binding::Data>();out->source=std::move(source);out->package=package;
+    out->package_identity=batch.root_->directory_identity();out->entries=captured.layout().entries();
+    out->header_info=header->info();out->header.assign(header->bytes().begin(),header->bytes().end());
+    return std::shared_ptr<const Binding>(new Binding(std::move(out)));
+  }catch(const std::bad_alloc&){error=Error(std::errc::not_enough_memory);return {};}
 }
 bool SnapshotPublicationSet::RootDescendsFrom(std::shared_ptr<const HostStorageRoot> root,
     const std::shared_ptr<const HostStorageRoot>& source) {
@@ -10174,6 +11876,7 @@ std::shared_ptr<const HostStorageSnapshotToken> SnapshotPublicationSet::AttachTh
   }
   std::unique_lock lock(state->mutex, std::try_to_lock);
   if (!lock.owns_lock()) { error = Error(std::errc::device_or_resource_busy); return {}; }
+  if (!state->accepting) { error = Error(std::errc::operation_canceled); return {}; }
   const auto leaf = State::FlatKey(actual->relative());
   if (state->slots.contains(leaf)) { error = Error(std::errc::file_exists); return {}; }
   try {
@@ -10199,15 +11902,18 @@ std::shared_ptr<const HostStorageSnapshotToken> SnapshotPublicationSet::Capture(
     const std::filesystem::path& leaf, uint64_t maximum, std::error_code& error,
     bool ascii_folded) const {
   error.clear(); auto state = state_;
-  if (global_critical_region::is_held_by_current_thread() || State::FlatKey(leaf).empty()) {
+  if (global_critical_region::is_held_by_current_thread() || State::SlotKey(leaf).empty()) {
     error = Error(std::errc::invalid_argument); return {};
   }
   std::unique_lock lock(state->mutex, std::try_to_lock);
   if (!lock.owns_lock()) { error = Error(std::errc::device_or_resource_busy); return {}; }
+  if (!state->accepting) { error = Error(std::errc::operation_canceled); return {}; }
   try {
-    const auto slot = state->slots.find(State::FlatKey(leaf));
-    const auto& authority = slot != state->slots.end() && slot->second.authority
-        ? slot->second.authority : state->latest;
+    if (leaf.has_parent_path() && !state->slots.contains(State::SlotKey(leaf))) {
+      error = Error(std::errc::permission_denied);
+      return {};
+    }
+    const auto& authority = state->Authority(leaf);
     auto actual = authority->CaptureSnapshot(leaf, maximum, error, ascii_folded);
     return actual ? state->Project(actual) : nullptr;
   } catch (const std::bad_alloc&) {
@@ -10222,6 +11928,7 @@ std::optional<RetainedFileMetadata> SnapshotPublicationSet::ObserveRetainedMetad
   }
   std::unique_lock lock(state->mutex,std::try_to_lock);
   if (!lock.owns_lock()) { error=Error(std::errc::device_or_resource_busy); return {}; }
+  if (!state->accepting) { error=Error(std::errc::operation_canceled); return {}; }
   auto actual=state->Actual(token,error); if (!actual) return {};
   if (!actual->exists()) { error=Error(std::errc::no_such_file_or_directory); return {}; }
   auto file=actual->root()->OpenFile(actual->relative(),FileAccess::kGenericRead,error);
@@ -10239,13 +11946,21 @@ SnapshotPublicationReceipt SnapshotPublicationSet::Publish(
     const SnapshotRecoveryOwner& recovery,
     std::shared_ptr<const HostStorageSnapshotToken> expected,
     std::span<const uint8_t> intended, const std::atomic<bool>* canceled) {
+  return PublishInternal(recovery, std::move(expected), intended, canceled, false);
+}
+SnapshotPublicationReceipt SnapshotPublicationSet::PublishInternal(
+    const SnapshotRecoveryOwner& recovery,
+    std::shared_ptr<const HostStorageSnapshotToken> expected,
+    std::span<const uint8_t> intended, const std::atomic<bool>* canceled,
+    bool stop_during_avatar_asset_write) {
   SnapshotPublicationReceipt result; auto state = state_;
   if (global_critical_region::is_held_by_current_thread()) {
     result.error = Error(std::errc::operation_not_permitted); return result;
   }
   std::unique_lock lock(state->mutex, std::try_to_lock);
   if (!lock.owns_lock()) { result.error = Error(std::errc::device_or_resource_busy); return result; }
-  const auto i = expected ? state->slots.find(State::FlatKey(expected->relative())) : state->slots.end();
+  if (!state->accepting) { result.error = Error(std::errc::operation_canceled); return result; }
+  const auto i = expected ? state->slots.find(State::SlotKey(expected->relative())) : state->slots.end();
   if (i == state->slots.end()) { result.error = Error(std::errc::invalid_argument); return result; }
   auto& slot = i->second;
   if (!State::Same(*expected, *slot.before)) {
@@ -10285,7 +12000,8 @@ SnapshotPublicationReceipt SnapshotPublicationSet::Publish(
     slot.submitted_kind = SnapshotMutationKind::kWrite;
     slot.submitted_expected = expected;
   }
-  slot.prepared = SnapshotPublisher::Prepare(recovery, actual, slot.submitted_bytes, canceled);
+  slot.prepared = SnapshotPublisher::PrepareInternal(recovery, actual, slot.submitted_bytes,
+      canceled, {}, {}, PrivateSnapshotPurpose::kOrdinary, {}, stop_during_avatar_asset_write);
   // Keep the real Prepared object BEFORE Commit. If a result copy allocation
   // throws after CAS, its actual receipt remains retained in this slot. Such
   // exceptions propagate to the complete durable-intent owner's uncertainty
@@ -10303,7 +12019,8 @@ SnapshotPublicationReceipt SnapshotPublicationSet::Delete(
   }
   std::unique_lock lock(state->mutex, std::try_to_lock);
   if (!lock.owns_lock()) { result.error = Error(std::errc::device_or_resource_busy); return result; }
-  const auto i = expected ? state->slots.find(State::FlatKey(expected->relative())) : state->slots.end();
+  if (!state->accepting) { result.error = Error(std::errc::operation_canceled); return result; }
+  const auto i = expected ? state->slots.find(State::SlotKey(expected->relative())) : state->slots.end();
   if (i == state->slots.end()) { result.error = Error(std::errc::invalid_argument); return result; }
   auto& slot = i->second;
   if (!State::Same(*expected, *slot.before)) {
@@ -10339,6 +12056,7 @@ HostStorageRoot::ReplaceResult SnapshotPublicationSet::RetryDurability(
   }
   std::unique_lock lock(state->mutex, std::try_to_lock);
   if (!lock.owns_lock()) { result.error = Error(std::errc::device_or_resource_busy); return result; }
+  if (!state->accepting) { result.error = Error(std::errc::operation_canceled); return result; }
   try {
     auto actual = state->Actual(current, result.error);
     if (!actual) { return result; }
@@ -10346,7 +12064,7 @@ HostStorageRoot::ReplaceResult SnapshotPublicationSet::RetryDurability(
       result.published = true;
       result.current = current;
     }
-    const auto i = state->slots.find(State::FlatKey(current->relative()));
+    const auto i = state->slots.find(State::SlotKey(current->relative()));
     // Only this exact member's actual publication receipt admits a retry.
     // A newly observed equal file or an unrelated model dependency cannot
     // acquire a publication claim merely because its bytes happen to match.
@@ -10356,6 +12074,12 @@ HostStorageRoot::ReplaceResult SnapshotPublicationSet::RetryDurability(
     }
     auto& receipt = *i->second.last;
     result = actual->root()->RetrySnapshotDurability(actual);
+    if (!result.error && result.durable && !receipt.durable &&
+        receipt.kind == SnapshotMutationKind::kWrite &&
+        actual->root()->IsAdmittedAvatarAsset(actual->relative())) {
+      result.error = i->second.submitted_recovery->FlushDirectory();
+      result.durable = !result.error;
+    }
     // Keep the real result BEFORE a projected token/result allocation. A
     // later exact Publish/Delete retry must report this reconciled durability
     // without repeating the physical CAS or retaining its prior fsync error.
@@ -10381,6 +12105,7 @@ HostStorageDurableObservation SnapshotPublicationSet::ObserveDurability(
   }
   std::unique_lock lock(state->mutex, std::try_to_lock);
   if (!lock.owns_lock()) { result.error = Error(std::errc::device_or_resource_busy); return result; }
+  if (!state->accepting) { result.error = Error(std::errc::operation_canceled); return result; }
   try {
     auto actual = state->Actual(token, result.error);
     return actual ? actual->root()->ObserveSnapshotDurability(*actual) : result;
@@ -10397,6 +12122,7 @@ std::unique_ptr<HostStorageSnapshotBatch> SnapshotPublicationSet::Validate(
   }
   std::unique_lock lock(state->mutex, std::try_to_lock);
   if (!lock.owns_lock()) { error = Error(std::errc::device_or_resource_busy); return {}; }
+  if (!state->accepting) { error = Error(std::errc::operation_canceled); return {}; }
   try {
     std::vector<std::shared_ptr<const HostStorageSnapshotToken>> actual;
     actual.reserve(tokens.size());
@@ -10413,5 +12139,74 @@ std::unique_ptr<HostStorageSnapshotBatch> SnapshotPublicationSet::Validate(
     error = Error(std::errc::not_enough_memory); return {};
   }
 }
+
+std::unique_ptr<HostStorageSnapshotBatch> SnapshotPublicationSet::ProjectAvatarCacheModelBatch(
+    std::unique_ptr<HostStorageSnapshotBatch> complete,
+    std::vector<std::shared_ptr<const HostStorageSnapshotToken>> model_tokens,
+    std::error_code& error) const try {
+  error.clear();
+  if (global_critical_region::is_held_by_current_thread() || !complete ||
+      complete->root() != state_->base || complete->access_owner_.get() != state_.get() ||
+      !complete->whole_snapshot_ || !complete->guard_ || !complete->guard_->IsOwnedByCurrentThread()) {
+    error = Error(std::errc::operation_not_permitted);
+    return {};
+  }
+  std::unique_lock lock(state_->mutex, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    error = Error(std::errc::device_or_resource_busy);
+    return {};
+  }
+  if (!state_->accepting) {
+    error = Error(std::errc::operation_canceled);
+    return {};
+  }
+  const auto entries = complete->whole_snapshot_->layout().entries();
+  const auto& current = complete->tokens();
+  std::vector<std::optional<FileInfo>> model_metadata;
+  model_metadata.reserve(model_tokens.size());
+  std::set<std::string> selected;
+  for (const auto& token : model_tokens) {
+    const auto key = token ? State::FlatKey(token->relative()) : std::string{};
+    if (key.empty() || token->root() != state_->base || !selected.insert(key).second) {
+      error = Error(std::errc::invalid_argument);
+      return {};
+    }
+    const auto issued = state_->pairs.find(token);
+    if (issued == state_->pairs.end() || issued->first.get() != token.get()) {
+      error = Error(std::errc::permission_denied);
+      return {};
+    }
+    if (!token->exists()) {
+      // The complete tree attests absence, including a case-folded lookup
+      // that could otherwise mistake a directory or differently cased file.
+      if (std::ranges::any_of(entries, [&](const auto& row) {
+            return State::FlatKey(row.relative) == key;
+          })) {
+        error = Error(std::errc::state_not_recoverable);
+        return {};
+      }
+      model_metadata.emplace_back();
+      continue;
+    }
+    const auto observed = std::ranges::find(current, token->relative(), &HostStorageSnapshotToken::relative);
+    if (observed == current.end() || !State::Same(**observed, *token, false)) {
+      error = Error(std::errc::state_not_recoverable);
+      return {};
+    }
+    model_metadata.push_back(complete->metadata()[observed - current.begin()]);
+  }
+  // Keep the actual complete after-census and guard. The model and its flat
+  // VFS consumer still receive their exact original tokens in their order.
+  auto projected = std::unique_ptr<HostStorageSnapshotBatch>(new HostStorageSnapshotBatch(
+      complete->root(), std::move(model_tokens), std::move(model_metadata), std::move(complete->guard_)));
+  projected->whole_snapshot_ = std::move(complete->whole_snapshot_);
+  projected->access_owner_ = std::move(complete->access_owner_);
+  return projected;
+} catch (const std::bad_alloc&) {
+  error = Error(std::errc::not_enough_memory);
+  return {};
+}
+
+#include "xenia/base/managed_media_copy_owner_internal.inc"
 
 }  // namespace xe::filesystem

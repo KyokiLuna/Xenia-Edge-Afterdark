@@ -92,6 +92,9 @@ std::error_code ValidateStreamMembers(std::span<const ContentPackageStreamMember
 bool ValidPackage(const std::filesystem::path&);
 std::filesystem::path Target(const Record&);
 bool ValidNonce(std::string_view);
+// An AvatarAssets directory construction stage belongs to profile replay.
+inline constexpr std::string_view kAvatarCacheStagePrefix = "avatar-cache-";
+bool IsAvatarCacheStageLeaf(std::string_view);
 std::array<uint8_t, 32> Digest(std::span<const uint8_t>, std::error_code&);
 std::vector<uint8_t> Encode(const Record&, std::error_code&);
 bool Decode(std::span<const uint8_t>, Record&, std::error_code&);

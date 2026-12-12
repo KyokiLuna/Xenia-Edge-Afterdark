@@ -8,19 +8,27 @@
  */
 
 #include <atomic>
+#include <array>
 #include <charconv>
 #include <cstdlib>
 #include <utility>
 #include <functional>
 
 #include "xenia/base/logging.h"
+#include "xenia/base/native_system_ui_trace.h"
 #include "xenia/base/string.h"
 #include "xenia/base/utf8.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/info/file.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/native_avatar_service.h"
+#include "xenia/kernel/native_content_storage_driver.h"
 #include "xenia/kernel/native_media_service.h"
 #include "xenia/kernel/native_content_resolve.h"
+#include "xenia/kernel/native_profile_creation_worker.h"
+#include "xenia/kernel/native_profile_identity_owner.h"
+#include "xenia/kernel/native_profile_save_owner.h"
+#include "xenia/kernel/xam/content_source.h"
 #include "xenia/vfs/file_open_context.h"
 #include "xenia/kernel/util/guest_io_buffer.h"
 #include "xenia/kernel/util/io_request_completion.h"
@@ -29,6 +37,7 @@
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_threading.h"
 #include "xenia/kernel/xevent.h"
+#include "xenia/kernel/xam/initial_profile_stfs_mount.h"
 #include "xenia/kernel/xfile.h"
 #include "xenia/kernel/xstfs_device.h"
 #include "xenia/kernel/xiocompletion.h"
@@ -123,8 +132,8 @@ template <typename Transfer,
 static X_STATUS SubmitRequest(
     const object_ref<XFile>& file, const object_ref<XEvent>& ev,
     uint32_t apc_routine, uint32_t apc_context, X_IO_STATUS_BLOCK* status_block,
-    uint32_t status_block_address, bool pends, Transfer transfer,
-    Publish publish_status = {},
+    uint32_t status_block_address, bool pends, bool may_mutate,
+    Transfer transfer, Publish publish_status = {},
     util::InlineIoFailurePolicy inline_failure =
         util::InlineIoFailurePolicy::kRejectWithoutCompletion) {
   auto thread = retain_object(XThread::GetCurrentThread());
@@ -186,11 +195,17 @@ static X_STATUS SubmitRequest(
   // Allocate all queued closures before changing guest pending/event state.
   std::function<void(bool)> posted_body;
   std::function<void()> resource_failure;
+  std::function<X_STATUS()> observed_result;
   if (pends && InvokeHostCall([&] {
         posted_body = [complete](bool cancelled) { complete(true, cancelled); };
         resource_failure = [complete] {
           complete(true, false, X_STATUS_INSUFFICIENT_RESOURCES);
         };
+        if (may_mutate) {
+          observed_result = [completion] {
+            return completion->CheckpointEffectStatus(true);
+          };
+        }
       }) != HostCallOutcome::kReturned) {
     return X_STATUS_INSUFFICIENT_RESOURCES;
   }
@@ -231,7 +246,8 @@ static X_STATUS SubmitRequest(
       if (XFAILED(published)) { return published; }
     }
     file->PostIo(thread.get(), std::move(posted_body), {},
-                 std::move(resource_failure));
+                 std::move(resource_failure), std::move(observed_result),
+                 may_mutate);
     return X_STATUS_PENDING;
   }
   X_STATUS status = complete(false, false);
@@ -373,13 +389,12 @@ static void NoteXeFuTitle(std::string_view path) {
 // component.
 constexpr uint32_t kIoOpenTargetDirectory = 0x4;
 
-dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
-                                  pointer_t<X_OBJECT_ATTRIBUTES> object_attrs,
-                                  pointer_t<X_IO_STATUS_BLOCK> io_status_block,
-                                  lpqword_t allocation_size_ptr,
-                                  dword_t file_attributes, dword_t share_access,
-                                  dword_t creation_disposition,
-                                  dword_t create_options, dword_t options) {
+static dword_result_t IoCreateFileImpl(
+    lpdword_t handle_out, dword_t desired_access,
+    pointer_t<X_OBJECT_ATTRIBUTES> object_attrs,
+    pointer_t<X_IO_STATUS_BLOCK> io_status_block, lpqword_t allocation_size_ptr,
+    dword_t file_attributes, dword_t share_access, dword_t creation_disposition,
+    dword_t create_options, dword_t options, bool native_nt_create) {
   uint64_t allocation_size = 0;  // is this correct???
   if (allocation_size_ptr) {
     allocation_size = *allocation_size_ptr;
@@ -391,30 +406,56 @@ dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
   }
   assert_not_null(handle_out);
 
-  // A null name opens what the root directory handle refers to. That's how a
-  // file is reopened from a handle.
-  auto object_name =
-      util::TranslateAnsiStringPointer(kernel_memory(), object_attrs->name_ptr);
+  vfs::FileOpenContext native_open_context;
+  using VideoDisposition = NativeMediaService::DashVideoFileOpenDisposition;
+  NativeMediaService::DashVideoFileOpenAdmission video_open;
+  auto video_disposition = VideoDisposition::kUnrelated;
+  if constexpr (NativeMediaService::kEnableStockDashVideoOpen) {
+    if (native_nt_create) {
+      video_disposition = NativeMediaService::CaptureDashVideoFileOpen(
+          kernel_state(), native_open_context, video_open);
+    }
+  }
+  const bool selected_video = video_disposition == VideoDisposition::kAdmitted;
+  // A known worker can reach this import after its source was withdrawn.
+  // Its failure cannot be retried through ordinary pathname resolution.
+  constexpr X_STATUS kSelectedSourceUnavailable = X_STATUS(0xC000009D);
+  if (video_disposition == VideoDisposition::kKnownUnavailable ||
+      (selected_video && (object_attrs->root_directory != 0 ||
+                          !native_open_context.expected_device ||
+                          !video_open.use || video_open.path.empty()))) {
+    if (io_status_block) {
+      WriteIoStatus(io_status_block, kSelectedSourceUnavailable, 0);
+    }
+    *handle_out = 0;
+    return kSelectedSourceUnavailable;
+  }
 
   vfs::Entry* root_entry = nullptr;
   object_ref<XFile> root_file;
-
   const bool has_root_handle =
       object_attrs->root_directory != kObDosDevicesRoot &&  // ObDosDevices
       object_attrs->root_directory != 0;
 
-  // Compute path, possibly attrs relative.
-  auto target_path = util::TranslateAnsiPath(kernel_memory(), object_name);
-  // A name relative to a directory handle is never under \??\.
-  if (!has_root_handle) {
-    xeObCaptureFilePathForCaller(target_path, object_attrs->root_directory);
-  }
-
-  // Enforce that the path is ASCII.
-  if (!IsValidPath(xeObDosPathValidationView(
-          target_path, object_attrs->root_directory), false)) {
-    XELOGFS("NtCreateFile({}) = OBJECT_NAME_INVALID", target_path);
-    return X_STATUS_OBJECT_NAME_INVALID;
+  std::string target_path;
+  if (selected_video) {
+    // The stock USB provider supplies UTF-8. Preserve the authenticated bytes
+    // read by this worker without generic ANSI trimming or rebinding.
+    target_path = std::move(video_open.path);
+  } else {
+    // A null name opens what the root directory handle refers to.
+    const auto object_name = util::TranslateAnsiStringPointer(
+        kernel_memory(), object_attrs->name_ptr);
+    target_path = util::TranslateAnsiPath(kernel_memory(), object_name);
+    // A name relative to a directory handle is never under \??\.
+    if (!has_root_handle) {
+      xeObCaptureFilePathForCaller(target_path, object_attrs->root_directory);
+    }
+    if (!IsValidPath(xeObDosPathValidationView(
+            target_path, object_attrs->root_directory), false)) {
+      XELOGFS("NtCreateFile({}) = OBJECT_NAME_INVALID", target_path);
+      return X_STATUS_OBJECT_NAME_INVALID;
+    }
   }
 
   if (has_root_handle) {
@@ -436,12 +477,38 @@ dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
   // physical source. Capture that exact owner on its original caller before
   // moving into host IO; a later same-path mount must not gain its authority.
   // Unrelated opens retain their existing ordinary namespace policy.
-  vfs::FileOpenContext native_open_context;
+  std::shared_ptr<NativeProfileSaveOwner::SettingsGpdOpen> settings_gpd_open;
   if (XSUCCEEDED(result)) {
     const auto resolve = NativeContentResolve::CaptureOpenSource(
         kernel_state(), target_path, native_open_context);
     if (resolve && XFAILED(*resolve)) { result = *resolve; }
   }
+  if (XSUCCEEDED(result)) {
+    // Exact original SAVE caller/source capsule only, before this EXISTING
+    // IO22 offload/disposition. With no installed full family owner this is
+    // inert; no path/RW intention/generic Task supplies fallback authority.
+    const auto save = NativeProfileSaveOwner::CaptureOpenSource(
+        kernel_state(), target_path, native_open_context, native_nt_create,
+        settings_gpd_open);
+    if(save && XFAILED(*save))result=*save;
+  }
+
+  if (XSUCCEEDED(result) && native_nt_create) {
+    const auto profile = NativeProfileCreationWorker::CaptureOpen(
+        kernel_state(), native_open_context);
+    if (profile && XFAILED(*profile)) { result = *profile; }
+  }
+
+  if (XSUCCEEDED(result) && native_nt_create && !has_root_handle) {
+    const auto account = NativeProfileIdentityOwner::CaptureNativeLogonAccountOpen(
+        kernel_state(), target_path, desired_access, creation_disposition,
+        native_open_context);
+    if (account && XFAILED(*account)) { result = *account; }
+  }
+
+  const auto avatar_cache_open = XSUCCEEDED(result)
+      ? NativeAvatarService::CaptureCacheOpen(kernel_state(), target_path, native_open_context)
+      : nullptr;
 
   // Attempt open (or create). The host open can block on a slow drive.
   vfs::File* vfs_file = nullptr;
@@ -449,10 +516,17 @@ dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
   if (XSUCCEEDED(result)) {
     const auto invoked = kernel_state()->RunBlockingIo(
         [&, root_owner = std::move(root_file),
-         open_context = std::move(native_open_context)]() {
+         open_context = std::move(native_open_context),
+         settings_open = std::move(settings_gpd_open)]() mutable {
           // This exact directory/Entry owner travels into the actual host
           // call. A concurrent guest close cannot invalidate raw root_entry.
           (void)root_owner;
+          // Keep the selected source counted through actual offload. Check
+          // withdrawal before the VFS verifies the current registered Device.
+          if (selected_video && !video_open.use->current()) {
+            result = kSelectedSourceUnavailable;
+            return;
+          }
           struct UnpublishedFile {
             vfs::File*& file;
             bool handed_off = false;
@@ -470,6 +544,14 @@ dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
               }
             }
           } unpublished{vfs_file};
+          if (settings_open) {
+            result = settings_open->PrepareOnOriginalIo(open_context);
+            if (XFAILED(result)) return;
+          }
+          if (avatar_cache_open) {
+            result = avatar_cache_open->PrepareOnOriginalIo(open_context);
+            if (XFAILED(result)) return;
+          }
           if (options & kIoOpenTargetDirectory) {
             result = kernel_state()->file_system()->OpenFile(
                 root_entry, xe::utf8::find_base_guest_path(target_path),
@@ -495,6 +577,9 @@ dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
               (create_options & CreateOptions::FILE_DIRECTORY_FILE) != 0,
               (create_options & CreateOptions::FILE_NON_DIRECTORY_FILE) != 0,
               &vfs_file, &file_action, open_context);
+          if (avatar_cache_open && XFAILED(result) && !vfs_file) {
+            result = avatar_cache_open->RefusedOnOriginalIo(open_context, result);
+          }
           unpublished.handed_off = XSUCCEEDED(result);
         },
         GuestScheduler::BlockingCallClass::kConcurrent);
@@ -552,6 +637,19 @@ dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
 
   return result;
 }
+
+dword_result_t IoCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
+                                  pointer_t<X_OBJECT_ATTRIBUTES> object_attrs,
+                                  pointer_t<X_IO_STATUS_BLOCK> io_status_block,
+                                  lpqword_t allocation_size_ptr,
+                                  dword_t file_attributes, dword_t share_access,
+                                  dword_t creation_disposition,
+                                  dword_t create_options, dword_t options) {
+  return IoCreateFileImpl(handle_out, desired_access, object_attrs,
+                          io_status_block, allocation_size_ptr, file_attributes,
+                          share_access, creation_disposition, create_options,
+                          options, false);
+}
 DECLARE_XBOXKRNL_EXPORT1(IoCreateFile, kFileSystem, kImplemented);
 
 dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
@@ -561,10 +659,10 @@ dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
                                   dword_t file_attributes, dword_t share_access,
                                   dword_t creation_disposition,
                                   dword_t create_options) {
-  return IoCreateFile_entry(handle_out, desired_access, object_attrs,
-                            io_status_block, allocation_size_ptr,
-                            file_attributes, share_access, creation_disposition,
-                            create_options, 0);
+  return IoCreateFileImpl(handle_out, desired_access, object_attrs,
+                          io_status_block, allocation_size_ptr, file_attributes,
+                          share_access, creation_disposition, create_options, 0,
+                          true);
 }
 DECLARE_XBOXKRNL_EXPORT1(NtCreateFile, kFileSystem, kImplemented);
 
@@ -573,10 +671,13 @@ dword_result_t NtOpenFile_entry(
     pointer_t<X_OBJECT_ATTRIBUTES> object_attributes,
     pointer_t<X_IO_STATUS_BLOCK> io_status_block, dword_t share_access,
     dword_t open_options) {
-  return NtCreateFile_entry(
-      handle_out, desired_access, object_attributes, io_status_block, nullptr,
-      0, share_access, static_cast<uint32_t>(xe::vfs::FileDisposition::kOpen),
-      open_options);
+  const auto status = IoCreateFileImpl(
+      handle_out, desired_access, object_attributes, io_status_block, nullptr, 0,
+      share_access, static_cast<uint32_t>(xe::vfs::FileDisposition::kOpen),
+      open_options, 0, false);
+  NativeAvatarService::ObserveCacheIo(
+      kernel_state(), NativeAvatarService::CacheIo::kOpen, X_STATUS(uint32_t(status)));
+  return status;
 }
 DECLARE_XBOXKRNL_EXPORT1(NtOpenFile, kFileSystem, kImplemented);
 
@@ -601,6 +702,10 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
                              byte_offset_ptr, false, &byte_offset);
   }
 
+  if(XSUCCEEDED(result)) {
+    const auto captured=NativeProfileSaveOwner::CaptureReadSource(kernel_state(),*file);
+    if(captured)result=*captured;
+  }
   if (XSUCCEEDED(result)) {
     uint32_t buffer_address = buffer.guest_address();
     uint32_t length = buffer_length;
@@ -608,9 +713,9 @@ dword_result_t NtReadFile_entry(dword_t file_handle, dword_t event_handle,
     result = SubmitRequest(
         file, ev, static_cast<uint32_t>(apc_routine_ptr), apc_context_address,
         io_status_block, io_status_block.guest_address(),
-        CompletesAsync(file.get(), length, byte_offset, false),
-        [file, buffer_address, length, byte_offset,
-         apc_context_address](uint32_t* bytes_read, util::IoTransferReceipt* receipt) {
+        CompletesAsync(file.get(), length, byte_offset, false), false,
+        [file, buffer_address, length, byte_offset, apc_context_address](
+            uint32_t* bytes_read, util::IoTransferReceipt* receipt) {
           X_STATUS status = file->Read(buffer_address, length, byte_offset,
                                        bytes_read, apc_context_address, false, receipt);
           if (XSUCCEEDED(status)) {
@@ -659,9 +764,9 @@ dword_result_t NtReadFileScatter_entry(
     result = SubmitRequest(
         file, ev, static_cast<uint32_t>(apc_routine_ptr), apc_context_address,
         io_status_block, io_status_block.guest_address(),
-        CompletesAsync(file.get(), read_length, byte_offset, false),
-        [file, segments_address, read_length, byte_offset,
-         apc_context_address](uint32_t* bytes_read, util::IoTransferReceipt* receipt) {
+        CompletesAsync(file.get(), read_length, byte_offset, false), false,
+        [file, segments_address, read_length, byte_offset, apc_context_address](
+            uint32_t* bytes_read, util::IoTransferReceipt* receipt) {
           return file->ReadScatter(segments_address, read_length, byte_offset,
                                    bytes_read, apc_context_address, false, receipt);
         });
@@ -692,6 +797,12 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
                              &byte_offset);
   }
 
+  std::shared_ptr<const vfs::FileWriteCheckpointAuthority> write_checkpoint;
+  if(XSUCCEEDED(result)) {
+    const auto captured=NativeProfileSaveOwner::CaptureWriteCheckpoint(
+        kernel_state(),*file,buffer.guest_address(),buffer_length,write_checkpoint);
+    if(captured)result=*captured;
+  }
   if (XSUCCEEDED(result)) {
     uint32_t buffer_address = buffer.guest_address();
     uint32_t length = buffer_length;
@@ -699,12 +810,12 @@ dword_result_t NtWriteFile_entry(dword_t file_handle, dword_t event_handle,
     result = SubmitRequest(
         file, ev, apc_routine, apc_context_address, io_status_block,
         io_status_block.guest_address(),
-        CompletesAsync(file.get(), length, byte_offset, true),
+        CompletesAsync(file.get(), length, byte_offset, true), true,
         [file, buffer_address, length, byte_offset,
-         apc_context_address](uint32_t* bytes_written, util::IoTransferReceipt* receipt) {
+         apc_context_address,checkpoint=std::move(write_checkpoint)](uint32_t* bytes_written, util::IoTransferReceipt* receipt) mutable {
           X_STATUS status =
               file->Write(buffer_address, length, byte_offset, bytes_written,
-                          apc_context_address, false, receipt);
+                          apc_context_address, false, receipt,std::move(checkpoint));
           if (XSUCCEEDED(status)) {
             if (auto patch = kernel_state()->xmp_volume_patch()) {
               auto host_buf = kernel_memory()->TranslateVirtual(buffer_address);
@@ -826,9 +937,9 @@ dword_result_t NtQueryFullAttributesFile_entry(
       obj_attribs->root_directory != 0) {
     root_file = kernel_state()->object_table()->LookupObject<XFile>(
         obj_attribs->root_directory);
-    assert_not_null(root_file);
-    assert_true(root_file->type() == XObject::Type::File);
-    assert_always();
+    if (!root_file) {
+      return X_STATUS_INVALID_HANDLE;
+    }
   }
 
   auto target_path = util::TranslateAnsiPath(kernel_memory(), object_name);
@@ -843,32 +954,60 @@ dword_result_t NtQueryFullAttributesFile_entry(
     return X_STATUS_OBJECT_NAME_INVALID;
   }
 
-  // Resolve the file using the virtual file system. The host lookup can block
-  // on a slow drive.
-  vfs::Entry* entry = nullptr;
-  const auto invoked = kernel_state()->RunBlockingIo(
+  auto* kernel = kernel_state();
+  auto* file_system = kernel->file_system();
+  X_STATUS status = X_STATUS_NO_SUCH_FILE;
+  vfs::File::Information information;
+  // Keep the entry live until its attributes have been captured. A valid
+  // RootDirectory anchors the same mount namespace used by NtOpenFile, so the
+  // path can cross into a registered child mount such as HDD Content.
+  const auto invoked = kernel->RunBlockingIo(
       [&]() {
-        entry = kernel_state()->file_system()->ResolvePath(target_path);
-        if (entry) {
-          entry->update();
+        auto namespace_lock = global_critical_region::AcquireDirect();
+        vfs::Entry* entry = nullptr;
+        if (root_file) {
+          auto* root = root_file->entry();
+          if (file_system->ResolvePath(root->absolute_path()) != root) {
+            status = X_STATUS_OBJECT_PATH_NOT_FOUND;
+            return;
+          }
+          if (target_path.empty()) {
+            entry = root;
+          } else {
+            if (!(root->attributes() & vfs::kFileAttributeDirectory)) {
+              status = X_STATUS_NOT_A_DIRECTORY;
+              return;
+            }
+            entry = file_system->ResolvePath(
+                xe::utf8::join_guest_paths(root->absolute_path(), target_path));
+          }
+        } else {
+          entry = file_system->ResolvePath(target_path);
         }
+        if (!entry) return;
+        entry->update();
+        information.create_timestamp = entry->create_timestamp();
+        information.access_timestamp = entry->access_timestamp();
+        information.write_timestamp = entry->write_timestamp();
+        information.change_timestamp = entry->write_timestamp();
+        information.allocation_size = entry->allocation_size();
+        information.end_of_file = entry->size();
+        information.attributes = entry->attributes();
+        status = X_STATUS_SUCCESS;
       },
       GuestScheduler::BlockingCallClass::kConcurrent);
-  if(invoked!=HostCallOutcome::kReturned)return HostCallFailureStatus(invoked);
-  if (entry) {
-    // Found.
-    file_info->creation_time = entry->create_timestamp();
-    file_info->last_access_time = entry->access_timestamp();
-    file_info->last_write_time = entry->write_timestamp();
-    file_info->change_time = entry->write_timestamp();
-    file_info->allocation_size = entry->allocation_size();
-    file_info->end_of_file = entry->size();
-    file_info->attributes = entry->attributes();
-
-    return X_STATUS_SUCCESS;
+  if (invoked != HostCallOutcome::kReturned) {
+    return HostCallFailureStatus(invoked);
   }
-
-  return X_STATUS_NO_SUCH_FILE;
+  if (XFAILED(status)) return status;
+  file_info->creation_time = information.create_timestamp;
+  file_info->last_access_time = information.access_timestamp;
+  file_info->last_write_time = information.write_timestamp;
+  file_info->change_time = information.change_timestamp;
+  file_info->allocation_size = information.allocation_size;
+  file_info->end_of_file = information.end_of_file;
+  file_info->attributes = information.attributes;
+  return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT1(NtQueryFullAttributesFile, kFileSystem, kImplemented);
 
@@ -936,15 +1075,28 @@ dword_result_t NtFlushBuffersFile_entry(
                                sizeof(X_IO_STATUS_BLOCK), true)) {
     return X_STATUS_ACCESS_VIOLATION;
   }
-  // Keep the existing per-handle request ordering and cancellation. The
-  // admitted operation now reports actual backend flush failure.
-  return SubmitRequest(
+  std::shared_ptr<NativeProfileSaveOwner::RawFlushCheckpoint> checkpoint;
+  if(const auto captured=NativeProfileSaveOwner::CaptureRawFlushCheckpoint(
+      kernel,*file,status_address,checkpoint);captured && XFAILED(*captured))return *captured;
+  // Keep the existing per-handle request ordering and cancellation. Genuine
+  // native E60 publication runs only after this actual backend Flush, on its
+  // SAME transfer carrier, before IOSB/notification/checked native own-return.
+  const auto result = SubmitRequest(
       file, nullptr, 0, 0, nullptr, status_address, !file->is_synchronous(),
-      [file](uint32_t*, util::IoTransferReceipt* receipt) { return file->Flush(receipt); },
+      true,
+      [file,checkpoint](uint32_t*, util::IoTransferReceipt* receipt) {
+        return file->Flush(receipt,checkpoint);
+      },
       [memory, status_address](X_STATUS status, uint32_t count) {
         return util::WriteGuestIoStatus(*memory, status_address, status, count);
       },
       util::InlineIoFailurePolicy::kCompleteAdmitted);
+  if (result == X_STATUS_SUCCESS && file->is_synchronous()) {
+    if (auto initial = xam::InitialProfileStfsMount::FromRawFile(*file->file())) {
+      initial->ObserveFlushReturn(*file->file(), file_handle, result);
+    }
+  }
+  return result;
 }
 DECLARE_XBOXKRNL_EXPORT1(NtFlushBuffersFile, kFileSystem, kImplemented);
 
@@ -1077,9 +1229,9 @@ dword_result_t NtDeviceIoControlFile_entry(
   }
   return SubmitRequest(
       file, event, apc_routine, apc_context, nullptr, status_address,
-      !file->is_synchronous(),
-      [file, code, input_address, input_length, output_address,
-       output_length](uint32_t* count, util::IoTransferReceipt* receipt) {
+      !file->is_synchronous(), true,
+      [file, code, input_address, input_length, output_address, output_length](
+          uint32_t* count, util::IoTransferReceipt* receipt) {
         return file->DeviceControl(code, input_address, input_length,
                                    output_address, output_length, count, receipt);
       },
@@ -1090,10 +1242,61 @@ dword_result_t NtDeviceIoControlFile_entry(
 }
 DECLARE_XBOXKRNL_EXPORT1(NtDeviceIoControlFile, kFileSystem, kImplemented);
 
+// Matching17559 BEF8 issues code92000 to its actual STFS device with an
+// eight-byte {native callback, request-owned context}. The driver invokes that
+// callback synchronously on this guest thread; it does not schedule PPC in a
+// RunBlockingIo host closure. BEB8 independently stores the inner flush HRESULT
+// in the original context and returns its own transport status.
+dword_result_t IoSynchronousDeviceIoControlRequest_entry(
+    dword_t io_control_code, lpvoid_t device_object, lpvoid_t input_buffer,
+    dword_t input_buffer_length, lpvoid_t output_buffer,
+    dword_t output_buffer_length, lpdword_t returned_length,
+    const ppc_context_t& context) {
+  if (global_critical_region::is_held_by_current_thread()) {
+    return X_STATUS_INVALID_DEVICE_REQUEST;
+  }
+  auto* kernel = kernel_state();
+  if (!kernel) { return X_STATUS_INVALID_PARAMETER; }
+  // The stock USB insertion worker checks the actual named volume with a
+  // bufferless status request. The volume owner validates the worker, shape
+  // and current source generation before reporting its availability.
+  if (uint32_t(io_control_code) == 0x002D001C) {
+    auto status = NativeContentStorageDriver::QueryPortableVolumeControl(
+        *kernel, device_object.guest_address(), *context.value());
+    if (status) {
+      return *status;
+    }
+  }
+  auto device = XStfsDevice::Lookup(*kernel, device_object.guest_address());
+  if (!device) { return X_STATUS_INVALID_PARAMETER; }
+  if (uint32_t(io_control_code) != 0x00092000) {
+    return X_STATUS_INVALID_DEVICE_REQUEST;
+  }
+  // The recovered callback protocol has no output or Information pointer.
+  // Unsupported layouts never zero caller bytes or claim a completion.
+  if (output_buffer || uint32_t(output_buffer_length) || returned_length) {
+    return X_STATUS_NOT_SUPPORTED;
+  }
+  if (uint32_t(input_buffer_length) != 8) {
+    return X_STATUS_INVALID_PARAMETER;
+  }
+  std::array<uint8_t, 8> input{};
+  const auto status = util::ReadGuestIoBuffer(*kernel->memory(),
+      input_buffer.guest_address(), input);
+  if (XFAILED(status)) { return status; }
+  return device->SynchronousDeviceControl(io_control_code, input);
+}
+DECLARE_XBOXKRNL_EXPORT1(IoSynchronousDeviceIoControlRequest, kFileSystem,
+                        kImplemented);
+
 // cache: is a host folder mounted for every title, so no STFS volume is made
 // over a cache partition and the caller's device object stays as it was.
 dword_result_t StfsCreateDevice_entry(lpvoid_t params, dword_t params_size) {
-  return XStfsDevice::Create(*kernel_state(), params.guest_address(), params_size);
+  const auto status =
+      XStfsDevice::Create(*kernel_state(), params.guest_address(), params_size);
+  NativeAvatarService::ObserveCacheIo(
+      kernel_state(), NativeAvatarService::CacheIo::kMount, status);
+  return status;
 }
 DECLARE_XBOXKRNL_EXPORT1(StfsCreateDevice, kFileSystem, kImplemented);
 
@@ -1111,7 +1314,10 @@ DECLARE_XBOXKRNL_EXPORT1(StfsControlDevice, kFileSystem, kImplemented);
 dword_result_t IoDismountVolume_entry(lpvoid_t device_object) {
   if (auto stfs = XStfsDevice::Lookup(*kernel_state(),
                                      device_object.guest_address())) {
-    return stfs->Dismount();
+    const auto status = stfs->DismountFromGuest();
+    NativeAvatarService::ObserveCacheIo(
+        kernel_state(), NativeAvatarService::CacheIo::kDismount, status);
+    return status;
   }
   if (!device_object) {
     return X_STATUS_INVALID_PARAMETER;

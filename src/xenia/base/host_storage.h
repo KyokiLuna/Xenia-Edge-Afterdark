@@ -21,6 +21,8 @@
 #include "xenia/base/filesystem.h"
 #include "xenia/base/retained_file_metadata.h"
 #include "xenia/base/mapped_memory.h"
+namespace xe::kernel::xam { class FreshProfileConEpoch; }
+namespace xe::vfs { class HostPathEntry; }
 namespace xe::filesystem {
 namespace content_package_mutation_wire { struct Record; }
 inline constexpr uint64_t kHostStorageReserve = 20ull << 30;
@@ -184,14 +186,16 @@ class HostStorageSpace : public std::enable_shared_from_this<HostStorageSpace> {
         bool content_io = false, bool ascii_folded_leaf = false,
         std::shared_ptr<const HostStorageDirectoryIdentity> namespace_origin = {},
         std::filesystem::path namespace_entry = {},
-        std::shared_ptr<const HostStorageDirectoryIdentity> namespace_tree = {});
+        std::shared_ptr<const HostStorageDirectoryIdentity> namespace_tree = {},
+        bool observe_committed_layout = false);
     bool Conflicts(
         const std::filesystem::path&, bool subtree, uint64_t filesystem,
         uint64_t file,
         const std::shared_ptr<const HostStorageFileLease>& permitted = {},
         bool allow_existing_content_io = false,
         std::shared_ptr<const HostStorageDirectoryIdentity> query_identity = {},
-        std::filesystem::path query_relative = {});
+        std::filesystem::path query_relative = {},
+        bool allow_retained_snapshot_readers = false);
     bool Reserved(const std::filesystem::path&, const FileHandleInfo&,
         const std::shared_ptr<const HostStorageFileLease>& permitted = {},
         bool allow_clean_content_overwrite = false);
@@ -215,7 +219,8 @@ class HostStorageSpace : public std::enable_shared_from_this<HostStorageSpace> {
   bool ContentNamespaceReserved(const std::filesystem::path&, bool structural,
       const std::shared_ptr<const HostStorageFileLease>& permitted,
       const std::shared_ptr<const HostStorageDirectoryIdentity>& root_identity,
-      const std::filesystem::path& relative) const;
+      const std::filesystem::path& relative,
+      const FileHandleInfo* layout_directory = nullptr) const;
   std::unique_ptr<MutationGuard> Begin(const std::filesystem::path&,
       std::error_code&, std::shared_ptr<const HostStorageDirectoryIdentity> = {});
   // Only host preparation outside inherited namespace/model/owner locks.
@@ -359,10 +364,16 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
   // nullopt declares unknown host provenance; it is denied with active
   // protection and prevents later private admission while that mount lives.
   // Empty declares a genuinely host-free guest device. No guest name resolver.
+  // A selected read-only device can use an exact managed-copy backing; the
+  // flag alone grants no access to a managed owner or its contents.
   static std::shared_ptr<const HostStorageGuestMount> AdmitGuestMount(
       std::optional<std::vector<GuestHostBacking>>, std::error_code&,
       HostStorageFailureObservation* diagnostic = nullptr,
       HostStoragePreparationWait* preparation = nullptr);
+  static std::shared_ptr<const HostStorageGuestMount> AdmitGuestMount(
+      std::optional<std::vector<GuestHostBacking>>, std::error_code&,
+      HostStorageFailureObservation* diagnostic,
+      HostStoragePreparationWait* preparation, bool selected_media_read_only);
   // Rights can only narrow. Missing children are never created implicitly.
   std::shared_ptr<HostStorageRoot> Subroot(const std::filesystem::path&,
                                            bool force_readonly,
@@ -396,10 +407,14 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
   std::error_code ResetDirectory(
       const std::filesystem::path&,
       const std::filesystem::path& preserved_leaf = {}) const;
+  enum class RenameDestinationPolicy { kExact, kGuestAsciiFolded };
   std::error_code Rename(
       const std::filesystem::path& from, const std::filesystem::path& to,
       bool replace_existing,
-      std::shared_ptr<const HostStorageFileLease> permitted = {}) const;
+      std::shared_ptr<const HostStorageFileLease> permitted = {},
+      bool* mutation_entered = nullptr,
+      RenameDestinationPolicy destination_policy =
+          RenameDestinationPolicy::kExact) const;
   // Publish a staged regular file within one parent. Replacing an existing
   // target requires a new backup name; its original inode is retained before
   // the atomic replacement. A flush error
@@ -450,8 +465,13 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
   // Actual target-namespace reservation, revalidated against this immutable
   // flat token before return. All later IO must use the returned owned view.
   // It exempts only its real permit; foreign file/tree aliases still conflict.
+  // A lifetime fence for a committed regular file may additionally allow a
+  // read-only, guarded census of its exact owning directory. The observer
+  // gains neither file-open permission nor ownership of the reservation.
+  enum class SnapshotLayoutVisibility { kExclusive, kCommittedMetadata };
   std::shared_ptr<HostStorageRoot> ReserveSnapshotFile(
-      std::shared_ptr<const HostStorageSnapshotToken>, std::error_code&) const;
+      std::shared_ptr<const HostStorageSnapshotToken>, std::error_code&,
+      SnapshotLayoutVisibility = SnapshotLayoutVisibility::kExclusive) const;
   bool IsSnapshotReservationOf(const HostStorageRoot&) const;
   // Metadata-only release after the view was retired and its actual consumers
   // drained. Retiring the view permanently prevents old callers resuming IO.
@@ -484,7 +504,8 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
   // authority. A later error can follow partial successful syncs.
   std::error_code FlushTree(
       const std::filesystem::path& relative = {}) const;
-  // Retain a bounded, source-confined native directory/member census without
+  // Relative empty observes this exact retained root. Otherwise retain a
+  // bounded, source-confined native directory/member census without
   // reading payloads or adopting the DELETE/TRUNCATE operation's authority.
   // Read-only roots and compatible live Files are allowed. Namespace/private
   // protection, actual root generation, real mount and nofollow checks remain.
@@ -504,6 +525,12 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
   friend class SnapshotRecoveryOwner;
   friend class SnapshotPublisher;
   friend class ContentMutationOwner;
+  friend class xe::vfs::HostPathEntry;
+  // Bound only to a read-only regular member opened by the signed VFS view.
+  // Snapshot CAS can replace its name while its actual descriptor is retained.
+  std::unique_ptr<FileHandle> OpenRetainedSnapshotReader(
+      const std::filesystem::path&, uint32_t access, std::error_code&) const;
+  friend class xe::kernel::xam::FreshProfileConEpoch;
   // Closed CM external-header join only. This reservation is over the real
   // Header parent, separate from the profile-root batch. Never projects its
   // token into that profile root or grants ../ / arbitrary multi-root IO.
@@ -513,8 +540,21 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
       const std::filesystem::path& exact_package,
       const std::filesystem::path& exact_header_target,
       const HostStorageSnapshotToken& actual_header) const;
+  static std::error_code ValidateContentMetadataHeaderCoordinate(
+      const HostStorageRoot&,const std::filesystem::path&,
+      const HostStorageSnapshotToken&,HostStorageSpace::MutationGuard&);
+  // Physical Header token comparison only. Both closed callers prove the
+  // SAME source/space/native guard and namespace role before this helper.
+  std::error_code ValidateContentHeaderTokenWithBorrowedGuard(
+      HostStorageSpace::MutationGuard&, const HostStorageSnapshotToken&) const;
   friend class CacheStorageOwner;
   friend class MediaReferenceStore;
+  friend class ManagedMediaCopyOwner;
+  // The copy owner calls this only after validating its durable Ready row.
+  // The view carries one exact backing and no private mutation rights.
+  std::shared_ptr<HostStorageRoot> CaptureManagedMediaGuestRoot(
+      const std::shared_ptr<HostStorageRoot>& exact_copy,
+      std::error_code&) const;
   friend class HostStorageSnapshotTestAccess;
   friend class SnapshotPublicationSet;
   friend class HostStorageManagedMetadata;
@@ -542,7 +582,8 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
       std::shared_ptr<const HostStorageRoot> exact_profile_scope,
       std::error_code&) const;
   std::unique_ptr<HostStorageContentLayout> CaptureContentLayoutInternal(
-      const std::filesystem::path&, bool exact_current_root, std::error_code&) const;
+      const std::filesystem::path &, bool exact_current_root, std::error_code &,
+      HostStorageSpace::MutationGuard *borrowed_guard = nullptr) const;
   friend class ProfilePublicationIntentStore;
   IntentWriteResult WriteNewProfileDoneWithSnapshotGuard(
       const HostStorageSnapshotBatch&, const std::filesystem::path&,
@@ -677,10 +718,17 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
       std::shared_ptr<const std::atomic<bool>> slot);
   bool IsCacheSnapshotTarget(const std::filesystem::path&) const;
   bool IsPrivateSnapshotTarget(const std::filesystem::path&, PrivateSnapshotPurpose) const;
+  bool AllowsSnapshotDeletion(const std::filesystem::path&) const;
+  bool IsAdmittedAvatarAsset(const std::filesystem::path&) const;
+  std::error_code CheckAvatarAssetStageTarget(const std::filesystem::path&,
+                                              const HostStorageRoot& staging) const;
+  std::error_code CheckAttachedCacheDirectory(const std::filesystem::path&,
+                                               int descriptor) const;
   ReplaceResult CompareAndPublishSnapshotInternal(
       const HostStorageSnapshotToken&, HostStorageSnapshotStage&,
       std::span<const uint8_t>,
-      std::shared_ptr<const HostStorageSnapshotToken>, PrivateSnapshotPurpose purpose) const;
+      std::shared_ptr<const HostStorageSnapshotToken>, PrivateSnapshotPurpose purpose,
+      const HostStorageSnapshotBatch* borrowed = nullptr) const;
   ReplaceResult CompareAndDeleteSnapshotInternal(
       const HostStorageSnapshotToken& expected,
       std::shared_ptr<const HostStorageSnapshotToken> recovery,
@@ -689,6 +737,10 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
   std::error_code IntentDisjointFrom(const HostStorageRoot&) const;
   std::shared_ptr<const HostStorageIntentLease> AcquireIntentLease(
       std::error_code&, bool profile_target = false) const;
+  std::shared_ptr<const HostStorageIntentLease> AcquireMediaCatalogLease(
+      std::error_code&) const;
+  std::shared_ptr<const HostStorageIntentLease> AcquireNativeDirectoryLease(
+      std::error_code&) const;
   std::vector<std::filesystem::path> ListIntentFiles(std::error_code&) const;
   HostStorageDurableObservation ObserveIntentSnapshot(
       const HostStorageSnapshotToken&) const;
@@ -712,9 +764,15 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
       const content_package_mutation_wire::Record&,
       const HostStorageRoot& operation, bool retire) const;
   std::error_code CheckContentPathCase(const std::filesystem::path&) const;
+  bool ContentNamespaceReadyFor(const std::filesystem::path&, bool structural,
+                                const FileHandleInfo* layout_directory) const;
+  std::error_code CheckGuestAccessFor(const std::filesystem::path&,
+      bool structural, FileHandleInfo* layout_directory) const;
   std::shared_ptr<HostStorageRoot> ReserveContentNamespace(
       const std::filesystem::path&, const std::optional<FileHandleInfo>&,
-      bool subtree, std::error_code&, bool ascii_folded_leaf = false) const;
+      bool subtree, std::error_code&, bool ascii_folded_leaf = false,
+      bool observe_committed_layout = false,
+      bool allow_retained_snapshot_readers = false) const;
   std::shared_ptr<HostStorageRoot> ReserveContentIo(
       const std::filesystem::path&, std::error_code&) const;
   void ReleaseContentNamespace() const;
@@ -737,7 +795,8 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
       const HostStorageRoot&, uint64_t, const std::filesystem::path&, bool&,
       std::span<const ContentPackageInitialEntry>) const;
   HostStorageDurableObservation ObserveContentDirectory(
-      const std::filesystem::path&, uint64_t directory) const;
+      const std::filesystem::path&, uint64_t directory,
+      bool require_empty = true) const;
   std::error_code PublishContentDirectory(
       const HostStorageRoot& staged, uint64_t expected_directory,
       const std::filesystem::path& target, bool& published) const;
@@ -771,14 +830,16 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
                             const HostStorageRoot& backup_root,
                             const std::filesystem::path& backup,
                             bool reuse_original,
-                            const SnapshotReplacement* checked = nullptr) const;
+                            const SnapshotReplacement* checked = nullptr,
+                            const HostStorageSnapshotBatch* borrowed = nullptr) const;
   std::unique_ptr<FileHandle> OpenFileInternal(
       const std::filesystem::path&, uint32_t, std::error_code&,
       bool create_exclusive, bool overwrite,
       bool nonwaiting_admission = false, bool stage = false,
       bool* created = nullptr,
       HostStorageFailureObservation* diagnostic = nullptr,
-      HostStoragePreparationWait* preparation = nullptr) const;
+      HostStoragePreparationWait* preparation = nullptr,
+      bool retained_snapshot_reader = false) const;
   std::error_code Validate() const;
   void RetainHandle() const;
   void ReleaseHandle() const;
@@ -896,6 +957,9 @@ class HostStorageSnapshotStage final {
   FileIoResult ReadResult(size_t, std::span<uint8_t>);
   FileIoResult WriteAllResult(size_t, std::span<const uint8_t>);
   std::error_code ResizeResult(size_t);
+  // Existing retained stage handle only. This supplies real access/write
+  // metadata; it deliberately has no native creation-time producer.
+  std::error_code SetTimesResult(uint64_t access,uint64_t write);
   std::optional<RetainedFileMetadata> QueryMetadata(std::error_code&);
   FileIoResult WriteResult(size_t, std::span<const uint8_t>);
   // Verification happens again under the common CAS mutation guard. No raw
@@ -931,7 +995,10 @@ class HostStorageSnapshotBatch final {
   const auto& metadata() const { return metadata_; }
  private:
   friend class HostStorageRoot;
+  friend class ManagedMediaCopyOwner;
   friend class SnapshotPublicationSet;
+  friend class HostStorageContentLayout;
+  friend class ProfilePublicationIntentStore;
   HostStorageSnapshotBatch(std::shared_ptr<const HostStorageRoot> root,
       std::vector<std::shared_ptr<const HostStorageSnapshotToken>> tokens,
       std::vector<std::optional<FileInfo>> metadata,
@@ -941,6 +1008,10 @@ class HostStorageSnapshotBatch final {
   const std::shared_ptr<const HostStorageRoot> root_;
   const std::vector<std::shared_ptr<const HostStorageSnapshotToken>> tokens_;
   const std::vector<std::optional<FileInfo>> metadata_;
+  // Only continuation preparation asks the full-source validator to retain
+  // its already-completed census/token tuple. Ordinary Validate does not
+  // allocate another snapshot or perform another traversal/hash pass.
+  std::shared_ptr<const HostStorageContentSnapshot> whole_snapshot_;
   // Destroy the real filesystem guard before the private scoped-access owner.
   std::shared_ptr<const void> access_owner_;
   std::unique_ptr<HostStorageSpace::MutationGuard> guard_;

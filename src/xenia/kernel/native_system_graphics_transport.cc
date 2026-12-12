@@ -141,8 +141,13 @@ constexpr uint32_t kSetReturn = 0x81842BFC;
 constexpr uint32_t kRecordedSetCaller = 0x816CD678;
 constexpr uint32_t kFailedEndSetCaller = 0x816CD620;
 constexpr uint32_t kClearSetCaller = 0x816C9A64;
-constexpr std::array<uint32_t, 3> kQueryReturns{0x816CD70C, 0x816C9A38,
-                                                0x816C9A68};
+constexpr uint32_t kAfterClearQuery = 0x816C9A68;
+constexpr uint32_t kDrawQueryReturn = 0x816CD70C;
+// Draw calls 816CCF00 (0x140-byte frame), which calls the descriptor
+// helper (0x120-byte frame). Clear has its own frame and no draw input.
+constexpr uint32_t kDrawSetStackBytes = 0x140 + 0x120;
+constexpr std::array<uint32_t, 3> kQueryReturns{
+    kDrawQueryReturn, 0x816C9A38, kAfterClearQuery};
 
 GuestRuntime::ExecutionResult Fail(std::string_view reason) {
   return {false, 0x80004005u, std::string(reason)};
@@ -455,6 +460,7 @@ struct NativeSystemGraphicsTransport::State {
     // Host-only scope; also protects epoch metadata reads during teardown.
     std::shared_ptr<State> state;
     NativeSystemUiServiceContext context;
+    bool render_set = false;
     ~Operation() {
       if (!state) {
         return;
@@ -462,6 +468,9 @@ struct NativeSystemGraphicsTransport::State {
       context = {};  // All admitted holders drop while the call still counts.
       std::lock_guard lock(state->mutex);
       --state->active_calls;
+      if (render_set) {
+        --state->active_render_sets;
+      }
       state->changed.notify_all();
     }
   };
@@ -493,7 +502,18 @@ struct NativeSystemGraphicsTransport::State {
   bool startup_initial_zero = false;
   std::shared_ptr<NativeSystemFrameDelegation> delegation;
   std::shared_ptr<const gpu::NativeFrameExecutionRequest> request;
-  std::shared_ptr<const gpu::NativeSystemTitleInput> title_input_reservation;
+  struct DrawInput {
+    uint32_t thread = 0;
+    uint64_t stack = 0;
+    std::shared_ptr<const gpu::NativeSystemTitleInput> snapshot;
+
+    auto Take(uint32_t actual_thread, uint64_t actual_stack) {
+      if (actual_thread == thread && actual_stack == stack) {
+        return std::move(snapshot);
+      }
+      return std::shared_ptr<const gpu::NativeSystemTitleInput>();
+    }
+  } draw_input;
   std::shared_ptr<const NativeFrameSource> source;
   std::shared_ptr<const NativeSystemCompletedFrameRecord> record;
   gpu::NativeFrameExecutionResult result;
@@ -502,10 +522,31 @@ struct NativeSystemGraphicsTransport::State {
   // cleared by Withdraw, a lost foreground, or a failed replacement bind.
   bool plane_bind_attempted=false;
   std::vector<std::shared_ptr<TaskReference>> task_references;
-  size_t active_calls = 0;
+  size_t active_calls = 0, active_render_sets = 0;
   bool result_returned = false, attached = false, attempted = false,
        poisoned = false;
   bool external_closed = false;
+  // Scalar-only observer, guarded by the existing transport mutex. One
+  // capture per sign-in job; no renderer or profile resource is retained.
+  struct {
+    uint64_t operation = 0, job = 0, source_epoch = 0;
+    uint64_t before_epoch = 0, after_epoch = 0;
+    uint64_t foreground = 0, backend = 0, show_sequence = 0, hide_sequence = 0;
+    uint64_t set_source = 0, poll_source = 0;
+    uint32_t thread = 0, pcr = 0, outer_sp = 0, clear_parent = 0, task = 0;
+    bool armed = false, set_seen = false, set_request = false;
+    bool reset_consumed = false, poll_owner_empty = false;
+    bool poll_callback_pending = false, poll_source_present = false;
+    bool poll_record_present = false, poll_result_returned = false;
+    bool query_returned = false, reported = false, replaced = false;
+    bool SameFrame(XThread& caller) const {
+      const auto& context = *caller.thread_state()->context();
+      return set_seen && thread == caller.thread_id() &&
+             pcr == caller.pcr_ptr() && context.r[13] == pcr &&
+             context.r[1] == outer_sp && context.lr == kAfterClearQuery;
+    }
+  } identity_clear;
+
   // Default-off diagnostic selection is copied once at installation. No
   // callback captures this State or any Kernel/Request/Session holder.
   std::filesystem::path output_capture_base;
@@ -522,7 +563,8 @@ struct NativeSystemGraphicsTransport::State {
       NotificationRenderProbeMode::kFirstEligible;
   std::shared_ptr<OutputCaptureObservation> render_probe_capture;
 
-  std::unique_ptr<Operation> Acquire(const std::shared_ptr<State>& self) {
+  std::unique_ptr<Operation> Acquire(const std::shared_ptr<State>& self,
+                                     bool render_set = false) {
     auto op = std::make_unique<Operation>();
     std::lock_guard lock(mutex);
     if (status.stopping || status.retired ||
@@ -530,9 +572,20 @@ struct NativeSystemGraphicsTransport::State {
         active_calls == SIZE_MAX) {
       return {};
     }
+    // During a controlled foreground stop, the existing one-Set reservation
+    // may still be consumed by its authenticated native renderer. The normal
+    // Set checks below still own task/code identity and consume it exactly once.
+    if (render_set && external_closed &&
+        (active_render_sets || !draw_input.snapshot)) {
+      return {};
+    }
     op->context = context;
     op->state = self;
+    op->render_set = render_set;
     ++active_calls;
+    if (render_set) {
+      ++active_render_sets;
+    }
     return op;
   }
   struct UiObservation {
@@ -1561,8 +1614,9 @@ NativeSystemGraphicsTransport::QueryResult NativeSystemGraphicsTransport::Query(
   {
     std::lock_guard lock(state_->mutex);
     if (state_->status.mode == Mode::kObservationOnly) {
-      return HandledQuery(state_->poisoned || state_->status.first_record ? 0u
-                                                                          : 1u);
+      return HandledQuery(uint32_t(!state_->external_closed &&
+                                   !state_->poisoned &&
+                                   !state_->status.first_record));
     }
   }
   if (!PollOnNativeTask(*thread, lr, observation)) {
@@ -1597,8 +1651,9 @@ NativeSystemGraphicsTransport::QueryResult NativeSystemGraphicsTransport::Query(
   if (input_ready && capacity.can_queue() && op->context.input) {
     std::lock_guard lock(state_->mutex);
     refresh_text_owner =
-        !state_->status.stopping && !state_->request && state_->binding &&
-        state_->status.ready && !state_->poisoned &&
+        !state_->status.stopping && !state_->external_closed &&
+        !state_->request && state_->binding && state_->status.ready &&
+        !state_->poisoned &&
         state_->status.blocker == Blocker::kNone &&
         capacity.backend_epoch == state_->status.backend_epoch;
   }
@@ -1610,26 +1665,27 @@ NativeSystemGraphicsTransport::QueryResult NativeSystemGraphicsTransport::Query(
   if (refresh_text_owner) {
     op->context.input->RefreshNativeTextOwner();
   }
+  const auto iteration =
+      NativeProfileIdentityOwner::AdmitNativeFrameIteration(*thread, lr, true);
+  observation.OwnerCut(iteration);
+  if (iteration.managed && !iteration.admitted) {
+    return reject(Counter::kQueryContext);
+  }
   std::unique_lock lock(state_->mutex);
+  const bool draw = lr == kDrawQueryReturn;
   const uint32_t available =
-      uint32_t(!state_->status.stopping && !state_->request &&
-               state_->binding && state_->status.ready && !state_->poisoned &&
+      uint32_t(!state_->status.stopping && !state_->external_closed &&
+               !state_->request && state_->binding && state_->status.ready &&
+               !state_->poisoned &&
                state_->status.blocker == Blocker::kNone && input_ready &&
                capacity.can_queue() &&
-               capacity.backend_epoch == state_->status.backend_epoch);
-  // A successful Query reserves a real immutable input until Set consumes it.
-  // A later busy/other Query cannot erase that already-fulfilled promise.
-  if (available &&
-      (!state_->title_input_reservation ||
-       state_->title_input_reservation->identity().backend_epoch !=
-           capacity.backend_epoch ||
-       state_->title_input_reservation->identity().foreground_generation !=
-           input_foreground ||
-       state_->title_input_reservation->identity().title_hmodule !=
-           actual_title->hmodule_ptr() ||
-       state_->title_input_reservation->identity().title_load_generation !=
-           actual_title->load_generation())) {
-    state_->title_input_reservation = title_input;
+               capacity.backend_epoch == state_->status.backend_epoch &&
+               (!draw || !state_->draw_input.snapshot));
+  // Clear polls report availability and carry no render input. Only the
+  // accepted manager iteration can leave a snapshot for Set or its own end.
+  if (available && draw) {
+    state_->draw_input = {thread->thread_id(),
+                          thread->thread_state()->context()->r[1], title_input};
   }
   const uint64_t trace_query_key =
       uint64_t(available) | (uint64_t(state_->status.ready) << 1) |
@@ -1675,12 +1731,19 @@ NativeSystemGraphicsTransport::QueryResult NativeSystemGraphicsTransport::Query(
   }
   const auto nonmodal = state_->nonmodal;
   lock.unlock();
-  const auto iteration=NativeProfileIdentityOwner::AdmitNativeFrameIteration(*thread,lr,true);
-  observation.OwnerCut(iteration);
-  if(iteration.managed && !iteration.admitted)return reject(Counter::kQueryContext);
   if (available && nonmodal) {
     nonmodal->ObserveSuccessfulNativeFrameQuery(
         *thread->thread_state()->context());
+  }
+  if (lr == kAfterClearQuery && available && cvars::native_system_ui_trace) {
+    std::lock_guard sample_lock(state_->mutex);
+    auto& clear = state_->identity_clear;
+    if (clear.reset_consumed && !clear.replaced && clear.SameFrame(*thread) &&
+        state_->status.backend_epoch == clear.backend &&
+        state_->visibility_sequence == clear.show_sequence &&
+        !state_->request && !state_->status.reset_pending) {
+      clear.query_returned = true;
+    }
   }
   return HandledQuery(available);
 } catch (...) {
@@ -1691,7 +1754,7 @@ NativeSystemGraphicsTransport::QueryResult NativeSystemGraphicsTransport::Query(
 NativeSystemGraphicsTransport::HookResult NativeSystemGraphicsTransport::Set(
     uint32_t descriptor_address, uint32_t lr) try {
   RecordDiagnosticCounter(Counter::kSetTransport);
-  auto op = state_->Acquire(state_);
+  auto op = state_->Acquire(state_, true);
   if (!op) {
     static xe::NativeSystemUiTraceLimiter limiter;
     limiter.Emit(
@@ -1721,7 +1784,7 @@ NativeSystemGraphicsTransport::HookResult NativeSystemGraphicsTransport::Set(
     return reject(Counter::kSetStack, 3);
   }
   std::optional<gpu::SystemCommandDescriptor> descriptor;
-  uint32_t renderer_lr = 0;
+  uint32_t renderer_lr = 0, clear_parent = 0;
   {
     auto memory_lock = global_critical_region::AcquireDirect();
     if (memory.QueryRangeAccess(descriptor_address, kDescriptorBytes) ==
@@ -1736,6 +1799,12 @@ NativeSystemGraphicsTransport::HookResult NativeSystemGraphicsTransport::Set(
       return reject(Counter::kSetFrame, 5);
     }
     renderer_lr = *caller;
+    if (renderer_lr == kClearSetCaller && cvars::native_system_ui_trace &&
+        sp >= thread->stack_limit() && sp <= UINT32_MAX - 0x190 &&
+        sp + 0x190 <= thread->stack_base()) {
+      // Same saved retail outer return already used by the nonmodal observer.
+      clear_parent = ReadWord(memory, sp + 0x188).value_or(0);
+    }
   }
   if (renderer_lr != kRecordedSetCaller && renderer_lr != kFailedEndSetCaller &&
       renderer_lr != kClearSetCaller) {
@@ -1891,13 +1960,35 @@ NativeSystemGraphicsTransport::HookResult NativeSystemGraphicsTransport::Set(
   if (descriptor->empty()) {
     // A genuine empty Set is no new Source/no GPU submission. Existing direct
     // Source work still gates Query until its actual fence+owner retirement.
-    // It still consumes this Query's one-Set promise. Drop the unused CPU-only
-    // input after releasing the state mutex so the next Query gets Latest.
+    // A failed draw's empty Set consumes its draw promise. The separate
+    // clear helper never owns that promise.
     std::shared_ptr<const gpu::NativeSystemTitleInput> unused_input;
     {
       std::lock_guard lock(state_->mutex);
-      unused_input = std::move(state_->title_input_reservation);
+      if (renderer_lr == kFailedEndSetCaller || renderer_lr == kRecordedSetCaller) {
+        unused_input = state_->draw_input.Take(thread->thread_id(),
+                                               uint64_t(sp) + kDrawSetStackBytes);
+      }
       state_->status.reset_pending = true;
+      if (cvars::native_system_ui_trace) {
+        auto& clear = state_->identity_clear;
+        if (clear.set_seen && !clear.hide_sequence) clear.replaced = true;
+        if ((clear_parent == 0x816CD6BC || clear_parent == 0x816CE3B0) &&
+            clear.armed && !clear.set_seen && !state_->external_closed &&
+            state_->visibility_known && state_->visibility_value &&
+            state_->visibility_sequence == clear.show_sequence &&
+            state_->visibility_foreground == clear.foreground &&
+            state_->status.backend_epoch == clear.backend) {
+          clear.set_seen = true; // existing all-zero descriptor and Task check
+          clear.clear_parent = clear_parent;
+          clear.thread = thread->thread_id();
+          clear.pcr = thread->pcr_ptr();
+          clear.outer_sp = sp + 0x120;
+          clear.task = task_handle;
+          clear.set_source = state_->status.source_serial;
+          clear.set_request = bool(state_->request);
+        }
+      }
       TRACE_TRANSPORT(op->context, "empty_reset_accepted",
                       {"renderer_return_address", renderer_lr},
                       {"source_pending", bool(state_->request)});
@@ -1933,7 +2024,8 @@ NativeSystemGraphicsTransport::HookResult NativeSystemGraphicsTransport::Set(
   std::shared_ptr<const gpu::NativeSystemTitleInput> title_input;
   {
     std::lock_guard lock(state_->mutex);
-    title_input = std::move(state_->title_input_reservation);
+    title_input = state_->draw_input.Take(thread->thread_id(),
+                                          uint64_t(sp) + kDrawSetStackBytes);
   }
   const auto input_foreground =
       op->context.kernel->emulator()->title_execution_state().snapshot();
@@ -2280,6 +2372,9 @@ NativeSystemGraphicsTransport::HookResult NativeSystemGraphicsTransport::Set(
     state_->result_returned = false;
     state_->attached = false;
     state_->status.source_serial = state_->source->serial();
+    if (cvars::native_system_ui_trace && state_->identity_clear.set_seen &&
+        !state_->identity_clear.hide_sequence)
+      state_->identity_clear.replaced = true;
     state_->latest_frozen_source = state_->source->serial();
     state_->status.blocker = Blocker::kNone;
     auto& probe = state_->render_probe;
@@ -2496,6 +2591,22 @@ bool NativeSystemGraphicsTransport::PollOnNativeTask(XThread& thread,
     if (!state_->request) {
       if (state_->status.reset_pending) {
         state_->status.reset_pending = false;
+        if (lr == kAfterClearQuery && cvars::native_system_ui_trace) {
+          auto& clear = state_->identity_clear;
+          if (clear.SameFrame(thread) && !clear.replaced && !clear.hide_sequence &&
+              state_->status.backend_epoch == clear.backend &&
+              state_->visibility_sequence == clear.show_sequence) {
+            clear.reset_consumed = true;
+            clear.poll_source = state_->status.source_serial;
+            clear.poll_source_present = bool(state_->source);
+            clear.poll_callback_pending = state_->status.callback_pending;
+            clear.poll_record_present = bool(state_->record);
+            clear.poll_result_returned = state_->result_returned;
+            clear.poll_owner_empty = !clear.poll_source &&
+                !clear.poll_source_present && !clear.poll_callback_pending &&
+                !clear.poll_record_present && !clear.poll_result_returned;
+          }
+        }
       }
       return observation.Return(1, true);
     }
@@ -3221,6 +3332,68 @@ NativeSystemGraphicsTransport::snapshot() const {
   result.completion = state_->result.completion.status();
   return result;
 }
+void NativeSystemGraphicsTransport::ObserveIdentityClearOnBootstrap(
+    XThread& bootstrap, const IdentityClearCut& cut) noexcept try {
+  if (!cvars::native_system_ui_trace || global_critical_region::is_held_by_current_thread())
+    return;
+  auto op = state_->Acquire(state_);
+  if (!op || !ActualSystem(op->context, bootstrap) ||
+      bootstrap.thread_id() != op->context.allocation->bootstrap_thread_id()) return;
+  decltype(state_->identity_clear) value;
+  {
+    std::lock_guard lock(state_->mutex);
+    auto& clear = state_->identity_clear;
+    if (state_->status.mode != Mode::kProduction || state_->external_closed ||
+        state_->status.stopping || state_->status.retired || state_->visibility_revoked ||
+        state_->poisoned || !cut.operation || !cut.job || !cut.source ||
+        !cut.before_epoch || !cut.after_epoch) return;
+    if (clear.job != cut.job) {
+      clear = {};
+      clear.operation = cut.operation;
+      clear.job = cut.job;
+      clear.source_epoch = cut.source;
+      clear.before_epoch = cut.before_epoch;
+      clear.after_epoch = cut.after_epoch;
+      clear.foreground = state_->visibility_foreground;
+      clear.backend = state_->status.backend_epoch;
+      clear.show_sequence = state_->visibility_sequence;
+      clear.armed = state_->visibility_known && state_->visibility_value &&
+                    bool(state_->plane) && clear.foreground && clear.backend && clear.show_sequence;
+    }
+    if (!clear.armed || !clear.hide_sequence || clear.reported ||
+        clear.operation != cut.operation || clear.source_epoch != cut.source ||
+        clear.before_epoch != cut.before_epoch || clear.after_epoch != cut.after_epoch ||
+        state_->visibility_value || state_->visibility_sequence != clear.hide_sequence ||
+        state_->visibility_foreground != clear.foreground ||
+        state_->status.backend_epoch != clear.backend) return;
+    clear.reported = true;
+    value = clear;
+  }
+  TRACE_TRANSPORT(op->context, "identity_post_clear_query",
+                  {"operation", value.operation}, {"job", value.job},
+                  {"identity_source", value.source_epoch}, {"before_epoch", value.before_epoch},
+                  {"after_epoch", value.after_epoch}, {"foreground_generation", value.foreground},
+                  {"backend_epoch", value.backend}, {"show_sequence", value.show_sequence},
+                  {"hide_sequence", value.hide_sequence}, {"set_seen", value.set_seen},
+                  {"set_lr", kClearSetCaller}, {"query_lr", kAfterClearQuery},
+                  {"thread", value.thread}, {"pcr", value.pcr}, {"clear_outer_sp", value.outer_sp},
+                  {"clear_parent", value.clear_parent}, {"native_task", value.task},
+                  {"set_source", value.set_source}, {"set_request", value.set_request},
+                  {"reset_consumed", value.reset_consumed}, {"poll_source", value.poll_source},
+                  {"poll_owner_empty", value.poll_owner_empty},
+                  {"poll_source_present", value.poll_source_present},
+                  {"poll_callback_pending", value.poll_callback_pending},
+                  {"poll_record_present", value.poll_record_present},
+                  {"poll_result_returned", value.poll_result_returned},
+                  {"query_returned", value.query_returned}, {"replaced", value.replaced},
+                  {"profile_phase", cut.profile_phase},
+                  {"render_phase", cut.render_phase}, {"final_evaluated", cut.final_evaluated},
+                  {"final_true", cut.final_true}, {"providers_fresh", cut.providers_fresh},
+                  {"descendant_observed", cut.descendant_observed},
+                  {"descendants_closed", cut.descendants_closed}, {"old_paint_drained", cut.old_paint_drained},
+                  {"refresh_observed", cut.refresh_observed});
+} catch (...) { /* advisory only */ }
+
 bool NativeSystemGraphicsTransport::DrainIdentityFramePaint(
     XThread& bootstrap,const std::shared_ptr<const gpu::NativeFramePresentationGuard>& guard,
     gpu::NativeFramePaintDrainObservation* observation) noexcept try {
@@ -3489,6 +3662,18 @@ void NativeSystemGraphicsTransport::OnNativeSystemUiVisibility(
           event.sequence() <= state_->visibility_sequence) {
         return;
       }
+      if (cvars::native_system_ui_trace && !event.visible()) {
+        auto& clear = state_->identity_clear;
+        if (clear.set_seen && !clear.hide_sequence && state_->plane &&
+            event.sequence() > clear.show_sequence &&
+            event.foreground_generation() == clear.foreground &&
+            state_->status.backend_epoch == clear.backend &&
+            state_->plane->owner().allocation_owner == event.owner() &&
+            state_->plane->owner().foreground_generation == clear.foreground &&
+            state_->plane->owner().backend_epoch == clear.backend) {
+          clear.hide_sequence = event.sequence();
+        }
+      }
       state_->visibility_sequence = event.sequence();
       state_->visibility_foreground = event.foreground_generation();
       state_->visibility_known = true;
@@ -3550,6 +3735,17 @@ void NativeSystemGraphicsTransport::
     FailStop();
   }
 }
+void NativeSystemGraphicsTransport::EndDrawIteration(XThread& thread) noexcept {
+  std::shared_ptr<const gpu::NativeSystemTitleInput> unused_input;
+  {
+    std::lock_guard lock(state_->mutex);
+    unused_input = state_->draw_input.Take(
+        thread.thread_id(), thread.thread_state()->context()->r[1]);
+    if (unused_input) {
+      state_->changed.notify_all();
+    }
+  }
+}
 void NativeSystemGraphicsTransport::CloseExternalRequests() noexcept {
   std::shared_ptr<NativeUiBackendRoute> route;
   {
@@ -3561,6 +3757,31 @@ void NativeSystemGraphicsTransport::CloseExternalRequests() noexcept {
     route->BeginStop();
   }
 }
+bool NativeSystemGraphicsTransport::DrainTitleFramesBeforeForegroundStop() noexcept {
+  try {
+    if (XThread::IsInThread() ||
+        global_critical_region::is_held_by_current_thread()) {
+      return false;
+    }
+    CloseExternalRequests();
+    std::unique_lock lock(state_->mutex);
+    const auto idle = [&] {
+      return !state_->active_render_sets && !state_->draw_input.snapshot &&
+             !state_->request && !state_->source && !state_->record &&
+             !state_->status.callback_pending && !state_->result_returned &&
+             !state_->attached;
+    };
+    // Do not stop the backend or native renderer here. Query still polls the
+    // exact frozen request and existing GPU callback. The host takes no
+    // ownership of native task execution or of an unproved fence.
+    return state_->changed.wait_for(lock, std::chrono::seconds(5), [&] {
+             return state_->poisoned || state_->status.stopping || idle();
+           }) && !state_->poisoned && !state_->status.stopping && idle();
+  } catch (...) {
+    return false;
+  }
+}
+
 void NativeSystemGraphicsTransport::BeginStop() noexcept try {
   auto operation = std::make_unique<State::Operation>();
   std::shared_ptr<NativeSystemGraphicsNotifications> notifications;
@@ -3584,7 +3805,7 @@ void NativeSystemGraphicsTransport::BeginStop() noexcept try {
     state_->status.stopping = true;
     state_->status.ready = false;
     state_->render_probe.closed = true;
-    input_reservation = std::move(state_->title_input_reservation);
+    input_reservation = std::move(state_->draw_input.snapshot);
     notifications = state_->notifications;
     visibility = state_->visibility;
     nonmodal = state_->nonmodal;

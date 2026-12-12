@@ -205,12 +205,25 @@ class NativeSystemGraphicsTransport final
   // Root closes native ingress/bootstrap before Drain. Actual backend/CPU stop
   // precedes Retire; external handles become metadata-only tombstones.
   void CloseExternalRequests() noexcept;
+  // Actual manager iteration end. Retires an unconsumed CPU snapshot only.
+  void EndDrawIteration(XThread&) noexcept;
+  // Seal new Query/Set promises while the old TITLE generation is still
+  // running. An already promised Set and exact Source retire on their normal
+  // native Task and GPU paths before the owner can invalidate that generation.
+  bool DrainTitleFramesBeforeForegroundStop() noexcept;
   void BeginStop() noexcept;
   bool Drain() noexcept;
   bool RetireAfterKernelStop() noexcept;
 
  private:
   friend class NativeProfileIdentityOwner;
+  struct IdentityClearCut {
+    uint64_t operation, job, source, before_epoch, after_epoch;
+    uint32_t profile_phase, render_phase, final_evaluated, final_true;
+    bool providers_fresh, descendant_observed, descendants_closed;
+    bool old_paint_drained, refresh_observed;
+  };
+  void ObserveIdentityClearOnBootstrap(XThread&, const IdentityClearCut&) noexcept;
   bool DrainIdentityFramePaint(XThread&,
       const std::shared_ptr<const gpu::NativeFramePresentationGuard>&,
       gpu::NativeFramePaintDrainObservation* = nullptr) noexcept;

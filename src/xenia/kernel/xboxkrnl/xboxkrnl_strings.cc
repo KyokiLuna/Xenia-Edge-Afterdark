@@ -319,16 +319,16 @@ int32_t format_core(PPCContext* ppc_context, FormatData& data, ArgList& args,
             assert_not_null(digits);
             assert_not_zero(radix);
 
-            int64_t value;
+            int64_t signed_value;
 
             if (flags & FF_IsLongLong) {
-              value = (int64_t)args.get64();
+              signed_value = int64_t(args.get64());
             } else if (flags & FF_IsLong) {
-              value = (int32_t)args.get32();
+              signed_value = int32_t(args.get32());
             } else if (flags & FF_IsShort) {
-              value = (int16_t)args.get32();
+              signed_value = int16_t(args.get32());
             } else {
-              value = (int32_t)args.get32();
+              signed_value = int32_t(args.get32());
             }
 
             if (precision >= 0) {
@@ -337,8 +337,11 @@ int32_t format_core(PPCContext* ppc_context, FormatData& data, ArgList& args,
               precision = 1;
             }
 
-            if ((flags & FF_IsSigned) && value < 0) {
-              value = -value;
+            // The digit remainder and quotient must use the same unsigned
+            // magnitude, including for a 64-bit argument with its high bit set.
+            uint64_t value = uint64_t(signed_value);
+            if ((flags & FF_IsSigned) && signed_value < 0) {
+              value = uint64_t(0) - value;
               flags |= FF_AddNegative;
             }
 
@@ -355,7 +358,7 @@ int32_t format_core(PPCContext* ppc_context, FormatData& data, ArgList& args,
             start[0] = '\0';
 
             while (precision-- > 0 || value != 0) {
-              const auto digit = static_cast<uint64_t>(value) % radix;
+              const auto digit = value % radix;
               value /= radix;
               assert_true(digit < strlen(digits));
               *--start = digits[digit];

@@ -10,6 +10,7 @@
 #include <vector>
 #include "third_party/catch/include/catch.hpp"
 #include "xenia/base/string.h"
+#include "xenia/base/xdbf_view.h"
 #include "xenia/kernel/xam/avatar_manifest.h"
 #include "xenia/kernel/xam/local_profile_initial_recipe.h"
 #include "xenia/kernel/xam/profile_account_snapshot.h"
@@ -143,6 +144,17 @@ TEST_CASE("Installed profile defaults preserve authentic presets complete Accoun
   CHECK(std::memcmp(&decoded,&account,sizeof(account))==0);
   const auto& wire=Member(*recipe,"FFFE07D1.gpd");
   REQUIRE_FALSE(ValidateGpdSnapshot(wire)); REQUIRE_FALSE(ValidateProfileGpdRecords(wire,true));
+  const auto view = XdbfTableView::Parse(wire);
+  REQUIRE(view);
+  std::array<uint8_t, 24> initial_sync{};
+  initial_sync[7] = 1;
+  for (const auto section : {GpdSection::kSetting, GpdSection::kTitle}) {
+    const auto id = static_cast<uint16_t>(section);
+    const auto sync = view->Find(id, 0x200000000ull);
+    REQUIRE(sync);
+    CHECK(std::ranges::equal(*sync, initial_sync));
+    CHECK_FALSE(view->Find(id, 0x100000000ull));
+  }
   GpdInfoProfile gpd(wire);
   CHECK(Scalar(gpd,UserSettingId::XPROFILE_GAMER_TIER)==0);
   CHECK(Scalar(gpd,UserSettingId::XPROFILE_OPTION_VOICE_VOLUME)==100);

@@ -229,12 +229,28 @@ bool GuestRuntimeCallExecutor::InstallTrustedBridges(std::string* error) {
       // host pointers. The managed bridge has one exact original full extent.
       bool bound = false;
       if (!bridge.address) {
-        bound = bridge.code_size
-                    ? image->BindGuestExportToHost(
-                          bridge.ordinal, bridge.library, bridge.ordinal,
-                          bridge.code_size, bridge.code_sha256)
-                    : image->BindGuestExportToHost(
-                          bridge.ordinal, bridge.library, bridge.ordinal);
+        const auto* avatar = bridge.code_size && bridge.library == "xam.xex"
+                                 ? NativeAvatarBridge(bridge.ordinal)
+                                 : nullptr;
+        if (avatar && avatar->route == NativeAvatarBridgeRoute::kGuest) {
+          // The plan parser already verified the original full extent. Keep
+          // this export callable so FE receives the native close packet.
+          bound = bridge.code_size == avatar->bytes &&
+                  bridge.code_sha256 == avatar->sha256 &&
+                  image->GetProcAddress(bridge.ordinal) == avatar->address &&
+                  image->TranslateCode(avatar->address) ==
+                      state_->kernel->memory()->TranslateVirtual<const uint8_t*>(
+                          avatar->address);
+        } else {
+          bound = bridge.code_size
+                      ? image->BindGuestExportToHost(
+                            bridge.ordinal, bridge.library, bridge.ordinal,
+                            bridge.code_size, bridge.code_sha256,
+                            avatar && avatar->route ==
+                                          NativeAvatarBridgeRoute::kAvatarSettings)
+                      : image->BindGuestExportToHost(
+                            bridge.ordinal, bridge.library, bridge.ordinal);
+        }
       } else if (bridge.service == "active_title_id") {
         bound = image->BindGuestFunctionToHost(
             bridge.address, bridge.code_size, bridge.code_sha256, ActiveTitleId,

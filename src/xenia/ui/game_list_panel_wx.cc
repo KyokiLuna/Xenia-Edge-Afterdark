@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <wx/button.h>
 #include <wx/choice.h>
+#include <wx/choicdlg.h>
 #include <wx/dcclient.h>
 #include <wx/dcmemory.h>
 #include <wx/filedlg.h>
@@ -295,9 +296,9 @@ void GameListPanel::Reload() {
       if (const auto *stored = library->Find(e.key())) {
         e.last_run_time = stored->last_played;
       }
-      const auto family = CatalogFamilyKey(title);
+      e.family = CatalogFamilyKey(title);
       for (const auto &variant : *titles) {
-        if (CatalogFamilyKey(variant) != family) {
+        if (CatalogFamilyKey(variant) != e.family) {
           continue;
         }
         std::string label = VersionToString(variant.version) + " - " +
@@ -492,6 +493,52 @@ void GameListPanel::LaunchOrPrompt(const LibraryKey& key,
   }
 }
 
+void GameListPanel::LaunchCatalogEntry(const Entry& entry) {
+  auto* emulator = emulator_window_ ? emulator_window_->emulator() : nullptr;
+  const auto titles = emulator ? emulator->LibraryTitles() : nullptr;
+  if (!titles || entry.family.empty()) {
+    LaunchOrPrompt(entry.key(), entry.path);
+    return;
+  }
+  auto options = ResolveCatalogLaunchOptions(*titles, entry.family);
+  if (options.choices.empty()) {
+    LaunchOrPrompt(entry.key(), entry.path);
+    return;
+  }
+  auto selected = options.preferred;
+  if (!selected) {
+    wxArrayString choices;
+    for (const auto index : options.choices) {
+      const auto& variant = (*titles)[index];
+      choices.Add(wxString::Format(
+          _("%s · %08X · %s"),
+          wxString::FromUTF8(VersionToString(variant.version)), variant.media_id,
+          wxString::FromUTF8(xe::path_to_utf8(variant.path))));
+    }
+    wxSingleChoiceDialog choose(this, _("Choose a release"), _("Launch title"),
+                                choices);
+    if (choose.ShowModal() != wxID_OK) {
+      return;
+    }
+    const auto choice = choose.GetSelection();
+    if (choice < 0 || size_t(choice) >= options.choices.size()) {
+      return;
+    }
+    selected = options.choices[size_t(choice)];
+  }
+
+  const auto& variant = (*titles)[*selected];
+  const auto current = emulator->LibraryTitles();
+  const auto exact = current ? UniqueCatalogVariantIndex(*current,
+      {variant.title_id, variant.version, variant.variant_id}) : std::nullopt;
+  if (!exact || !CatalogVariantMatchesPhysicalFile((*current)[*exact], variant.path)) {
+    wxMessageBox(_("The selected release changed. Refresh the library."),
+                 _("Title unavailable"), wxOK | wxICON_WARNING, this);
+    return;
+  }
+  LaunchOrPrompt({variant.title_id, variant.version}, variant.path);
+}
+
 void GameListPanel::MarkPlayed(const LibraryKey& key) {
   auto* library = emulator_window_ ? emulator_window_->game_library() : nullptr;
   if (!library) {
@@ -581,7 +628,7 @@ void GameListPanel::OnItemActivated(int index) {
   if (idx >= entries_.size()) {
     return;
   }
-  LaunchOrPrompt(entries_[idx].key(), entries_[idx].path);
+  LaunchCatalogEntry(entries_[idx]);
 }
 
 void GameListPanel::OnSelectionChanged(bool clicked) {
@@ -725,7 +772,7 @@ void GameListPanel::MoveSelection(Direction direction) {
 void GameListPanel::ActivateSelected() {
   const Entry* e = SelectedEntry();
   if (e && !e->path.empty()) {
-    LaunchOrPrompt(e->key(), e->path);
+    LaunchCatalogEntry(*e);
   }
 }
 

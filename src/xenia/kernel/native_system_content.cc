@@ -9,6 +9,7 @@
 #include "xenia/kernel/native_system_content.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <mutex>
@@ -18,6 +19,8 @@
 #include "xenia/base/byte_order.h"
 #include "xenia/base/mutex.h"
 #include "xenia/cpu/export_resolver.h"
+#include "xenia/cpu/guest_call_abi.h"
+#include "xenia/cpu/thread_state.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/xex_module.h"
 #include "xenia/kernel/guest_runtime_call_executor.h"
@@ -25,6 +28,10 @@
 #include "xenia/kernel/native_content_storage_driver.h"
 #include "xenia/kernel/native_import_domain.h"
 #include "xenia/kernel/native_system_allocation_authority.h"
+#include "xenia/kernel/native_system_ui_service.h"
+#include "xenia/kernel/native_xmsg_provenance.h"
+#include "xenia/kernel/util/guest_io_buffer.h"
+#include "xenia/kernel/util/native_wait_snapshot.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/xam/content_manager.h"
 #include "xenia/kernel/xthread.h"
@@ -52,6 +59,13 @@ constexpr char kMember[] = "AvatarAssetPack.toc";
 constexpr char kProbeRoot[] = "\\System??\\XeniaNativeIndexProbe";
 constexpr uint32_t kScratchBytes = 0x200, kOutputOffset = 0x40;
 constexpr uint32_t kCapacity = 0x104, kAuxOffset = 0x150;
+constexpr uint32_t kIndexedLookup = 0x816E8D40, kIndexedStart = 0x816A2F80,
+                   kIndexedBranch = 0x816E8D8C;
+constexpr uint32_t kIndexedScratchBytes = kCapacity * 2 + 4;
+constexpr uint32_t kIndexedNotReady = 0x8007139F, kIndexedInvalid = 0x80070057,
+                   kIndexedMissing = 0x80070002, kIndexedOutOfMemory = 0x8007000E;
+std::atomic<uint32_t> indexed_requests{0};
+
 constexpr NativeSystemContentCallProfile kProfiles[] = {
     {NativeSystemContentCall::kInitializeStorage,
      "native-system-content-storage-initialize", 0x8167ED90, 192,
@@ -423,6 +437,10 @@ std::optional<std::string> NativeSystemContentRelativePackagePath(
   return relative;
 }
 
+namespace {
+bool NativeBuiltinSource(Memory&, const NativeSystemContentManagerData&, uint32_t device);
+}
+
 struct NativeSystemContent::State {
   std::shared_ptr<GuestRuntimeCallExecutor> calls;
   std::shared_ptr<NativeSystemAllocationAuthority> authority;
@@ -442,6 +460,40 @@ struct NativeSystemContent::State {
   uint32_t scratch = 0;
   std::mutex mutex;
   Snapshot observed;
+  uint64_t next_indexed = 1;
+  struct IndexedRequest {
+    uint64_t serial = 0;
+    uint32_t scratch = 0, source = 0, result = kIndexedNotReady;
+    std::array<uint32_t, 4> args{};
+    bool counted = false, receiver_admitted = false, wrapper_returned = false;
+    Memory* memory = nullptr;
+    cpu::ppc::PPCContext* context = nullptr;
+    object_ref<XThread> thread;
+    NativeXmsgProvenance::FrameFact original;
+    NativeXmsgProvenance::RootFact root;
+    NativeXmsgProvenance::ModuleFact root_module, caller_module;
+    std::shared_ptr<KernelState::UserModuleExecutionLease> caller_code, root_code;
+    NativeImportDomain::Operation domain_hold;
+    NativeXmsgProvenance::Capture capture;
+    ~IndexedRequest() {
+      if (scratch) memory->SystemHeapFree(scratch);
+      if (counted) indexed_requests.fetch_sub(1, std::memory_order_relaxed);
+    }
+  };
+  std::vector<std::shared_ptr<IndexedRequest>> indexed;
+  std::optional<uint32_t> IndexedSource() {
+    {
+      std::lock_guard lock(mutex);
+      if (observed.status != Status::kLookupAndOpenVerified) return {};
+    }
+    auto gcrc = global_critical_region::AcquireDirect();
+    if (!CurrentSource()) return {};
+    const auto data = ReadNativeSystemContentManagerData(*calls->kernel()->memory());
+    if (!data || data->initialized != 1 || !data->index ||
+        !NativeBuiltinSource(*calls->kernel()->memory(), *data, source.device_id)) return {};
+    return data->index;
+  }
+
 };
 NativeSystemContent::NativeSystemContent(std::unique_ptr<State> state)
     : state_(std::move(state)) {}
@@ -939,6 +991,315 @@ std::optional<xam::ContentSourceState> NativeSystemContent::CaptureAvatarSource(
     return {};
   }
   return state_->captured_source;
+}
+
+std::shared_ptr<const NativeAvatarBackingLease>
+NativeSystemContent::BorrowPackageModeOutput(uint32_t output) const {
+  auto& memory = *state_->calls->kernel()->memory();
+  // The original FE request polls a zero initialization word. Only enter
+  // through the initialized owner. The guest still resolves the mode and
+  // owns the write, including its no-package and disabled-package results.
+  {
+    auto guard = global_critical_region::AcquireDirect();
+    const auto data = ReadNativeSystemContentManagerData(memory);
+    if (!state_->CurrentSource() || !data || !data->initialized) {
+      return {};
+    }
+  }
+  const std::array<NativeServiceBackingRange, 1> ranges{{{output, 4, true}}};
+  return memory.BorrowNativeServiceBacking(ranges);
+}
+
+uint32_t NativeSystemContent::RunIndexedLookup(
+    const std::shared_ptr<NativeImportDomain>& domain, std::string_view member,
+    uint32_t output, uint32_t capacity, uint32_t auxiliary) const try {
+  auto& state = *state_;
+  auto* kernel = state.calls->kernel();
+  auto* thread = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
+  auto* context = thread ? thread->thread_state()->context() : nullptr;
+  auto& memory = *kernel->memory();
+  if (member.size() >= kCapacity || !output || !capacity || !auxiliary ||
+      (auxiliary & 3))
+    return kIndexedInvalid;
+  if (!domain || !thread || !context || thread->kernel_state() != kernel ||
+      thread->native_frame_thread_identity().process_type != X_PROCTYPE_TITLE ||
+      global_critical_region::is_held_by_current_thread() || context->lr < 4 ||
+      context->lr > UINT32_MAX || (context->lr & 3) ||
+      context->r[1] > UINT32_MAX || (context->r[1] & 15) ||
+      context->r[13] != thread->pcr_ptr())
+    return kIndexedNotReady;
+  const uint32_t output_limit = std::min(capacity, kCapacity);
+  if (!util::GuestIoRangeValid(memory, output, output_limit, true) ||
+      !util::GuestIoRangeValid(memory, auxiliary, 4, true) ||
+      util::GuestIoRangesOverlap(memory, output, output_limit, auxiliary, 4))
+    return kIndexedInvalid;
+  const auto source = state.IndexedSource();
+  if (!source) return kIndexedMissing;
+  const auto caller =
+      kernel->GetUserModuleForAddress(uint32_t(context->lr) - 4);
+  const auto root = state.calls->module();
+  if (!caller || !caller->xex_module() || !caller->load_generation() || !root ||
+      domain->root() != NativeImportDomain::Member{root->hmodule_ptr(),
+                                                   root->load_generation()})
+    return kIndexedNotReady;
+  auto request = std::make_shared<State::IndexedRequest>();
+  request->caller_code = kernel->AcquireUserModuleExecutionLease(caller);
+  request->root_code = kernel->AcquireUserModuleExecutionLease(root);
+  request->domain_hold = domain->Acquire();
+  if (!request->caller_code || !request->root_code || !request->domain_hold)
+    return kIndexedNotReady;
+  const std::array<NativeServiceBackingRange, 2> ranges{
+      {{output, output_limit, true}, {auxiliary, 4, true}}};
+  const auto output_backing = memory.BorrowNativeServiceBacking(ranges);
+  if (!output_backing) return kIndexedInvalid;
+  request->thread = retain_object(thread);
+  request->context = context;
+  request->original = {thread->thread_id(), thread->pcr_ptr(),
+                       uint32_t(context->r[1]), uint32_t(context->lr),
+                       kIndexedLookup};
+  request->root = {state.authority->owner().kernel_epoch, domain->id(),
+                   root->load_generation()};
+  request->root_module = {root->hmodule_ptr(), root->load_generation()};
+  request->caller_module = {caller->hmodule_ptr(), caller->load_generation()};
+  request->source = *source;
+  request->memory = &memory;
+  request->scratch = memory.SystemHeapAlloc(kIndexedScratchBytes, 16);
+  if (!request->scratch) return kIndexedOutOfMemory;
+  std::array<uint8_t, kIndexedScratchBytes> scratch{};
+  std::copy(member.begin(), member.end(), scratch.begin());
+  if (XFAILED(util::WriteGuestIoBuffer(memory, request->scratch, scratch)))
+    return kIndexedInvalid;
+  request->args = {request->scratch, request->scratch + kCapacity, output_limit,
+                   request->scratch + kCapacity * 2};
+  {
+    std::lock_guard lock(state.mutex);
+    if (!state.next_indexed || state.next_indexed == UINT64_MAX ||
+        std::any_of(state.indexed.begin(), state.indexed.end(),
+                    [&](const auto& pending) {
+                      return !pending->wrapper_returned &&
+                             pending->thread.get() == thread;
+                    }))
+      return kIndexedNotReady;
+    request->serial = state.next_indexed++;
+    state.indexed.push_back(request);
+    request->counted = true;
+    indexed_requests.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  const std::array<cpu::GuestCallArgument, 4> args{
+      cpu::GuestCallArgument::UInt32(request->args[0]),
+      cpu::GuestCallArgument::UInt32(request->args[1]),
+      cpu::GuestCallArgument::UInt32(request->args[2]),
+      cpu::GuestCallArgument::UInt32(request->args[3])};
+  const auto actual = cpu::ExecuteGuestCall(
+      kernel->processor(), thread->thread_state(), kIndexedLookup, args);
+  uint32_t status = actual.executed ? uint32_t(actual.value) : kIndexedNotReady;
+  bool receiver_admitted = false;
+  object_ref<XThread> returned_caller;
+  std::shared_ptr<KernelState::UserModuleExecutionLease> returned_caller_code;
+  {
+    std::lock_guard lock(state.mutex);
+    request->wrapper_returned = actual.executed;
+    request->result = status;
+    receiver_admitted = request->receiver_admitted;
+    if (actual.executed) {
+      // Native work used the scoped scratch, not the guest caller's output
+      // pages. The separate Task tail keeps XAM/source/scratch only.
+      returned_caller = std::move(request->thread);
+      returned_caller_code = std::move(request->caller_code);
+      request->context = nullptr;
+    }
+  }
+  if (actual.executed && int32_t(status) >= 0) {
+    std::array<uint8_t, kCapacity> path{};
+    std::array<uint8_t, 4> word{};
+    const auto* terminator = path.end();
+    if (receiver_admitted && state.IndexedSource() == source &&
+        XSUCCEEDED(util::ReadGuestIoBuffer(memory, request->args[1], path)) &&
+        XSUCCEEDED(util::ReadGuestIoBuffer(memory, request->args[3], word)))
+      terminator =
+          std::find(path.data(), path.data() + output_limit, uint8_t{0});
+    const size_t bytes = terminator - path.data();
+    const auto path_string =
+        std::string_view(reinterpret_cast<const char*>(path.data()), bytes);
+    if (!bytes || bytes == output_limit || bytes == path.size() ||
+        !NativeSystemContentRelativePackagePath(path_string) ||
+        state.IndexedSource() != source) {
+      status = kIndexedMissing;
+    } else {
+      const std::array<util::GuestIoWrite, 2> outputs{
+          {{output, std::span(path).first(bytes + 1)}, {auxiliary, word}}};
+      if (!output_backing->current() ||
+          XFAILED(util::WriteGuestIoBuffers(memory, outputs)))
+        status = kIndexedInvalid;
+    }
+  }
+  request.reset();  // Existing request registry retains any unfinished native
+                    // tail.
+  ReapIndexedLookups(kernel);
+  return status;
+} catch (const std::bad_alloc&) {
+  return kIndexedOutOfMemory;
+} catch (...) {
+  return kIndexedNotReady;
+}
+
+uint64_t NativeSystemContent::GuardIndexedEntry(void* raw,
+                                                uint64_t address) noexcept {
+  bool claimed = false;
+  try {
+    if (!raw || !HooksIndexedLookup(address) ||
+        !indexed_requests.load(std::memory_order_relaxed))
+      return 1;
+    auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+    const auto owner =
+        NativeSystemUiService::CaptureIndexedContent(c.kernel_state);
+    if (!owner) return 1;
+    auto& s = *owner->state_;
+    const auto deny = [&] {
+      c.r[3] = uint64_t(int64_t(int32_t(kIndexedNotReady)));
+      return uint64_t{0};
+    };
+    if (address == kIndexedStart) {
+      if (c.lr != kIndexedBranch + 4) return 1;
+      std::shared_ptr<State::IndexedRequest> request;
+      {
+        std::lock_guard lock(s.mutex);
+        for (const auto& item : s.indexed)
+          if (item->context == &c && !item->wrapper_returned) {
+            request = item;
+            break;
+          }
+      }
+      if (!request) return 1;  // The separate original bootstrap lookup.
+      claimed = true;
+      const auto& old = request->original;
+      if (!XThread::IsInThread(request->thread.get()) ||
+          old.sp < cpu::kGuestCallExecuteStackPadding + 0x70 ||
+          c.r[1] != old.sp - cpu::kGuestCallExecuteStackPadding - 0x70 ||
+          c.r[13] != old.pcr || c.r[3] != 0xFE || c.r[4] != 0x25002 || c.r[5] ||
+          c.r[6] != c.r[1] + 0x50 || c.r[7] != 16 ||
+          s.IndexedSource() != std::optional(request->source))
+        return deny();
+      std::array<uint8_t, 16> payload;
+      if (!internal::ReadNativeWaitSnapshot(*s.calls->kernel()->memory(),
+                                            uint32_t(c.r[6]), payload))
+        return deny();
+      for (size_t i = 0; i < request->args.size(); ++i)
+        if (xe::load_and_swap<uint32_t>(payload.data() + 4 * i) !=
+            request->args[i])
+          return deny();
+      NativeXmsgProvenance::ProducerFields p;
+      p.root = request->root;
+      p.public_invocation = {
+          request->serial, request->root_module, request->caller_module,
+          kIndexedLookup,  old.lr - 4,           old};
+      p.producer = {old.thread, old.pcr, uint32_t(c.r[1]), uint32_t(c.lr),
+                    kIndexedLookup};
+      p.producer_instruction = kIndexedBranch;
+      p.wrapper = kIndexedStart;
+      p.form = NativeXmsgProvenance::ProducerForm::kDirectStart;
+      p.app = 0xFE;
+      p.message = 0x25002;
+      p.argument = uint32_t(c.r[6]);
+      p.argument_bytes = 16;
+      p.copied_bytes_budget = 16;
+      p.indexed_package = true;
+      auto capture = NativeXmsgProvenance::Begin(
+          raw, NativeXmsgProvenance::AuthenticatedProducer(p));
+      if (!capture) return deny();
+      std::lock_guard lock(s.mutex);
+      request->capture = std::move(*capture);
+      return 1;
+    }
+
+    if (c.lr != 0x816EBD7C) return 1;
+    using Pending = std::pair<std::shared_ptr<State::IndexedRequest>,
+                              NativeXmsgProvenance::Capture>;
+    std::vector<Pending> pending;
+    {
+      std::lock_guard lock(s.mutex);
+      for (const auto& request : s.indexed) {
+        if (!request->capture) continue;
+        const auto& args = request->args;
+        claimed |= c.r[4] == args[0] && c.r[5] == args[1] &&
+                   c.r[6] == args[2] && c.r[7] == args[3];
+        pending.emplace_back(request, request->capture);
+      }
+    }
+    for (const auto& [request, capture] : pending) {
+      const auto fact = NativeXmsgProvenance::CurrentDispatch(raw, capture);
+      const auto& args = request->args;
+      const bool same_args = c.r[4] == args[0] && c.r[5] == args[1] &&
+                             c.r[6] == args[2] && c.r[7] == args[3];
+      if (!fact && !same_args) continue;
+      claimed = true;
+      const auto* worker =
+          XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
+      if (!fact || !same_args || !worker ||
+          worker->native_frame_thread_identity().process_type !=
+              X_PROCTYPE_SYSTEM ||
+          c.r[3] != kManager || fact->root != request->root ||
+          fact->public_invocation.invocation != request->serial ||
+          fact->provider_module != request->root_module ||
+          fact->delivery != NativeXmsgProvenance::Delivery::kQueuedTask ||
+          fact->provider_callback != 0x816BD930 ||
+          fact->provider_message != 0x80000007 ||
+          fact->provider_argument != fact->envelope ||
+          fact->provider_argument2 || fact->app != 0xFE ||
+          fact->message != 0x25002 || fact->original_overlap ||
+          !fact->native_overlap || !fact->task || !fact->copied_bytes ||
+          fact->copied_bytes->size() != 16 ||
+          s.IndexedSource() != std::optional(request->source))
+        return deny();
+      for (size_t i = 0; i < args.size(); ++i)
+        if (xe::load_and_swap<uint32_t>(fact->copied_bytes->data() + 4 * i) !=
+            args[i])
+          return deny();
+      std::lock_guard lock(s.mutex);
+      if (request->receiver_admitted || request->wrapper_returned)
+        return deny();
+      request->receiver_admitted = true;
+      return 1;
+    }
+    return 1;
+  } catch (...) {
+    if (!raw || !claimed) return 1;
+    static_cast<cpu::ppc::PPCContext*>(raw)->r[3] =
+        uint64_t(int64_t(int32_t(kIndexedNotReady)));
+    return 0;
+  }
+}
+
+void NativeSystemContent::ReapIndexedLookups(KernelState* kernel) noexcept try {
+  if (!indexed_requests.load(std::memory_order_relaxed) ||
+      global_critical_region::is_held_by_current_thread())
+    return;
+  const auto owner = NativeSystemUiService::CaptureIndexedContent(kernel);
+  if (!owner) return;
+  auto& s = *owner->state_;
+  std::vector<std::shared_ptr<State::IndexedRequest>> returned;
+  {
+    std::lock_guard lock(s.mutex);
+    for (const auto& request : s.indexed)
+      if (request->wrapper_returned) returned.push_back(request);
+  }
+  for (const auto& request : returned) {
+    const bool terminal = request->capture
+                              ? NativeXmsgProvenance::IndexedPackageTerminal(
+                                    request->capture, request->result)
+                              : int32_t(request->result) < 0;
+    if (!terminal) continue;
+    {
+      std::lock_guard lock(s.mutex);
+      const auto found = std::find(s.indexed.begin(), s.indexed.end(), request);
+      if (found == s.indexed.end()) continue;
+      s.indexed.erase(found);
+    }
+    NativeXmsgProvenance::Release(request->capture);
+  }
+} catch (...) {
+  // The registry retains any request whose native lifetime is still unproved.
 }
 
 }  // namespace xe::kernel

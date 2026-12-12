@@ -6,6 +6,8 @@
 #include "xenia/kernel/xam/profile_gpd_model.h"
 #include "xenia/kernel/xam/xdbf/gpd_durable_intent.h"
 #include "xenia/vfs/installed_system_source.h"
+namespace xe::filesystem { class ManagedVolumeAuthority; }
+namespace xe::kernel { class ConsoleSigningIdentity; }
 namespace xe::kernel::xam {
 // Synchronous borrowed caller policy, never an ownership/read/IO permit. The
 // real preparation frame and its existing deadline outlive every nested use.
@@ -48,6 +50,10 @@ struct ProfileGpdTransactionAttempt {
   GpdIntentAttempt storage;
   std::filesystem::path attempted_journal;
   std::shared_ptr<const DurableAchievementEvent> event;
+  // The native caller may yield the namespace only after releasing its
+  // outer Header, stage and publication guards. Other Busy results may be
+  // actual conflicts and must retain their original outcome.
+  bool namespace_contended = false;
 };
 // Captured at ingress under the manager's short ownership guard. Safe to keep
 // across deferred IO; no manager, UserProfile or caller-slot lookup later.
@@ -56,15 +62,16 @@ struct ProfileGpdWriter {
   std::shared_ptr<const filesystem::ProfileIntentOwner> owner;
   std::shared_ptr<const filesystem::SnapshotRecoveryOwner> recovery;
   std::shared_ptr<filesystem::ContentMutationOwner> metadata;
+  std::shared_ptr<const ConsoleSigningIdentity> signer;
+  std::shared_ptr<const filesystem::ManagedVolumeAuthority> volume;
   // Observing IO stays outside metadata/GCRC. A pending exact retry retains
   // its original clone/stamp; no reload can normalize partially published data.
   std::optional<ProfileGpdMutationOrigin>
   CaptureCurrentOrigin(const ProfileGpdMutation &, std::error_code &) const;
   std::error_code Reload(const ProfilePreparationProgress* progress=nullptr) const;
-  // Selected-model preparation only, before native roster publication. Only
-  // demonstrably LE stock keys are repaired through the normal durable writer.
-  // Valid/unknown/custom data is preserved; read-only observers never coerce it.
-  std::error_code RepairLegacyPictureKeys(
+  // Selected-model preparation before native roster publication. The normal
+  // durable writer restores missing local sync data and proven legacy keys.
+  std::error_code RepairDashboardMetadata(
       std::shared_ptr<const vfs::InstalledSystemSource::Snapshot>,
       const ProfilePreparationProgress* progress=nullptr) const;
   ProfileGpdTransactionAttempt Submit(
@@ -94,7 +101,9 @@ class ProfileGpdTransaction final {
       std::shared_ptr<const filesystem::ProfileIntentOwner>,
       std::shared_ptr<const filesystem::SnapshotRecoveryOwner>,
       std::error_code&, std::shared_ptr<filesystem::ContentMutationOwner> metadata = {});
-  ProfileGpdTransactionAttempt Attempt();
+  ProfileGpdTransactionAttempt Attempt(
+      const ConsoleSigningIdentity* = nullptr,
+      const std::shared_ptr<const filesystem::ManagedVolumeAuthority>& = {});
   // Only after real retirement and outside all namespace/model locks. A busy
   // in-flight operation retains its store/target lease until later retry.
   std::error_code ReleaseForRecovery();
@@ -107,9 +116,43 @@ class ProfileGpdTransaction final {
       std::shared_ptr<filesystem::ContentMutationOwner> metadata = {});
 
  private:
+  friend class ProfileGpdModelAuthority;
+  friend class ::xe::kernel::NativeProfileSavePublication;
+  static std::shared_ptr<ProfileGpdTransaction> CreateImpl(
+      std::shared_ptr<ProfileGpdModelAuthority>,
+      std::shared_ptr<ProfileGpdPendingMutation>,
+      std::shared_ptr<const filesystem::ProfileIntentOwner>,
+      std::shared_ptr<const filesystem::SnapshotRecoveryOwner>, std::error_code&,
+      std::shared_ptr<filesystem::ContentMutationOwner>,
+      std::shared_ptr<const ::xe::kernel::NativeProfileSavePublication>);
+  ProfileGpdTransactionAttempt AttemptNative(
+      std::shared_ptr<const ::xe::kernel::NativeProfileSavePublication>);
+  // Same retained native transaction only. A definitely unstarted failure
+  // cannot be turned into a later write after original caller failure/cancel.
+  ProfileGpdTransactionAttempt AttemptNativeRecovery(
+      std::shared_ptr<const ::xe::kernel::NativeProfileSavePublication>);
+  ProfileGpdTransactionAttempt AttemptImpl(
+      std::shared_ptr<const ::xe::kernel::NativeProfileSavePublication>,
+      bool attempted_recovery_only = false,
+      const ConsoleSigningIdentity* = nullptr,
+      const std::shared_ptr<const filesystem::ManagedVolumeAuthority>& = {});
+  struct PreparedModelJoin;
+  void JoinPreparedModel(ProfileGpdModelAuthority&, const ProfileStorageLease&,
+                         PreparedModelJoin&, bool native,
+                         ProfileGpdTransactionAttempt&);
+  std::error_code CancelNativeUnpublished(
+      const std::shared_ptr<const ::xe::kernel::NativeProfileSavePublication>&);
+  void ReleaseCacheCommittedMembers();
   ProfileGpdTransaction() = default;
   static GpdIntentBinding Binding(const ProfileStorageLease&,
                                   const filesystem::ProfileIntentOwner&);
+  std::error_code PrepareOrdinaryCanonicalArtifacts(
+      const ProfileStorageLease&,
+      const std::shared_ptr<const filesystem::ManagedVolumeAuthority>&,
+      std::shared_ptr<const filesystem::HostStorageSnapshotToken>,
+      std::vector<filesystem::ProfileArtifactExpected>,
+      std::vector<filesystem::ProfileArtifactMutation>&,
+      const ConsoleSigningIdentity&);
   std::mutex mutex_;
   std::weak_ptr<ProfileGpdModelAuthority> model_;
   std::shared_ptr<ProfileGpdPendingMutation> pending_;
@@ -118,6 +161,9 @@ class ProfileGpdTransaction final {
   std::shared_ptr<filesystem::ContentMutationOwner> metadata_;
   std::shared_ptr<filesystem::ProfileArtifactAdmission> artifact_admission_;
   std::unique_ptr<GpdDurableIntentStore> store_;
+  // Only detached entries, read snapshots and the same issued model plan.
+  // No namespace, filesystem or model lock survives a handoff.
+  std::shared_ptr<PreparedModelJoin> native_model_join_;
   std::filesystem::path attempted_journal_;
   bool preparation_uncertain_ = false, committed_ = false;
 };

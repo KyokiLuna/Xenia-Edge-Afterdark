@@ -63,9 +63,12 @@ are leads, not measured FPS or input-latency improvements.
 3. Re-run affected regressions and the combined gate's mandatory acceptance.
    Package and test the resulting AppImage itself, sync matching source and
    provenance, and perform the final upstream goal-alignment accounting.
-4. Close the gate only with the complete required evidence. Live/P2P work
-   follows this foundation and core review. Genuine missing prerequisites
-   remain recorded; they are not fabricated into passes.
+4. Close the gate only with the complete required evidence. Record genuine
+   missing prerequisites. Publish the accepted AppImage and matching source
+   as Afterdark's first stable GitHub release.
+5. Use that AppImage as the baseline for the roadmap's
+   [performance and system-resource pass](17559-roadmap.md#next-phase-after-the-stable-hdd-release).
+   Live/P2P feature work follows that pass.
 
 The full HDD scope, preserved originals, private console-key/data exclusions,
 20 GiB filesystem floor, native UI default/fallback launcher, and final icon

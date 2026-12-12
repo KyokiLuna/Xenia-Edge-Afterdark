@@ -3,6 +3,7 @@
 #include "xenia/kernel/xam/profile_account_snapshot.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/xam/profile_account_file.h"
+#include "xenia/kernel/xam/profile_roster.h"
 #include "xenia/vfs/host_storage_errors.h"
 #include <cstring>
 #include "xenia/base/math.h"
@@ -88,7 +89,7 @@ std::shared_ptr<ProfileStorageLease> ProfileStorageLease::Capture(
       std::move(identity), std::move(guest_generation)));
 }
 std::error_code ProfileStorageLease::CheckAvailable() const {
-  if (retiring()) {
+  if (retiring() || device_->namespace_retiring()) {
     return Error(std::errc::operation_canceled);
   }
   if (managed_identity_) {
@@ -108,7 +109,9 @@ std::error_code ProfileStorageLease::CheckAvailable() const {
       return Error(std::errc::read_only_file_system);
     }
   }
-  return retiring() ? Error(std::errc::operation_canceled) : std::error_code{};
+  return retiring() || device_->namespace_retiring()
+             ? Error(std::errc::operation_canceled)
+             : std::error_code{};
 }
 }  // namespace xe::kernel::xam
 
@@ -261,10 +264,60 @@ class ProfileAccountManagedFile final : public vfs::File {
   const std::shared_ptr<ProfileAccountCommitGate> gate_;
   ProfileAccountAttempt last_;
 };
+struct ProfileAccountFileService::NativeReadOpen final
+    : vfs::ManagedFileOpenAuthority {
+  NativeReadOpen(std::shared_ptr<const ProfileAccountFileService> service,
+                 std::shared_ptr<vfs::Device> device,
+                 std::shared_ptr<const ProfileAccountSnapshot> account,
+                 std::shared_ptr<const ProfileRosterIntent> intent)
+      : service(std::move(service)), device(std::move(device)),
+        account(std::move(account)), intent(std::move(intent)) {}
+  bool current() const {
+    const auto phase = intent->result().phase;
+    return !service->retiring() && !device->namespace_retiring() &&
+           !account->identity()->retired() &&
+           (phase == ProfileRosterPhase::kNativeEntered ||
+            (phase == ProfileRosterPhase::kPublished &&
+             intent->publication_outcome() ==
+                 ProfileRosterPublicationOutcome::kRequested));
+  }
+  const std::shared_ptr<const ProfileAccountFileService> service;
+  const std::shared_ptr<vfs::Device> device;
+  const std::shared_ptr<const ProfileAccountSnapshot> account;
+  const std::shared_ptr<const ProfileRosterIntent> intent;
+  mutable std::atomic<bool> consumed{false};
+};
+
+std::shared_ptr<const vfs::ManagedFileOpenAuthority>
+ProfileAccountFileService::IssueNativeRead(
+    std::shared_ptr<const ProfileAccountFileService> service,
+    std::shared_ptr<vfs::Device> device,
+    std::shared_ptr<const ProfileAccountSnapshot> account,
+    std::shared_ptr<const ProfileRosterIntent> intent) {
+  if (!service || !device || !account || !intent) { return {}; }
+  const auto& storage = account->identity()->storage();
+  if (storage->xuid() != service->xuid_ || storage->view() != service->view_ ||
+      storage->device()->storage_volume() != device->storage_volume()) {
+    return {};
+  }
+  auto loan = std::make_shared<NativeReadOpen>(std::move(service), std::move(device),
+                                               std::move(account), std::move(intent));
+  return loan->current() ? loan : nullptr;
+}
+
 X_STATUS ProfileAccountFileService::Open(
     std::shared_ptr<vfs::Device> requested_device, std::string path,
     vfs::FileDisposition disposition, uint32_t access, bool directory,
     vfs::File** out, vfs::FileAction* action) {
+  return OpenWithContext(std::move(requested_device), std::move(path),
+                         disposition, access, directory, out, action, {});
+}
+
+X_STATUS ProfileAccountFileService::OpenWithContext(
+    std::shared_ptr<vfs::Device> requested_device, std::string path,
+    vfs::FileDisposition disposition, uint32_t access, bool directory,
+    vfs::File** out, vfs::FileAction* action,
+    const vfs::FileOpenContext& context) {
   if (!out || !action) { return X_STATUS_INVALID_PARAMETER; }
   *out = nullptr;
   *action = vfs::FileAction::kDoesNotExist;
@@ -295,7 +348,28 @@ X_STATUS ProfileAccountFileService::Open(
   auto use = gate_->Acquire();
   if (!use) { return X_STATUS_CANCELLED; }
   std::error_code error;
-  auto snapshot = use->owner().CaptureDurableAccount(xuid_, error);
+  std::shared_ptr<const ProfileAccountSnapshot> snapshot;
+  const auto loan = std::dynamic_pointer_cast<const NativeReadOpen>(
+      context.managed_authority);
+  if (context.managed_authority) {
+    constexpr uint32_t read_access = vfs::FileAccess::kGenericRead |
+        vfs::FileAccess::kFileReadData | 0x8u | 0x80u | 0x20000u | 0x100000u;
+    if (!loan || loan->service.get() != this || loan->device != requested ||
+        context.expected_device != requested || (access & ~read_access) ||
+        disposition != vfs::FileDisposition::kOpen ||
+        loan->consumed.exchange(true, std::memory_order_acq_rel)) {
+      return X_STATUS_ACCESS_DENIED;
+    }
+    if (!loan->current()) { return X_STATUS_CANCELLED; }
+    snapshot = loan->account;
+    // The paused roster owns the previously authenticated snapshot. Check
+    // those actual bytes on the existing host I/O carrier before opening.
+    if (!view_->ValidateSnapshotBatch({snapshot->token()}, error)) {
+      return AccountFileStatus(error);
+    }
+  } else {
+    snapshot = use->owner().CaptureDurableAccount(xuid_, error);
+  }
   if (!snapshot || snapshot->identity()->storage()->view() != view_) {
     return AccountFileStatus(error ? error :
         std::make_error_code(std::errc::operation_canceled));
@@ -308,7 +382,8 @@ X_STATUS ProfileAccountFileService::Open(
     // Final metadata-only open admission and real handle counts share the
     // namespace linearization with device unregistration. No IO runs here.
     auto lock = xe::global_critical_region::AcquireDirect();
-    if (requested->storage()->retiring() || retiring() ||
+    if (requested->namespace_retiring() || requested->storage()->retiring() ||
+        retiring() || (loan && !loan->current()) ||
         snapshot->identity()->retired() || snapshot->identity()->storage()->retiring()) {
       return X_STATUS_CANCELLED;
     }

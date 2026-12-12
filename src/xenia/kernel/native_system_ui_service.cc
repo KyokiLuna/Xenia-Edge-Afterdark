@@ -72,6 +72,7 @@
 #include "xenia/kernel/native_system_task_continuation.h"
 #include "xenia/kernel/native_xui_imports.h"
 #include "xenia/kernel/user_module.h"
+#include "xenia/kernel/util/guest_io_buffer.h"
 #include "xenia/kernel/xam/content_manager.h"
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/xam_state.h"
@@ -619,6 +620,12 @@ struct NativeSystemUiService::State {
     std::shared_ptr<GuestRuntimeCallExecutor> calls;
     std::shared_ptr<NativeSystemUiPreparedTransport> prepared;
     std::shared_ptr<void> transport_operation;
+    std::shared_ptr<NativeProfileIdentityOwner> profile_sync_owner;
+    std::shared_ptr<const NativeSystemContent> content;
+    std::shared_ptr<const NativeAvatarBackingLease> package_mode_output;
+    std::shared_ptr<const NativeServiceBackingLease> image_backing;
+    Memory* image_scratch_memory = nullptr;
+    uint32_t image_scratch = 0;
     NativeImportDomain::Operation domain_operation;
     std::shared_ptr<KernelState::UserModuleExecutionLease> caller_code;
     object_ref<XThread> caller;
@@ -654,7 +661,11 @@ struct NativeSystemUiService::State {
       std::shared_ptr<KernelState::UserModuleExecutionLease> root_code;
     };
     std::unique_ptr<EditorHandoff> editor;
-
+    ~PublicInvocation() {
+      if (image_scratch) {
+        image_scratch_memory->SystemHeapFree(image_scratch);
+      }
+    }
   };
   // Fixed, opt-in bootstrap diagnostic only. No callback or public admission.
   // Capture binds before real IO; Complete fills after Store locks return.
@@ -758,7 +769,7 @@ struct NativeSystemUiService::State {
       if (prepared_owner) prepared_owner->CloseExternalRequests();
       if (diagnostic_owner) diagnostic_owner->CloseExternalRequests();
       if ((identity && !identity->Drained()) ||
-          (media_owner && !media_owner->Drained()) ||
+          (media_owner && !media_owner->Drained() && !media_owner->RetainedForActualKernelStop()) ||
           (resolve_owner && !resolve_owner->Drained() && !resolve_owner->RetainedForActualKernelStop()) ||
           (xmsg_owner && !xmsg_owner->Drained() && !xmsg_owner->RetainedForActualKernelStop())) return false;
     }
@@ -1602,7 +1613,7 @@ int NativeSystemUiService::Bootstrap(const std::shared_ptr<State>& state) {
     if (identity && !identity->StopPeriodicOnBootstrap(*thread)) return stop_observation.Result(__LINE__, false);
     const auto owned_drained = [&] {
       return (!identity || identity->Drained() || identity->RetainedForActualKernelStop()) &&
-             (!media || media->Drained()) &&
+             (!media || media->Drained() || media->RetainedForActualKernelStop()) &&
              (!resolve || resolve->Drained() || resolve->RetainedForActualKernelStop()) &&
              (!xmsg || xmsg->Drained() || xmsg->RetainedForActualKernelStop());
     };
@@ -1843,7 +1854,17 @@ int NativeSystemUiService::Bootstrap(const std::shared_ptr<State>& state) {
     if(state->IsStopping()){
       execution->BeginStop();return fail("Service stopped after shared Task owner install");
     }
-    auto xmsg=NativeXmsgProvenance::CreateBeforeWorkers({catalog,domain,allocation},&error);
+    NativeXmsgProvenance::Config xmsg_config{catalog,domain,allocation};
+    // This plan family also installs the real Media/storage provider below.
+    // The paired owner is usable only by the exact Flash Dash import after
+    // the original FE callback is ready. Other XMsg routes use their old path.
+    if (catalog->system_content()) {
+      xmsg_config.dash_import_dispatch = NativeMediaService::DispatchDashSourceList;
+      xmsg_config.dash_import_retire = NativeMediaService::RetireDashSourceList;
+      xmsg_config.dash_video_dispatch = NativeMediaService::DispatchDashVideoStart;
+      xmsg_config.dash_video_retire = NativeMediaService::RetireDashVideoStart;
+    }
+    auto xmsg=NativeXmsgProvenance::CreateBeforeWorkers(std::move(xmsg_config),&error);
     if(!xmsg)return fail("Common native XMsg provenance owner install: "+error);
     {std::lock_guard lock(state->mutex);state->xmsg_provenance=xmsg;}
     if(state->IsStopping()){
@@ -2021,6 +2042,9 @@ int NativeSystemUiService::Bootstrap(const std::shared_ptr<State>& state) {
           state->config.prepared_title},&error);
       if(!avatar)return fail("Native avatar complete provider/root ownership: "+error);
       {std::lock_guard lock(state->mutex);state->avatar=avatar;}
+      if (!avatar->InstallCacheCloseOwner(catalog, &error)) {
+        return fail("Native avatar profile-cache close ownership: " + error);
+      }
       if(state->IsStopping())avatar->BeginStop();
     }
     auto startup = NativeSystemUiStartupRuntime::Create(catalog);
@@ -3673,6 +3697,61 @@ std::shared_ptr<NativeMediaService> NativeSystemUiService::CaptureMediaService(K
   std::lock_guard lock(service->state_->mutex);
   return service->state_->retired || service->state_->config.kernel!=kernel?nullptr:service->state_->media;
 }
+std::shared_ptr<const NativeSystemContent> NativeSystemUiService::CaptureIndexedContent(
+    KernelState* kernel) {
+  std::shared_ptr<NativeSystemUiService> service;
+  {
+    std::lock_guard lock(State::registry_mutex);
+    const auto found = State::registry.find(kernel);
+    const auto admission = found == State::registry.end() ? nullptr : found->second.lock();
+    service = admission ? admission->service.lock() : nullptr;
+  }
+  if (!service) return {};
+  std::lock_guard lock(service->state_->mutex);
+  const auto& s = *service->state_;
+  return !s.retired && s.config.kernel == kernel && s.catalog
+      ? s.catalog->system_content() : nullptr;
+}
+
+uint32_t NativeSystemUiService::InvokeIndexedPackageLookup(
+    KernelState* kernel, std::string_view member, uint32_t output,
+    uint32_t capacity, uint32_t auxiliary) noexcept try {
+  constexpr uint32_t not_ready = 0x8007139F, missing = 0x80070002;
+  std::shared_ptr<NativeSystemUiService> service;
+  {
+    std::lock_guard lock(State::registry_mutex);
+    const auto found = State::registry.find(kernel);
+    const auto admission = found == State::registry.end() ? nullptr : found->second.lock();
+    service = admission ? admission->service.lock() : nullptr;
+  }
+  if (!service) return missing;
+  auto& s = *service->state_;
+  std::shared_ptr<const NativeSystemContent> content;
+  std::shared_ptr<NativeImportDomain> domain;
+  {
+    std::lock_guard lock(s.mutex);
+    if (s.retired || s.config.kernel != kernel || s.IsStopping() ||
+        !s.status.boot_admitted || !s.status.title_heap_ready ||
+        !s.allocation || !s.allocation->IsAccepting() || !s.catalog ||
+        !s.domain || s.public_calls == SIZE_MAX) return not_ready;
+    content = s.catalog->system_content();
+    if (!content) return missing;
+    domain = s.domain;
+    ++s.public_calls;
+  }
+  struct PublicCall {
+    State& owner;
+    ~PublicCall() {
+      std::lock_guard lock(owner.mutex);
+      --owner.public_calls;
+      owner.public_drained.notify_all();
+    }
+  } call{s};
+  return content->RunIndexedLookup(domain, member, output, capacity, auxiliary);
+} catch (...) {
+  return 0x8007139F;
+}
+
 bool NativeSystemUiService::BindMediaContinuation(const std::shared_ptr<State>& state,
     const std::shared_ptr<NativeSystemTaskContinuation>& continuation) {
   std::shared_ptr<NativeMediaService> media;
@@ -3774,9 +3853,11 @@ bool NativeSystemUiService::StopBeforeCpuAndProviders() noexcept {
       observer = state_->notification_observer;
       joined_stack = state_->joined_bootstrap_stack;
     }
+    const auto invocation_deadline = std::chrono::steady_clock::now() +
+                                     std::chrono::seconds(5);
     {
       std::unique_lock lock(state_->mutex);
-      if (!state_->public_drained.wait_for(lock, std::chrono::seconds(5),
+      if (!state_->public_drained.wait_until(lock, invocation_deadline,
                                            [&] {
                                              return state_->public_uncertain ||
                                                     !state_->public_calls;
@@ -3796,10 +3877,11 @@ bool NativeSystemUiService::StopBeforeCpuAndProviders() noexcept {
     NativeProfileIdentityOwner::StopObservation identity_drain_observation,
         identity_retained_observation;
     const bool observe_identity=bool(identity_stop_diagnostic) && cvars::native_system_ui_trace;
-    const bool identity_drained = !identity || identity->Drained(
+    bool identity_drained = !identity || identity->Drained(
         observe_identity?&identity_drain_observation:nullptr);
     if (!identity_drained && !identity->RetainedWithJoinedHostStack(
-        joined_stack?&*joined_stack:nullptr,observe_identity?&identity_retained_observation:nullptr)) {
+        joined_stack?&*joined_stack:nullptr,
+        observe_identity?&identity_retained_observation:nullptr, invocation_deadline)) {
       if(identity_stop_diagnostic)identity_stop_diagnostic->Capture(
           1,__LINE__,identity_drain_observation,identity_retained_observation);
       return stop_observation.Result(__LINE__, false);
@@ -3807,13 +3889,19 @@ bool NativeSystemUiService::StopBeforeCpuAndProviders() noexcept {
     const auto avatar=CaptureAvatarService(state_->config.kernel);
     if(avatar && !avatar->Drained())return stop_observation.Result(__LINE__, false);
     const auto media=CaptureMediaService(state_->config.kernel);
-    if(media && !media->Drained())return stop_observation.Result(__LINE__, false);
+    const bool media_drained = !media || media->Drained();
+    if (!media_drained && !media->RetainedForActualKernelStop())
+      return stop_observation.Result(__LINE__, false);
     const bool resolve_drained=!content_resolve || content_resolve->Drained();
     if(!resolve_drained && !content_resolve->RetainedForActualKernelStop())return stop_observation.Result(__LINE__, false);
     NativeXmsgProvenance::RetainedStopObservation xmsg_stop_observation;
-    const bool xmsg_drained=!xmsg_provenance || xmsg_provenance->Drained();
-    if(!xmsg_drained && !xmsg_provenance->RetainedForActualKernelStop(
-        observe_identity?&xmsg_stop_observation:nullptr)){
+    using XmsgStop = NativeXmsgProvenance::StopDisposition;
+    const auto join_xmsg_hooks = [&] {
+      return !xmsg_provenance ? XmsgStop::kDrained :
+          xmsg_provenance->JoinHookStackForStop(
+              invocation_deadline, observe_identity ? &xmsg_stop_observation : nullptr);
+    };
+    if (join_xmsg_hooks() == XmsgStop::kBusy) {
       const uint32_t line=__LINE__;
       if(identity_stop_diagnostic)identity_stop_diagnostic->CaptureXmsg(1,line,
           xmsg_stop_observation.available,xmsg_stop_observation.stopping,
@@ -3856,16 +3944,21 @@ bool NativeSystemUiService::StopBeforeCpuAndProviders() noexcept {
     }
     // Recheck the exact identity owner after all host callback drains. Strong
     // holders below are a retained-stop fact, never normal native completion.
+    if (!media_drained && !media->RetainedForActualKernelStop())
+      return stop_observation.Result(__LINE__, false);
     NativeProfileIdentityOwner::StopObservation identity_retained_late_observation;
+    identity_drained = !identity || identity->Drained(
+        observe_identity?&identity_drain_observation:nullptr);
     if (!identity_drained && !identity->RetainedWithJoinedHostStack(
-        joined_stack?&*joined_stack:nullptr,observe_identity?&identity_retained_late_observation:nullptr)) {
+        joined_stack?&*joined_stack:nullptr,
+        observe_identity?&identity_retained_late_observation:nullptr, invocation_deadline)) {
       if(identity_stop_diagnostic)identity_stop_diagnostic->Capture(
           2,__LINE__,identity_drain_observation,identity_retained_late_observation);
       return stop_observation.Result(__LINE__, false);
     }
     if(!resolve_drained && !content_resolve->RetainedForActualKernelStop())return stop_observation.Result(__LINE__, false);
-    if(!xmsg_drained && !xmsg_provenance->RetainedForActualKernelStop(
-        observe_identity?&xmsg_stop_observation:nullptr)){
+    const auto xmsg_stop = join_xmsg_hooks();
+    if (xmsg_stop == XmsgStop::kBusy) {
       const uint32_t line=__LINE__;
       if(identity_stop_diagnostic)identity_stop_diagnostic->CaptureXmsg(2,line,
           xmsg_stop_observation.available,xmsg_stop_observation.stopping,
@@ -3874,9 +3967,11 @@ bool NativeSystemUiService::StopBeforeCpuAndProviders() noexcept {
     }
     std::lock_guard lock(state_->mutex);
     if (state_->config.kernel == nullptr || state_->task_execution != identity ||
-        state_->continuation != continuation || state_->content_resolve!=content_resolve ||
+        state_->continuation != continuation || state_->media != media ||
+        state_->content_resolve!=content_resolve ||
         state_->xmsg_provenance!=xmsg_provenance || !state_->status.bootstrap_joined) return stop_observation.Result(__LINE__, false);
-    if (identity_drained && continuation_drained && resolve_drained && xmsg_drained) {
+    if (identity_drained && media_drained && continuation_drained &&
+        resolve_drained && xmsg_stop == XmsgStop::kDrained) {
       state_->status.stop_drained = true;
     } else {
       state_->retained_stop.emplace(State::RetainedStop{
@@ -4225,10 +4320,19 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
   using Result = NativeSystemUiPublicCallResult;
   using Disposition = Result::Disposition;
   const Result denied{Disposition::kDenied, X_ERROR_NOT_READY};
-  // Refuse the new handoff before registry/trace/payload preparation can
-  // allocate or call out under an inherited native global critical region.
-  if (call==NativeSystemUiPublicCall::kLaunchAvatarEditor &&
-      global_critical_region::is_held_by_current_thread()) return denied;
+  const bool package_mode =
+      call == NativeSystemUiPublicCall::kGetPackageExperienceMode;
+  const bool profile_sync = call == NativeSystemUiPublicCall::kProfileSync;
+  const bool png_decode = call == NativeSystemUiPublicCall::kPngDecode;
+  const bool png_encode = call == NativeSystemUiPublicCall::kPngEncodeEx;
+  const bool image_codec = png_decode || png_encode;
+  // These original calls can wait on native services. An inherited global
+  // critical region would prevent work on another guest thread from joining.
+  if ((call == NativeSystemUiPublicCall::kLaunchAvatarEditor || package_mode ||
+       image_codec || profile_sync) &&
+      global_critical_region::is_held_by_current_thread()) {
+    return denied;
+  }
   const auto avatar=NativeAvatarService::TryInvokeOnOriginalCaller(kernel,call,arguments);
   if(avatar.handled())return avatar;
   static std::atomic<uint64_t> selector_requests{0};
@@ -4320,7 +4424,8 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
           thread->kernel_state() != kernel || state->IsStopping() ||
           state->retired || !state->status.boot_admitted ||
           !state->status.title_heap_ready || state->config.kernel != kernel ||
-          !state->prepared || !state->allocation ||
+          (!state->prepared && !package_mode && !profile_sync) ||
+          !state->allocation ||
           !state->allocation->IsAccepting() || state->backend_stop.stopped() ||
           state->public_uncertain || state->public_calls >= 64 ||
           state->public_invocations.size() >= 64) {
@@ -4345,6 +4450,20 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
       }
       invocation->calls = state->calls;
       invocation->prepared = state->prepared;
+      if (profile_sync) {
+        if (!state->profile_identity || !state->task_execution ||
+            !state->xmsg_provenance) {
+          return denied;
+        }
+        invocation->profile_sync_owner = state->profile_identity;
+      }
+      if (package_mode) {
+        invocation->content =
+            state->catalog ? state->catalog->system_content() : nullptr;
+        if (!invocation->content) {
+          return denied;
+        }
+      }
       invocation->domain_operation = state->domain->Acquire();
       if (!invocation->domain_operation) {
         selector_trace("deny_domain", denied);
@@ -4362,6 +4481,9 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
     bool editor_title_transfer = false;
     uint32_t signin_raw_flags=0,signin_decision=0,signin_helper_value=0,signin_sender_value=0;
     try {
+      std::span<const uint64_t> native_arguments = arguments;
+      std::array<uint64_t, 8> encode_arguments;
+      uint32_t encode_capacity = 0;
       const uint32_t lr = uint32_t(thread->thread_state()->context()->lr);
       const auto caller = lr >= 4 && !(lr & 3)
                               ? kernel->GetUserModuleForAddress(lr - 4)
@@ -4376,10 +4498,72 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
       // The single Kernel-owned heap cannot be reused for an executable
       // replacement, even if a caller failed to advance foreground generation.
       const bool title_matches = state->PreparedTitleIsCurrent();
-      invocation->transport_operation =
-          title_matches
-              ? invocation->prepared->AcquirePublicCallOperation(call, *thread)
-              : nullptr;
+      if (title_matches) {
+        if (package_mode) {
+          if (invocation->caller_code) {
+            invocation->package_mode_output =
+                invocation->content->BorrowPackageModeOutput(
+                    uint32_t(arguments[0]));
+          }
+        } else if (image_codec) {
+          if (invocation->caller_code) {
+            auto& memory = *kernel->memory();
+            if (png_decode) {
+              const std::array<NativeServiceBackingRange, 2> buffers{{
+                  {uint32_t(arguments[0]), uint32_t(arguments[1]), false},
+                  {uint32_t(arguments[2]), uint32_t(arguments[3]), true},
+              }};
+              invocation->image_backing = memory.BorrowNativeServiceBacking(buffers);
+            } else {
+              const uint32_t input = uint32_t(arguments[0]);
+              const uint32_t output = uint32_t(arguments[4]);
+              const uint32_t count = uint32_t(arguments[5]);
+              const uint32_t input_bytes = *NativePngEncodeInputBytes(
+                  uint32_t(arguments[1]), uint32_t(arguments[2]), uint32_t(arguments[3]));
+              {
+                const NativeServiceBackingRange count_range{count, 4, true};
+                const auto count_backing =
+                    memory.BorrowNativeServiceBacking(std::span(&count_range, 1));
+                std::array<uint8_t, 4> bytes;
+                if (count_backing &&
+                    XSUCCEEDED(util::ReadGuestIoBuffer(memory, count, bytes))) {
+                  encode_capacity = xe::load_and_swap<uint32_t>(bytes.data());
+                  const std::array<NativeServiceBackingRange, 3> buffers{{
+                      {input, input_bytes, false},
+                      {output, encode_capacity, true},
+                      {count, 4, true},
+                  }};
+                  invocation->image_backing = memory.BorrowNativeServiceBacking(buffers);
+                  if (invocation->image_backing &&
+                      (util::GuestIoRangesOverlap(memory, output, encode_capacity, input, input_bytes) ||
+                       util::GuestIoRangesOverlap(memory, output, encode_capacity, count, 4) ||
+                       util::GuestIoRangesOverlap(memory, input, input_bytes, count, 4))) {
+                    invocation->image_backing.reset();
+                  }
+                }
+              }
+              if (invocation->image_backing) {
+                // The native worker reads capacity after Title yields. Lend a
+                // private word so that read cannot enlarge the admitted buffer.
+                invocation->image_scratch_memory = &memory;
+                invocation->image_scratch = memory.SystemHeapAlloc(4);
+                if (invocation->image_scratch) {
+                  xe::store_and_swap<uint32_t>(
+                      memory.TranslateVirtual(invocation->image_scratch), encode_capacity);
+                  std::copy(arguments.begin(), arguments.end(), encode_arguments.begin());
+                  encode_arguments[5] = invocation->image_scratch;
+                  native_arguments = encode_arguments;
+                } else {
+                  invocation->image_backing.reset();
+                }
+              }
+            }
+          }
+        } else if (!profile_sync) {
+          invocation->transport_operation =
+              invocation->prepared->AcquirePublicCallOperation(call, *thread);
+        }
+      }
       bool accepting;
       {
         std::lock_guard lock(state->mutex);
@@ -4387,13 +4571,17 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
                     !state->public_uncertain && !state->backend_stop.stopped();
       }
       if (accepting && invocation->caller_code &&
-          invocation->transport_operation &&
+          (invocation->transport_operation || invocation->package_mode_output ||
+           (title_matches && invocation->profile_sync_owner) ||
+           (invocation->image_backing && invocation->image_backing->current())) &&
           ValidPublicFunction(*invocation->calls, *profile) &&
           (call != NativeSystemUiPublicCall::kLaunchAvatarEditor ||
            ValidEditorLoaderSource(*invocation->calls))) {
         const bool creating =
             call == NativeSystemUiPublicCall::kShowGuide ||
             call == NativeSystemUiPublicCall::kShowKeyboard ||
+            call == NativeSystemUiPublicCall::kShowGamerCard ||
+            call == NativeSystemUiPublicCall::kShowEditProfile ||
             call == NativeSystemUiPublicCall::kShowMessageBox ||
             call == NativeSystemUiPublicCall::kShowDeviceSelector ||
             IsSigninPublic(call);
@@ -4403,10 +4591,14 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
         // Snapshot host ownership at ENTRY, before actual input PPC. Its CPU
         // lease also keeps a modal that closes concurrently from switching the
         // route before this call's native cached transition is filtered.
-        invocation->host_input = invocation->prepared->CurrentHostUi();
-        const auto* host_input = kernel->emulator()->input_system();
-        invocation->host_input_blocked =
-            title_caller && host_input && host_input->IsUIInputBlocked();
+        if (!package_mode && !image_codec && !profile_sync) {
+          invocation->host_input = invocation->prepared->CurrentHostUi();
+        }
+        if (!image_codec && !profile_sync) {
+          const auto* host_input = kernel->emulator()->input_system();
+          invocation->host_input_blocked =
+              title_caller && host_input && host_input->IsUIInputBlocked();
+        }
         NativeUiBackendRoute::Admission ui;
         auto ingress = creating ? kernel->AcquireNativeUiCreation() : nullptr;
         if (creating && ingress) {
@@ -4499,8 +4691,23 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
           const auto native = invocation->editor
               ? invocation->calls->ExecuteEditorOnOriginalCaller(*thread, arguments)
               : invocation->calls->ExecuteDeferredPublicRegistersOnOriginalCaller(
-                    *thread, call, arguments);
+                    *thread, call, native_arguments);
           healthy = native.succeeded;
+          if (image_codec &&
+              (!invocation->image_backing->current() ||
+               uint32_t(native.return_value) ==
+                   X_HRESULT_FROM_WIN32(X_ERROR_IO_PENDING))) {
+            healthy = false;
+          }
+          if (png_encode && healthy) {
+            auto& memory = *invocation->image_scratch_memory;
+            std::array<uint8_t, 4> bytes;
+            healthy = XSUCCEEDED(util::ReadGuestIoBuffer(
+                          memory, invocation->image_scratch, bytes)) &&
+                      xe::load_and_swap<uint32_t>(bytes.data()) <= encode_capacity &&
+                      XSUCCEEDED(util::WriteGuestIoBuffer(
+                          memory, uint32_t(arguments[5]), bytes));
+          }
           if (invocation->editor && native.succeeded) {
             auto& cell=*invocation->editor;void* exact=&cell;
             const bool withdrawn=cell.cpu->native_editor_handoff_cell_.compare_exchange_strong(
@@ -4536,7 +4743,8 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
               }else healthy=false; // Exact returned bits preserved; ownership HOLD.
             }else ingress->Finish(!healthy || !uint32_t(native.return_value));
           }
-          result = native.succeeded ? Result{Disposition::kReturned,
+          result = native.succeeded && (!image_codec || healthy)
+                       ? Result{Disposition::kReturned,
                                     uint32_t(native.return_value)}
                            : Result{Disposition::kExecutionFailed,
                                     X_ERROR_FUNCTION_FAILED};

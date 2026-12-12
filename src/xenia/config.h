@@ -33,6 +33,12 @@ toml::table LoadGameConfig(uint32_t title_id);
 // cvar or a non-int32 cvar, rather than a synthetic default.
 std::optional<int32_t> ResolveInt32GameConfig(uint32_t title_id,
                                            std::string_view cvar_name);
+struct TitleContentConfig {
+  uint32_t license_mask = 0;
+  std::string media_type = "auto";
+};
+// Resolve destination values in one read without changing the running cvars.
+TitleContentConfig ResolveTitleContentConfig(uint32_t title_id);
 std::filesystem::path GetBundledDataPath(const std::string& subdirectory);
 
 // Extract title_id from a game file and load its config overrides.

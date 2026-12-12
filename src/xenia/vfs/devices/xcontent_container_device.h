@@ -157,10 +157,19 @@ class XContentContainerDevice : public Device {
   static kernel::xam::XCONTENT_AGGREGATE_DATA ContentDataFromHeader(
       const XContentContainerHeader& header);
 
+  struct PackageLicenseMasks {
+    uint32_t all_records = 0;
+    uint32_t unrestricted = 0;
+  };
+  static PackageLicenseMasks ReadPackageLicenseMasks(
+      const XContentContainerHeader& header);
   static uint32_t LicenseMaskFromHeader(const XContentContainerHeader& header);
 
   kernel::xam::XCONTENT_AGGREGATE_DATA content_header() const;
   uint32_t license_mask() const { return LicenseMaskFromHeader(*header_); }
+  uint32_t unrestricted_license_mask() const {
+    return ReadPackageLicenseMasks(*header_).unrestricted;
+  }
 
   const std::filesystem::path& GetHostPath() const { return host_path_; }
   // The package's file on another device, null for a host file.

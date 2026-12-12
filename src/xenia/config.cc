@@ -590,6 +590,34 @@ std::optional<int32_t> ResolveInt32GameConfig(uint32_t title_id,
   return variable->ResolveForGameConfig(value.value<int32_t>());
 }
 
+TitleContentConfig ResolveTitleContentConfig(uint32_t title_id) {
+  TitleContentConfig result;
+  if (!cvar::ConfigVars) {
+    return result;
+  }
+  const auto table = title_id ? LoadGameConfig(title_id) : toml::table{};
+  const auto resolve = [&]<typename T>(const char* name, T fallback) {
+    const auto found = cvar::ConfigVars->find(name);
+    if (found == cvar::ConfigVars->end()) {
+      return fallback;
+    }
+    const auto* variable =
+        dynamic_cast<const cvar::ConfigVar<T>*>(found->second);
+    if (!variable) {
+      return fallback;
+    }
+    std::optional<T> game_value;
+    if (xe::ui::CanOverrideCvarForGame(*variable)) {
+      game_value = table.at_path(
+          toml::path(variable->category() + "." + variable->name())).value<T>();
+    }
+    return variable->ResolveForGameConfig(std::move(game_value));
+  };
+  result.license_mask = static_cast<uint32_t>(resolve("license_mask", int32_t{}));
+  result.media_type = resolve("media_type", result.media_type);
+  return result;
+}
+
 void ReloadConfig() {
   if (config_path.empty()) {
     return;

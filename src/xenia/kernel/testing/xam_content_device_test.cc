@@ -44,7 +44,9 @@
 
 #include "third_party/catch/include/catch.hpp"
 #include "third_party/fmt/include/fmt/format.h"
+#include "xenia/base/managed_media_copy_record.h"
 #include "xenia/base/math.h"
+#include "xenia/base/media_reference_store.h"
 #include "xenia/base/media_selection.h"
 #include "xenia/kernel/info/file.h"
 #include "xenia/kernel/xam/app_manager.h"
@@ -857,8 +859,12 @@ TEST_CASE("Kernel file opens and attributes keep the original caller DOS namespa
   }
   directory->ReleaseHandle();directory.reset();
   REQUIRE(fs->UnregisterSymbolicLink("OnlyTitle:"));
-  REQUIRE(runtime.state()->content_manager()->CloseContent("\\System??\\Same",system.get())==X_ERROR_SUCCESS);
-  REQUIRE(runtime.state()->content_manager()->CloseContent("Same",title.get())==X_ERROR_SUCCESS);
+  auto* content = runtime.state()->content_manager();
+  const auto hosted = content->TryCloseContent("\\System??\\Same", system.get());
+  REQUIRE(hosted == X_ERROR_SUCCESS);
+  CHECK_FALSE(content->TryCloseContent("\\System??\\Same").has_value());
+  CHECK(content->TryCloseContent("Same", system.get()) == X_ERROR_INVALID_HANDLE);
+  REQUIRE(content->CloseContent("Same", title.get()) == X_ERROR_SUCCESS);
 }
 
 TEST_CASE("Captured SYSTEM file names retain their namespace on a host I/O worker",
@@ -1332,12 +1338,12 @@ std::vector<uint8_t> ReadAdmissionBytes(const std::filesystem::path& path) {
   std::ifstream input(path, std::ios::binary); REQUIRE(input);
   return {std::istreambuf_iterator<char>(input), {}};
 }
-std::vector<uint8_t> WriteReadAdmissionPackage(SelectorRuntime& runtime,
+std::vector<uint8_t> WriteReadAdmissionPackage(uint32_t title_id,
                                              const std::filesystem::path& path) {
   auto bytes = WireStfs("payload", kReadAdmissionPayload);
   auto* header = reinterpret_cast<vfs::XContentContainerHeader*>(bytes.data());
   header->content_metadata.content_type = XContentType::kMarketplaceContent;
-  header->content_metadata.execution_info.title_id = runtime.state()->title_id();
+  header->content_metadata.execution_info.title_id = title_id;
   std::filesystem::create_directories(path.parent_path());
   std::ofstream output(path, std::ios::binary); REQUIRE(output);
   output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
@@ -1409,7 +1415,7 @@ TEST_CASE("Public CreateEx opens real optical DLC without granting mutation auth
   const auto root = runtime.scratch.root / "optical";
   const auto package = root / "content" / "0000000000000000" /
       xe::to_path(fmt::format("{:08X}/00000002/{}", runtime.state()->title_id(), kReadAdmissionLeaf));
-  const auto original = WriteReadAdmissionPackage(runtime, package);
+  const auto original = WriteReadAdmissionPackage(runtime.state()->title_id(), package);
   auto device = std::make_unique<vfs::HostPathDevice>("\\Device\\ReadOnlyOptical", root, true);
   REQUIRE(device->SetStorageVolume(filesystem::ConsoleStorageVolume::OpticalMedia()));
   REQUIRE(device->Initialize()); REQUIRE(runtime.emulator->file_system()->RegisterDevice(std::move(device)));
@@ -1447,7 +1453,7 @@ TEST_CASE("Public readonly installed content uses read admission and retires its
   const auto root = runtime.scratch.root / "installed-read";
   const auto package = root / "0000000000000000" /
       xe::to_path(fmt::format("{:08X}/00000002/{}", runtime.state()->title_id(), kReadAdmissionLeaf));
-  const auto original = WriteReadAdmissionPackage(runtime, package);
+  const auto original = WriteReadAdmissionPackage(runtime.state()->title_id(), package);
   auto* content = runtime.state()->content_manager();
   std::error_code source_error;
   auto installed_authority = filesystem::HostStorageRoot::Open(root, true, source_error, 0);
@@ -1487,16 +1493,34 @@ TEST_CASE("Public library content reads keep mutation denied and actual missing-
           "[kernel][content][read_admission][library][async]") {
   SelectorRuntime runtime; SelectorPage page(runtime.memory());
   const auto package = runtime.scratch.root / "library-read.stfs";
-  const auto original = WriteReadAdmissionPackage(runtime, package);
+  REQUIRE(runtime.state()->GetExecutableModule().get() == runtime.module.get());
+  const auto original = WriteReadAdmissionPackage(runtime.state()->title_id(), package);
   Emulator::LibraryTitle variant; variant.path = package;
   variant.title_id = runtime.state()->title_id(); variant.version = 1; variant.variant_id = 0x123;
   variant.content_type = XContentType::kMarketplaceContent;
   const auto files = InspectCatalogFiles(package); REQUIRE(files);
   variant.physical_files = *files; variant.available = variant.metadata_valid = true;
-  runtime.emulator->SetLibraryTitles({variant});
-  auto data = ReadAdmissionData(runtime, 1, CatalogVariantFileName(variant));
+  auto other = variant;
+  other.path = runtime.scratch.root / "other-library-title.stfs";
+  other.title_id = 0x1234ABCD;
+  ++other.variant_id;
+  WriteReadAdmissionPackage(other.title_id, other.path);
+  const auto other_files = InspectCatalogFiles(other.path); REQUIRE(other_files);
+  other.physical_files = *other_files;
+  runtime.emulator->SetLibraryTitles({variant, other});
+  const auto data = ReadAdmissionData(runtime, 1, CatalogVariantFileName(variant));
   auto* content = runtime.state()->content_manager();
   REQUIRE(content->CheckPackageName(0, data) == X_ERROR_SUCCESS);
+  auto other_data = ReadAdmissionData(runtime, 1, CatalogVariantFileName(other));
+  REQUIRE(content->CheckPackageName(0, other_data) == X_ERROR_INVALID_PARAMETER);
+  other_data.title_id = other.title_id;
+  REQUIRE(content->CheckPackageName(0, other_data) == X_ERROR_SUCCESS);
+  RequireReadAdmissionCompletion(InvokeReadAdmissionCreate(runtime, page, other_data,
+      uint32_t(vfs::XContentFlag::kOpenExisting), "ForeignLibrary"), X_ERROR_INVALID_PARAMETER);
+  REQUIRE_FALSE(content->IsRootTaken("ForeignLibrary"));
+  auto explicit_sentinel = data;
+  explicit_sentinel.title_id = kCurrentlyRunningTitleId;
+  REQUIRE(content->CheckPackageName(0, explicit_sentinel) == X_ERROR_INVALID_PARAMETER);
   RequireReadAdmissionCompletion(InvokeReadAdmissionCreate(runtime, page, data,
       uint32_t(vfs::XContentFlag::kOpenExisting), "ReadLibrary"), X_ERROR_SUCCESS, 2);
   RequireReadAdmissionPayload(runtime, "ReadLibrary");
@@ -1673,6 +1697,185 @@ TEST_CASE(
   CHECK(
       content->RestoreMediaReferences(*emulator->file_system(), error).empty());
   CHECK_FALSE(error);
+}
+TEST_CASE("Normal managed media copy survives restart and recovers busy removal",
+          "[kernel][storage][selected_media][managed_copy_lifecycle]") {
+  xe::kernel::test::IsolatedKernelRuntimeSettings settings;
+  DeviceScratch scratch;
+  DeviceScratch input;
+  REQUIRE(std::filesystem::create_directory(scratch.root / "content"));
+  REQUIRE(std::filesystem::create_directory(scratch.root / "cache"));
+  const auto folder = input.root / "selected";
+  REQUIRE(std::filesystem::create_directories(folder / "nested"));
+  const auto original = folder / "nested" / "track.mp3";
+  const auto reference_file = input.root / "reference.mp3";
+  constexpr std::string_view kOriginal = "copy snapshot";
+  constexpr std::string_view kEdited = "host modified";
+  constexpr std::string_view kReference = "live reference";
+  REQUIRE(kOriginal.size() == kEdited.size());
+  const auto write = [](const std::filesystem::path& path, std::string_view bytes) {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    output.write(bytes.data(), bytes.size());
+    output.close();
+    REQUIRE(output.good());
+  };
+  write(original, kOriginal);
+  write(reference_file, kReference);
+
+  const auto open_runtime = [&] {
+    REQUIRE(KernelState::shared() == nullptr);
+    auto emulator = std::make_unique<Emulator>(
+        "", scratch.root, scratch.root / "content", scratch.root / "cache");
+    REQUIRE(emulator->Setup(nullptr, nullptr, false, {}, {}, {}) ==
+            X_STATUS_SUCCESS);
+    return emulator;
+  };
+  const auto destroy = [](vfs::File* file) {
+    if (file) {
+      file->Destroy();
+    }
+  };
+  const auto open_guest = [&](vfs::VirtualFileSystem& fs,
+                              const std::string& path) {
+    vfs::File* raw = nullptr;
+    vfs::FileAction action{};
+    const auto status = fs.OpenFile(
+        nullptr, path, vfs::FileDisposition::kOpen,
+        vfs::FileAccess::kFileReadData, false, true, &raw, &action);
+    std::unique_ptr<vfs::File, decltype(destroy)> file(raw, destroy);
+    CAPTURE(path);
+    REQUIRE(status == X_STATUS_SUCCESS);
+    REQUIRE(file);
+    return file;
+  };
+  const auto check_bytes = [](vfs::File& file, std::string_view expected) {
+    std::vector<uint8_t> bytes(expected.size() + 1);
+    size_t count = 0;
+    REQUIRE(file.ReadSync(bytes, 0, &count) == X_STATUS_SUCCESS);
+    REQUIRE(count == expected.size());
+    CHECK(std::string_view(reinterpret_cast<const char*>(bytes.data()), count) ==
+          expected);
+  };
+  const auto check_row = [](const auto& rows, const std::string& id,
+                            bool copy) {
+    const auto row = std::find_if(rows.begin(), rows.end(),
+                                  [&](const auto& entry) { return entry.id == id; });
+    REQUIRE(row != rows.end());
+    CHECK(row->managed_copy == copy);
+    CHECK(row->folder == copy);
+    CHECK(row->active);
+    CHECK_FALSE(row->error);
+  };
+
+  const auto copy_store = scratch.root / ".xenia-media-copies-v1";
+  const auto metadata = scratch.root / ".xenia-media-v1";
+  const std::string reference_mount = R"(\Device\Mass0)";
+  const std::string copy_mount = R"(\Device\Mass1)";
+  const auto guest_reference = reference_mount + R"(\0\reference.mp3)";
+  const auto guest_copy = copy_mount + R"(\nested\track.mp3)";
+
+  auto emulator = open_runtime();
+  auto* content = emulator->kernel_state()->content_manager();
+  auto* fs = emulator->file_system();
+  const auto reference = content->AddMediaReference({reference_file}, false, *fs);
+  REQUIRE_FALSE(reference.error);
+  REQUIRE(reference.persisted);
+  REQUIRE(reference.durable);
+  REQUIRE(reference.active);
+  CHECK_FALSE(std::filesystem::exists(copy_store));
+  emulator.reset();
+
+  // A cold V1-only restore must not create a private copy destination.
+  emulator = open_runtime();
+  content = emulator->kernel_state()->content_manager();
+  fs = emulator->file_system();
+  std::error_code error;
+  const auto v1_only = content->RestoreMediaReferences(*fs, error);
+  REQUIRE_FALSE(error);
+  REQUIRE(v1_only.size() == 1);
+  check_row(v1_only, reference.id, false);
+  CHECK_FALSE(std::filesystem::exists(copy_store));
+  check_bytes(*open_guest(*fs, guest_reference), kReference);
+
+  const auto copy = content->AddMediaCopy({folder}, true, *fs, nullptr);
+  REQUIRE_FALSE(copy.error);
+  REQUIRE(copy.persisted);
+  REQUIRE(copy.durable);
+  REQUIRE(copy.active);
+  REQUIRE_FALSE(copy.pending);
+  REQUIRE(copy.id != reference.id);
+  const auto payload = copy_store / filesystem::managed_media_copy::PayloadLeaf(copy.id);
+  const auto leaf = filesystem::MediaReferenceStore::Leaf(copy.id);
+  const auto check_phase = [&](filesystem::managed_media_copy::Phase expected) {
+    const auto record = filesystem::MediaReferenceStore::DecodeCatalogRecord(
+        leaf, ReadAdmissionBytes(metadata / leaf));
+    REQUIRE(record);
+    const auto* saved = std::get_if<filesystem::managed_media_copy::Record>(&*record);
+    REQUIRE(saved);
+    CHECK(saved->mass_slot == 1);
+    CHECK(saved->phase == expected);
+  };
+  check_phase(filesystem::managed_media_copy::Phase::kReady);
+  write(original, kEdited);
+  check_bytes(*open_guest(*fs, guest_copy), kOriginal);
+  emulator.reset();
+
+  emulator = open_runtime();
+  content = emulator->kernel_state()->content_manager();
+  fs = emulator->file_system();
+  const auto mixed = content->RestoreMediaReferences(*fs, error);
+  REQUIRE_FALSE(error);
+  REQUIRE(mixed.size() == 2);
+  check_row(mixed, reference.id, false);
+  check_row(mixed, copy.id, true);
+  check_bytes(*open_guest(*fs, guest_reference), kReference);
+  {
+    const auto device = fs->AcquireDevice(copy_mount);
+    REQUIRE(device);
+    auto file = open_guest(*fs, guest_copy);
+    check_bytes(*file, kOriginal);
+    REQUIRE(device->has_open_files());
+    const auto removed = content->RemoveMediaCopy(copy.id, *fs);
+    CHECK(removed.error == std::errc::device_or_resource_busy);
+    CHECK(removed.persisted);
+    CHECK(removed.durable);
+    CHECK(removed.pending);
+    CHECK_FALSE(removed.removed);
+    check_phase(filesystem::managed_media_copy::Phase::kRemovalPending);
+    CHECK(fs->AcquireDevice(copy_mount) == device);
+    CHECK(device->has_open_files());
+    CHECK(std::filesystem::is_regular_file(payload / "nested" / "track.mp3"));
+    vfs::File* raw = nullptr;
+    vfs::FileAction action{};
+    const auto reopened = fs->OpenFile(
+        nullptr, guest_copy, vfs::FileDisposition::kOpen,
+        vfs::FileAccess::kFileReadData, false, true, &raw, &action);
+    std::unique_ptr<vfs::File, decltype(destroy)> unexpected(raw, destroy);
+    CHECK(XFAILED(reopened));
+    CHECK_FALSE(unexpected);
+    check_bytes(*open_guest(*fs, guest_reference), kReference);
+  }
+  emulator.reset();
+
+  // The clean shutdown releases the reader; the next owner resolves the
+  // already durable tombstone before it can publish any copy view.
+  check_phase(filesystem::managed_media_copy::Phase::kRemovalPending);
+  REQUIRE(std::filesystem::is_directory(payload));
+  emulator = open_runtime();
+  content = emulator->kernel_state()->content_manager();
+  fs = emulator->file_system();
+  const auto recovered = content->RestoreMediaReferences(*fs, error);
+  REQUIRE_FALSE(error);
+  REQUIRE(recovered.size() == 1);
+  check_row(recovered, reference.id, false);
+  CHECK_FALSE(content->sources().Source(copy.id));
+  CHECK_FALSE(fs->AcquireDevice(copy_mount));
+  CHECK_FALSE(std::filesystem::exists(metadata / leaf));
+  CHECK_FALSE(std::filesystem::exists(payload));
+  check_bytes(*open_guest(*fs, guest_reference), kReference);
+  CHECK(ReadAdmissionBytes(original) == std::vector<uint8_t>(kEdited.begin(), kEdited.end()));
+  CHECK(ReadAdmissionBytes(reference_file) ==
+        std::vector<uint8_t>(kReference.begin(), kReference.end()));
 }
 TEST_CASE("Media restore preserves a replaced file as saved inactive intent",
           "[kernel][storage][selected_media][app_reference]") {

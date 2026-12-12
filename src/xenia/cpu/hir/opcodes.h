@@ -19,6 +19,9 @@ namespace hir {
 enum CallFlags {
   CALL_TAIL = (1 << 1),
   CALL_POSSIBLE_RETURN = (1 << 2),
+  // Only the pinned Flash Dash BL to its original 1F7 extern. Reserve bit 3
+  // for the separate SAVE own-return candidate.
+  CALL_WITNESS_DASH_IMPORT = (1 << 4),
 };
 
 enum BranchFlags {

@@ -196,10 +196,49 @@ MediaReferenceStore::OpenMetadata(std::shared_ptr<HostStorageRoot> parent) {
   return result;
 }
 
+std::shared_ptr<const MediaReferenceStore::WriterLease>
+MediaReferenceStore::AcquireWriter(std::shared_ptr<const Metadata> metadata,
+                                   std::error_code& error) {
+  error.clear();
+  if (!metadata || metadata->error() || !metadata->root()) {
+    error = metadata && metadata->error()
+                ? metadata->error()
+                : std::make_error_code(std::errc::no_such_device);
+    return {};
+  }
+  auto lease = metadata->root()->AcquireMediaCatalogLease(error);
+  if (!lease) {
+    return {};
+  }
+  auto writer = std::shared_ptr<WriterLease>(new WriterLease());
+  writer->metadata_ = std::move(metadata);
+  writer->lease_ = std::move(lease);
+  return writer;
+}
+
 std::vector<MediaReference> MediaReferenceStore::List(
     const HostStorageRoot& metadata, std::error_code& error) {
+  auto catalog = ListCatalog(metadata, error);
+  if (error) {
+    return {};
+  }
+  std::vector<MediaReference> references;
+  references.reserve(catalog.size());
+  for (auto& record : catalog) {
+    auto* reference = std::get_if<MediaReference>(&record);
+    if (!reference) {
+      error = Invalid();
+      return {};
+    }
+    references.push_back(std::move(*reference));
+  }
+  return references;
+}
+
+std::vector<MediaCatalogRecord> MediaReferenceStore::ListCatalog(
+    const HostStorageRoot& metadata, std::error_code& error) {
   auto leaves = metadata.ListMediaReferenceFiles(error);
-  std::vector<MediaReference> result;
+  std::vector<MediaCatalogRecord> result;
   if (error) {
     return result;
   }
@@ -207,6 +246,7 @@ std::vector<MediaReference> MediaReferenceStore::List(
     error = std::make_error_code(std::errc::file_too_large);
     return {};
   }
+  result.reserve(leaves.size());
   uint64_t total = 0;
   for (const auto& leaf : leaves) {
     auto token = metadata.CaptureSnapshot(leaf, kMaximumWireBytes, error, true);
@@ -223,12 +263,12 @@ std::vector<MediaReference> MediaReferenceStore::List(
       return {};
     }
     total += token->bytes().size();
-    auto reference = Parse(token->bytes());
-    if (!reference || Leaf(reference->id) != leaf) {
+    auto record = DecodeCatalogRecord(leaf, token->bytes());
+    if (!record) {
       error = Invalid();
       return {};
     }
-    result.push_back(std::move(*reference));
+    result.push_back(std::move(*record));
   }
   return result;
 }
@@ -236,6 +276,19 @@ std::filesystem::path MediaReferenceStore::Leaf(std::string_view id) {
   if(!Id(id))return {};const auto hash=Hash({reinterpret_cast<const uint8_t*>(id.data()),id.size()});
   std::string name="media-";constexpr char digits[]="0123456789abcdef";
   for(auto c:hash){name+=digits[c>>4];name+=digits[c&15];}return name+".v1";
+}
+std::optional<MediaCatalogRecord> MediaReferenceStore::DecodeCatalogRecord(
+    const std::filesystem::path& leaf, std::span<const uint8_t> bytes) {
+  if (auto legacy = Parse(bytes)) {
+    if (Leaf(legacy->id) == leaf) {
+      return MediaCatalogRecord(std::move(*legacy));
+    }
+    return std::nullopt;
+  }
+  if (auto copy = managed_media_copy::Decode(bytes); copy && Leaf(copy->id) == leaf) {
+    return MediaCatalogRecord(std::move(*copy));
+  }
+  return std::nullopt;
 }
 std::optional<MediaReference> MediaReferenceStore::Describe(std::string id,
     uint32_t device,std::string name,std::string volume,const MediaSelection& selection,std::error_code& error) {
@@ -310,5 +363,30 @@ SnapshotPublicationReceipt MediaReferenceStore::Remove(const HostStorageRoot& me
   if(!expected->exists()){failed.error=std::make_error_code(std::errc::no_such_file_or_directory);return failed;}
   const auto known=Parse(expected->bytes());if(!known || known->id!=id){failed.error=Invalid();return failed;}
   return SnapshotPublisher::DeleteInternal(recovery,std::move(expected),canceled,PrivateSnapshotPurpose::kMediaReference);
+}
+
+SnapshotPublicationReceipt MediaReferenceStore::Save(
+    const WriterLease& writer, const SnapshotRecoveryOwner& recovery,
+    std::string id, uint32_t device, std::string name, std::string volume,
+    const MediaSelection& selection, const std::atomic<bool>* canceled,
+    MediaReference* attempted) {
+  if (!writer.metadata_ || !writer.lease_) {
+    SnapshotPublicationReceipt refused;
+    refused.error = std::make_error_code(std::errc::permission_denied);
+    return refused;
+  }
+  return Save(*writer.metadata_->root(), recovery, std::move(id), device,
+              std::move(name), std::move(volume), selection, canceled, attempted);
+}
+
+SnapshotPublicationReceipt MediaReferenceStore::Remove(
+    const WriterLease& writer, const SnapshotRecoveryOwner& recovery,
+    std::string_view id, const std::atomic<bool>* canceled) {
+  if (!writer.metadata_ || !writer.lease_) {
+    SnapshotPublicationReceipt refused;
+    refused.error = std::make_error_code(std::errc::permission_denied);
+    return refused;
+  }
+  return Remove(*writer.metadata_->root(), recovery, id, canceled);
 }
 }  // namespace xe::filesystem

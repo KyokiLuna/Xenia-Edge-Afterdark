@@ -283,6 +283,21 @@ NativeStorageProcessingProtocol::Pending(uint32_t thread) const {
   }
   return {};
 }
+
+uint64_t NativeStorageProcessingProtocol::PendingUsbInsertion(
+    uint32_t thread, uint32_t pcr, std::string_view path) const {
+  if (stopped_) return 0;
+  for (const auto& slot : slots_) {
+    if (slot.thread != thread || slot.ambiguous || !slot.call) continue;
+    const auto& call = *slot.call;
+    if (call.frame.pcr == pcr && call.transition == 1 && call.type == 16 &&
+        SingleVolumeProfile(call.frame, call.type) && call.path == path) {
+      return call.delivery_cookie;
+    }
+  }
+  return 0;
+}
+
 void NativeStorageProcessingProtocol::Stop() {
   stopped_ = true;
   for (auto& slot : slots_) { slot.call.reset(); }

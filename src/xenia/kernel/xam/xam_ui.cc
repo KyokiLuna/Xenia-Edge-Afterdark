@@ -31,6 +31,7 @@
 #include "xenia/base/string.h"
 #include "xenia/base/system.h"
 #include "xenia/base/utf8.h"
+#include "xenia/emulator.h"
 #include "xenia/hid/input_system.h"
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
@@ -97,9 +98,9 @@ using HostDialogResult = HostUiFallbackCompletion::Result;
 struct NativeSigninUiDiagnostic { uint32_t route=0,stage=0,native_owned=0; };
 // Original selected lease serializes this flag claim. Transfer exactly once
 // before TryCreate (which already owns all success/failure/OOM flag cleanup).
-struct NativeSigninHostFlagGuard {
+struct NativeHostDialogFlagGuard {
   XamState* state=nullptr;bool owned=false;
-  ~NativeSigninHostFlagGuard(){if(owned)state->is_xam_dialog_present_.store(false);}
+  ~NativeHostDialogFlagGuard(){if(owned)state->is_xam_dialog_present_.store(false);}
   void Release() noexcept {owned=false;}
 };
 
@@ -114,7 +115,7 @@ X_RESULT xeXamDispatchDialog(
     KernelState* original = nullptr,
     std::shared_ptr<NativeUiBackendRoute::HostLease> admitted = {},
     NativeSigninUiDiagnostic* diagnostic = nullptr,
-    bool selected_native_host = false, NativeSigninHostFlagGuard* host_flag = nullptr,
+    bool selected_native_host = false, NativeHostDialogFlagGuard* host_flag = nullptr,
     std::function<X_RESULT(const HostUiProfileSelection&,
                           const std::function<bool()>&)> signin_publish = {}) {
   auto* state = original ? original : kernel_state();
@@ -1100,11 +1101,17 @@ dword_result_t XamShowMarketplaceUIEx_entry(dword_t user_index, dword_t ui_type,
   bool is_xbla_unlock_offer =
       (offer_id == ((uint64_t(kernel_state()->title_id()) << 32) | 1ull));
 
-  auto close = [state = kernel_state(), ui_type, is_xbla_unlock_offer](
-                   const HostDialogResult& value) -> X_RESULT {
+  const uint64_t generation =
+      kernel_state()->emulator()->title_execution_state().snapshot().generation;
+  auto close = [state = kernel_state(), ui_type, is_xbla_unlock_offer,
+                generation](const HostDialogResult& value) -> X_RESULT {
     if (ui_type == 1 && is_xbla_unlock_offer) {
       uint32_t button = value.button;
       if (button == 0) {
+        if (!state->emulator()->UpdateTitleContentLicenseConfiguration(
+                state, generation, 1)) {
+          return X_ERROR_FUNCTION_FAILED;
+        }
         cvars::license_mask = 1;
 
         state->BroadcastNotification(
@@ -1464,7 +1471,7 @@ X_RESULT xeXamShowSigninUI(uint32_t user_index, uint32_t users_needed,
   auto* input = state->emulator()->input_system();
   if (!input) { if(diagnostic)diagnostic->stage=2; return X_ERROR_NOT_READY; }
   if(diagnostic)diagnostic->native_owned=input->IsNativeInputOwned();
-  NativeSigninHostFlagGuard host_flag{state->xam_state(),false};
+  NativeHostDialogFlagGuard host_flag{state->xam_state(),false};
   const bool selected_native_host=bool(admitted);
   auto original_host_entry=admitted?admitted->TryEnter():nullptr;
   if(selected_native_host){
@@ -1736,16 +1743,39 @@ dword_result_t XamShowAchievementsUI_entry(dword_t user_index,
 }
 DECLARE_XAM_EXPORT1(XamShowAchievementsUI, kUserProfiles, kImplemented);
 
-dword_result_t XamShowGamerCardUI_entry(dword_t user_index) {
-  auto user = kernel_state()->xam_state()->GetUserProfile(user_index);
+static X_RESULT ShowLocalProfileDialog(NativeSystemUiPublicCall call,
+                                       uint32_t user_index) {
+  auto* state = kernel_state();
+  const std::array<uint32_t, 1> arguments{user_index};
+  auto native = NativeSystemUiService::TryInvokePublicOnOriginalCaller(
+      state, call, arguments);
+  if (native.handled()) {
+    return native.value;
+  }
+
+  auto admitted = std::move(native.host_fallback);
+  const bool selected_native_host = bool(admitted);
+  auto entry = admitted ? admitted->TryEnter() : nullptr;
+  NativeHostDialogFlagGuard host_flag{state->xam_state()};
+  if (admitted) {
+    if (!entry) {
+      return X_ERROR_CANCELLED;
+    }
+    bool expected = false;
+    if (!state->xam_state()->is_xam_dialog_present_.compare_exchange_strong(
+            expected, true)) {
+      return X_ERROR_ACCESS_DENIED;
+    }
+    host_flag.owned = true;
+  }
+
+  auto user = state->xam_state()->GetUserProfile(user_index);
   if (!user) {
     return X_ERROR_ACCESS_DENIED;
   }
 
-  xe::ui::ImGuiDrawer* imgui_drawer =
-      kernel_state()->emulator()->imgui_drawer();
-
-  auto* window = kernel_state()->emulator()->display_window();
+  auto* imgui_drawer = state->emulator()->imgui_drawer();
+  auto* window = state->emulator()->display_window();
   const uint64_t xuid = user->xuid();
   return xeXamDispatchDialog<ui::GamercardUI>(
       [window, imgui_drawer, xuid](HostUiFallbackAccess& access) {
@@ -1754,29 +1784,19 @@ dword_result_t XamShowGamerCardUI_entry(dword_t user_index) {
         HostDialogResult value;
         value.result = xe::ui::TextEntryResult::kAccepted;
         return value;
-      }, {}, 0, true);
+      }, {}, 0, true, state, std::move(admitted), nullptr,
+      selected_native_host, &host_flag);
+}
+
+dword_result_t XamShowGamerCardUI_entry(dword_t user_index) {
+  return ShowLocalProfileDialog(NativeSystemUiPublicCall::kShowGamerCard,
+                                user_index);
 }
 DECLARE_XAM_EXPORT1(XamShowGamerCardUI, kUserProfiles, kImplemented);
 
 dword_result_t XamShowEditProfileUI_entry(dword_t user_index) {
-  auto user = kernel_state()->xam_state()->GetUserProfile(user_index);
-  if (!user) {
-    return X_ERROR_ACCESS_DENIED;
-  }
-
-  xe::ui::ImGuiDrawer* imgui_drawer =
-      kernel_state()->emulator()->imgui_drawer();
-
-  auto* window = kernel_state()->emulator()->display_window();
-  const uint64_t xuid = user->xuid();
-  return xeXamDispatchDialog<ui::GamercardUI>(
-      [window, imgui_drawer, xuid](HostUiFallbackAccess& access) {
-        return new ui::GamercardUI(window, imgui_drawer, access.kernel(), xuid);
-      }, [](ui::GamercardUI*) {
-        HostDialogResult value;
-        value.result = xe::ui::TextEntryResult::kAccepted;
-        return value;
-      }, {}, 0, true);
+  return ShowLocalProfileDialog(NativeSystemUiPublicCall::kShowEditProfile,
+                                user_index);
 }
 DECLARE_XAM_EXPORT1(XamShowEditProfileUI, kUserProfiles, kImplemented);
 

@@ -1,6 +1,7 @@
 /** Xenia : Xbox 360 Emulator Research Project; BSD license, see LICENSE. */
 #ifndef XENIA_KERNEL_NATIVE_AVATAR_SERVICE_H_
 #define XENIA_KERNEL_NATIVE_AVATAR_SERVICE_H_
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -13,6 +14,8 @@
 #include "xenia/kernel/native_system_title_heap_data.h"
 #include "xenia/kernel/native_system_ui_public_calls.h"
 #include "xenia/kernel/xam/content_source.h"
+#include "xenia/xbox.h"
+namespace xe::vfs { struct FileOpenContext; }
 namespace xe::kernel {
 class GuestRuntimeCallExecutor;
 class KernelState;
@@ -22,6 +25,7 @@ class NativeSystemAllocationAuthority;
 class NativeSystemContent;
 class NativeSystemUiService;
 class NativeSystemUiStartupRuntime;
+class NativeSystemUiStartupCatalog;
 class XThread;
 namespace xam { class ProfileSettingsReadProvider; }
 namespace test { class NativeAvatarServiceTestAccess; }
@@ -37,6 +41,9 @@ class NativeAvatarService final
   // or failed call cannot fall back to a fabricated HLE avatar result.
   static NativeSystemUiPublicCallResult TryInvokeOnOriginalCaller(
       KernelState*, NativeSystemUiPublicCall, std::span<const uint64_t>) noexcept;
+  // Route a live avatar request through its original XMsg cancellation.
+  static std::optional<uint32_t> TryCancelRequest(KernelState*, uint32_t overlap,
+                                                  uint32_t wait) noexcept;
   // Fixed native-entry guard, used before ANY original PPC instruction, and
   // paired own normal-return observation. Default/absent plans are unchanged.
   // A false result has already supplied a truthful ABI error in guest r3.
@@ -46,11 +53,57 @@ class NativeAvatarService final
   // store. Retires caller backing only; no status-derived readiness or APC
   // delivery claim and no release of native job/Task/module drain ownership.
   static void BeforeCompletionPublication(void*) noexcept;
+  struct CacheInstruction {
+    uint32_t function, address, word;
+  };
+  static constexpr std::array<CacheInstruction, 7> kCacheInstructions{{
+      {0x816EE270, 0x816EE3A0, 0x4BFB4E29}, // FE profile open producer
+      {0x816EEB78, 0x816EEBE4, 0x4BFB45E5}, // FE profile close producer
+      {0x816857F0, 0x816857F0, 0x7D8802A6}, // FE open worker entry
+      {0x81682F20, 0x81682F20, 0x7D8802A6}, // FE close worker entry
+      {0x81680128, 0x816802D8, 0x93DA0000}, // Original cached mount output
+      {0x81680FC0, 0x81681148, 0x7FA3EB78}, // Logical close retains the context
+      {0x81680FC0, 0x81681144, 0x48000010}, // Original raw NtClose returned
+  }};
+  static constexpr bool HooksCacheCloseFunction(uint32_t at) {
+    return at == 0x81682F20 || at == 0x81680FC0 || at == 0x8167C628;
+  }
+  static void ObserveCacheInstruction(void*, uint32_t address) noexcept;
+  enum class CacheIo { kOpen, kMount, kDismount };
+  // Diagnostic only. Join real syscall returns to the active original
+  // provider instead of inferring an open or close from its message.
+  static void ObserveCacheIo(KernelState*, CacheIo, X_STATUS) noexcept;
+  // Carries only the matched original open into its existing host-I/O call.
+  class CacheOpen final {
+   public:
+    ~CacheOpen();
+    X_STATUS PrepareOnOriginalIo(vfs::FileOpenContext&) noexcept;
+    X_STATUS RefusedOnOriginalIo(vfs::FileOpenContext&, X_STATUS) noexcept;
+   private:
+    friend class NativeAvatarService;
+    struct Data;
+    explicit CacheOpen(std::unique_ptr<Data>);
+    std::unique_ptr<Data> data_;
+  };
+  static std::shared_ptr<CacheOpen> CaptureCacheOpen(
+      KernelState*, std::string_view, const vfs::FileOpenContext&) noexcept;
+  static std::shared_ptr<CacheOpen> CaptureReusedCacheOpen(
+      KernelState*, std::string_view, const vfs::FileOpenContext&) noexcept;
+  struct MipJobSite { uint32_t address, word; };
+  static constexpr std::array kMipJobSites{
+      MipJobSite{0x92140F24, 0x817F0020}, MipJobSite{0x9213D458, 0x7D8802A6},
+      MipJobSite{0x927588F4, 0x817F0020}, MipJobSite{0x92754E18, 0x7D8802A6}};
+  static void ObserveMipJobInstruction(void*, uint32_t address) noexcept;
+  static constexpr uint32_t kContentClose = 0x816EEB78;
   static constexpr bool HooksFunction(uint32_t at) {
+    if (HooksCacheCloseFunction(at)) return true;
     switch (at) {
+      case kContentClose:
       case 0x816755E8: case 0x81674940: case 0x81674A70:
+      case 0x81674CC0: case 0x81964E20:
       case 0x81674AD8: case 0x81675258: case 0x81674950:
       case 0x81674DE0: case 0x816752F0: case 0x81675358:
+      case 0x81674B70: case 0x81674C18: case 0x81964D80: case 0x81964DD0:
       case 0x81674D48: case 0x81964E70: case 0x81968390: case 0x81977310:
       case 0x816A2CF0: case 0x816A2A48: case 0x816A2C80:
       case 0x816A2588: case 0x819657E0: case 0x819659D0:
@@ -117,6 +170,7 @@ class NativeAvatarService final
     NativeSystemPreparedTitle title;
   };
   static std::shared_ptr<NativeAvatarService> Create(Config, std::string*);
+  bool InstallCacheCloseOwner(std::shared_ptr<const NativeSystemUiStartupCatalog>, std::string*);
   // The existing owned frontend Task retains its genuine reference throughout
   // this synchronous FE scope. Native entry/own-return observations prove the
   // resident builtin lifecycle; none of these methods supplies asset authority.

@@ -21,15 +21,20 @@
 #include "xenia/base/byte_stream.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/math.h"
+#include "xenia/base/threading.h"
+#include "xenia/kernel/xthread.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/xam/app_manager.h"
 #include "xenia/kernel/xam/content_manager.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xfile.h"
 #include "xenia/kernel/xstfs_device.h"
-#include "xenia/kernel/xam/native_folder_content.h"
+#include "xenia/kernel/testing/native_folder_content_test_access.h"
+#include "xenia/kernel/xam/initial_profile_stfs_mount.h"
+#include "xenia/kernel/xam/profile_gpd_publication.h"
 #include "xenia/base/snapshot_publication_set.h"
 #include "xenia/vfs/devices/host_path_device.h"
 #include "xenia/vfs/devices/stfs_xbox.h"
@@ -43,49 +48,13 @@ DECLARE_string(logged_profile_slot_1_xuid);
 DECLARE_string(logged_profile_slot_2_xuid);
 DECLARE_string(logged_profile_slot_3_xuid);
 
-namespace xe::kernel::xam {
-class NativeFolderContentTestAccess final {
- public:
-  using Session = filesystem::ContentMutationOwner::ProfileHeaderPublication;
-  static std::shared_ptr<NativeFolderContent> Prepare(const ContentSourceState& source,
-      std::filesystem::path package,
-      std::shared_ptr<const filesystem::HostStorageSnapshotToken> actual,
-      const ConsoleSigningIdentity::Certificate& certificate,
-      folder_content_detail::PackageIdentity expected, std::error_code& error) {
-    return NativeFolderContent::Prepare({source.storage, source.volume,
-        source.storage_volume, certificate}, std::move(package), std::move(actual), expected, error);
-  }
-  static std::shared_ptr<Session> Issue(filesystem::ContentMutationOwner& cm,
-      const std::filesystem::path& package,
-      std::shared_ptr<const filesystem::HostStorageSnapshotToken> header,
-      const std::shared_ptr<filesystem::SnapshotPublicationSet>& members,
-      std::error_code& error) { return cm.PrepareProfileHeader(package, std::move(header), members, error); }
-  static auto Seal(Session& session, std::error_code& error) { return session.Seal(error); }
-  static auto PrepareCommit(Session& session,
-      const filesystem::SnapshotPublicationSet& members, std::error_code& error) {
-    return session.PrepareCanonical(members, error);
-  }
-  static auto Commit(Session& session, const filesystem::SnapshotPublicationSet& members) {
-    return session.CommitCanonical(members);
-  }
-  static auto CaptureHeader(vfs::FolderContentPackage& file,
-      std::span<const uint8_t> actual_before, std::error_code& error) {
-    return file.CaptureHeaderBefore(actual_before, error);
-  }
-  static X_STATUS Adopt(vfs::FolderContentPackage& file, std::shared_ptr<Session> session,
-      std::span<const uint8_t> owned_native_before) {
-    return file.AdoptHeaderPublication(std::move(session), owned_native_before);
-  }
-  static X_STATUS Promote(vfs::FolderContentPackage& file, const std::shared_ptr<Session>& session,
-      std::shared_ptr<const filesystem::HostStorageSnapshotToken> current) {
-    return file.PromoteCommittedHeader(session, std::move(current));
-  }
-};
-}
-
 namespace xe::kernel {
 class NativeStfsDeviceTestAccess final {
  public:
+  static bool MatchesBacking(const XStfsDevice& device,const XFile& file,
+      const vfs::FolderContentPackage& package) {
+    return device.MatchesFolderBacking(file,package);
+  }
   static X_STATUS WithdrawBeforeCommit(KernelState& kernel, uint32_t packet,
       std::unique_ptr<vfs::Device>* replacement = nullptr) {
     return XStfsDevice::CreateInternal(kernel, packet, 0x58, true, replacement);
@@ -451,6 +420,231 @@ class OpaqueProbe final : public XObject {
 };
 }  // namespace
 
+TEST_CASE("Only the real guest STFS close permits scoped initial publication",
+          "[kernel][stfs][profile][initial-profile-scoped-raw-open]") {
+  const bool guest_dismount = GENERATE(false, true);
+  Fixture fixture(false, true, false, filesystem::ConsoleStorageType::HDD,
+                  false, false, true);
+  auto& kernel = fixture.kernel();
+  auto& content = *kernel.content_manager();
+  const auto source = content.sources().Source("native-wire");
+  REQUIRE(source);
+  REQUIRE(source->volume);
+  auto mutations = source->volume->mutations();
+  REQUIRE(mutations);
+  if (!fixture.fs().AcquireDevice(source->source.guest_root)) {
+    REQUIRE(content.MountManagedSourceDevices("native-wire") == X_STATUS_SUCCESS);
+  }
+  const auto parent = fixture.fs().AcquireDevice(source->source.guest_root);
+  const auto signer = kernel.console_signing_identity();
+  REQUIRE(parent);
+  REQUIRE(signer);
+
+  constexpr uint64_t xuid = 0xE000000000000123;
+  const auto relative = xam::ProfileStorageLease::ProfileRelative(xuid);
+  const auto header_path = xam::folder_content_detail::PackageHeaderPath(relative);
+  X_STATUS prepare_status = X_STATUS_UNSUCCESSFUL;
+  auto operation = content.PrepareNativeInitialProfile(
+      *source, xuid, {{"FFFE07D1.gpd", std::vector<uint8_t>(0x1200, 0x35)}},
+      133485408000000000ull, prepare_status);
+  REQUIRE(prepare_status == X_STATUS_SUCCESS);
+  REQUIRE(operation);
+  bool durable = true;
+  CHECK(content.PublishNativeInitialProfile(*operation, &durable) ==
+        X_STATUS_INVALID_DEVICE_REQUEST);
+  CHECK_FALSE(durable);
+
+  const auto competing = content.PrepareNativeInitialProfile(
+      *source, xuid, {{"FFFE07D1.gpd", {0x11}}},
+      133485408000000000ull, prepare_status);
+  CHECK_FALSE(competing);
+  CHECK(prepare_status == X_STATUS(0xC0000043));
+  constexpr uint32_t access = vfs::FileAccess::kGenericRead | vfs::FileAccess::kGenericWrite;
+  vfs::FileOpenContext raw_context;
+  CHECK_FALSE(std::filesystem::exists(source->storage->path() / relative.parent_path()));
+  CHECK(content.AdmitNativeInitialRawOpen(*operation, raw_context) ==
+        X_STATUS_OBJECT_PATH_NOT_FOUND);
+  REQUIRE_FALSE(raw_context.managed_authority);
+
+  auto guest_directory = source->source.guest_root;
+  for (const auto& component : relative.parent_path()) {
+    guest_directory = xe::utf8::join_guest_paths(guest_directory, component.string());
+    vfs::File* directory = nullptr;
+    vfs::FileAction created{};
+    REQUIRE(fixture.fs().OpenFile(nullptr, guest_directory, vfs::FileDisposition::kOpenIf,
+        vfs::FileAccess::kGenericRead, true, false, &directory, &created) == X_STATUS_SUCCESS);
+    REQUIRE(directory);
+    directory->Destroy();
+  }
+  REQUIRE(content.AdmitNativeInitialRawOpen(*operation, raw_context) == X_STATUS_SUCCESS);
+  const auto provisional = operation->backing();
+  REQUIRE(provisional);
+  const auto guest_raw = xe::utf8::join_guest_paths(guest_directory, relative.filename().string());
+  vfs::File* raw_file = nullptr;
+  vfs::FileAction action{};
+  CHECK(fixture.fs().OpenFile(nullptr, guest_raw, vfs::FileDisposition::kCreate, access,
+      false, true, &raw_file, &action) == X_STATUS_ACCESS_DENIED);
+  CHECK_FALSE(raw_file);
+  CHECK(fixture.fs().OpenFile(nullptr, guest_raw + ".wrong", vfs::FileDisposition::kCreate,
+      access, false, true, &raw_file, &action, raw_context) == X_STATUS_ACCESS_DENIED);
+  CHECK_FALSE(raw_file);
+  REQUIRE(fixture.fs().OpenFile(nullptr, guest_raw, vfs::FileDisposition::kCreate, access,
+      false, true, &raw_file, &action, raw_context) == X_STATUS_SUCCESS);
+  REQUIRE(raw_file);
+  CHECK(action == vfs::FileAction::kCreated);
+  CHECK_FALSE(std::filesystem::exists(source->storage->path() / relative));
+  auto raw = object_ref<XFile>(new XFile(&kernel, raw_file, true, false, true));
+  const auto handle = raw->handle();
+
+  using Header = xam::InitialProfileConHeader;
+  vfs::XContentContainerHeader candidate{};
+  candidate.content_header.magic = vfs::XContentPackageType::kCon;
+  candidate.content_header.header_size = sizeof(candidate);
+  candidate.content_header.licenses[0].licensee_id = UINT64_MAX;
+  auto& metadata = candidate.content_metadata;
+  metadata.metadata_version = 2;
+  metadata.content_type = XContentType::kProfile;
+  metadata.profile_id = xuid;
+  metadata.execution_info.title_id = kDashboardID;
+  std::ranges::copy(signer->console_id(), metadata.console_id);
+  std::vector<uint8_t> wire(Header::kAlignedBytes);
+  std::memcpy(wire.data(), &candidate, sizeof(candidate));
+  const auto write_range = [&](size_t offset, size_t size) {
+    size_t written = 0;
+    REQUIRE(raw->file()->WriteSync(std::span(wire).subspan(offset, size), offset, &written) ==
+            X_STATUS_SUCCESS);
+    REQUIRE(written == size);
+  };
+  write_range(0, Header::kPrefixBytes);
+  write_range(Header::kPrefixBytes, Header::kMetadataBytes);
+  write_range(Header::kDeclaredBytes, Header::kAlignedBytes - Header::kDeclaredBytes);
+
+  // Reuse the existing registered ABI fixture. Create reads this exact guest
+  // memory, takes the actual handle, registers the member Device and writes
+  // both output words through the production guest-output copier.
+  fixture.Store64(0x10, 0x100000000ull);
+  fixture.Store32(0x18, handle);
+  std::memset(fixture.memory().TranslateVirtual(fixture.packet() + 0x1C), 0, 36);
+  auto* packet = fixture.memory().TranslateVirtual(fixture.packet());
+  packet[0x52] = 0;
+  packet[0x53] = 2;
+  REQUIRE(fixture.Create() == X_STATUS_SUCCESS);
+  const auto body_address = fixture.Load32(0x48);
+  const auto body = XStfsDevice::Lookup(kernel, body_address);
+  REQUIRE(body);
+  CHECK(fixture.Load32(0x4C) == body->context_address());
+  CHECK(NativeStfsDeviceTestAccess::MatchesBacking(*body, *raw, *provisional));
+
+  vfs::File* member = nullptr;
+  REQUIRE(fixture.fs().OpenFile(nullptr, R"(\Device\NativePirs0\Account)",
+      vfs::FileDisposition::kOverwriteIf, access, false, true, &member, &action,
+      {parent, provisional->account_open()}) == X_STATUS_SUCCESS);
+  REQUIRE(member);
+  auto account = std::unique_ptr<vfs::File, void(*)(vfs::File*)>(
+      member, [](auto* file) { file->Destroy(); });
+  std::array<uint8_t, 0x194> account_bytes{};
+  std::ranges::fill(account_bytes, 0x63);
+  size_t written = 0;
+  REQUIRE(account->WriteSync(account_bytes, 0, &written) == X_STATUS_SUCCESS);
+  REQUIRE(written == account_bytes.size());
+  account.reset();
+
+  const uint32_t descriptor = fixture.allocation + 0x600;
+  REQUIRE(fixture.Call(0x25A, {body_address, 0, 0}) == X_STATUS_SUCCESS);
+  REQUIRE(fixture.Call(0x25A, {body_address, 2, 0}) == X_STATUS_SUCCESS);
+  REQUIRE(fixture.Call(0x25A, {body_address, 3, descriptor}) == X_STATUS_SUCCESS);
+  std::memcpy(&metadata.volume_descriptor.stfs,
+              fixture.memory().TranslateVirtual(descriptor), 36);
+  std::memcpy(wire.data(), &candidate, sizeof(candidate));
+  REQUIRE_FALSE(xam::folder_content_detail::SignNativeHeader(wire, *signer));
+  REQUIRE(fixture.Call(0x25A, {body_address, 0, 0}) == X_STATUS_SUCCESS);
+  write_range(0, Header::kDescriptorPrefixBytes);
+  CHECK(fixture.Call(0x25A, {body_address, 4, descriptor}) == X_STATUS_INVALID_DEVICE_REQUEST);
+  REQUIRE(fixture.Call(0x25A, {body_address, 1, 0}) == X_STATUS_SUCCESS);
+  REQUIRE(fixture.Call(0x25A, {body_address, 4, descriptor}) == X_STATUS_SUCCESS);
+
+  const uint32_t iosb = fixture.allocation + 0x680;
+  uint32_t flush = X_STATUS_UNSUCCESSFUL;
+  const auto* flush_export = fixture.emulator->export_resolver()
+      ->GetExportByOrdinal("xboxkrnl.exe", 0xDB);
+  REQUIRE(flush_export);
+  REQUIRE(flush_export->function_data.trampoline);
+  auto thread = object_ref<XHostThread>(new XHostThread(&kernel, 128 * 1024, 0, [&] {
+    auto* context = XThread::GetCurrentThread()->thread_state()->context();
+    context->r[3] = handle;
+    context->r[4] = iosb;
+    flush_export->function_data.trampoline(context);
+    flush = uint32_t(context->r[3]);
+    return 0;
+  }, kernel.GetSystemProcess()));
+  REQUIRE(thread->Create() == X_STATUS_SUCCESS);
+  if (xe::threading::Wait(thread->thread(), false, std::chrono::seconds(10)) !=
+      xe::threading::WaitResult::kSuccess) {
+    std::terminate();
+  }
+  REQUIRE(flush == X_STATUS_SUCCESS);
+  // Model dashboard device enumeration between native Flush and publication.
+  // The journal owns the package path, and the original attachment stays live.
+  const auto observed = content.sources().Source("native-wire");
+  REQUIRE(observed);
+  CHECK(observed->available);
+  CHECK_FALSE(observed->profile_writable);
+  CHECK_FALSE(content.sources().WritableSource(observed->source.device_id));
+  CHECK(content.sources().CaptureStorageVolume(*source) == source->storage_volume);
+  CHECK(fixture.Load32(0x680) == X_STATUS_SUCCESS);
+  CHECK(fixture.Load32(0x684) == 0);
+  REQUIRE(fixture.Call(0x25A, {body_address, 1, 0}) == X_STATUS_SUCCESS);
+  REQUIRE((guest_dismount ? fixture.Call(0x3B, {body_address})
+                          : body->Dismount()) == X_STATUS_SUCCESS);
+  CHECK(body->retired());
+  CHECK_FALSE(fixture.fs().AcquireDevice(R"(\Device\NativePirs0)"));
+  CHECK(kernel.object_table()->LookupObject<XFile>(handle).get() == raw.get());
+  CHECK(content.PublishNativeInitialProfile(*operation, &durable) ==
+        X_STATUS_INVALID_DEVICE_REQUEST);
+  CHECK_FALSE(durable);
+  REQUIRE(fixture.Call(0xCF, {handle}) == X_STATUS_SUCCESS);
+  CHECK_FALSE(kernel.object_table()->LookupObject<XFile>(handle));
+  raw.reset();
+  if (guest_dismount) {
+    // The stage survives the real File destruction, but stays private until
+    // its creation owner consumes the original terminal receipts.
+    CHECK_FALSE(std::filesystem::exists(source->storage->path() / relative));
+    const auto published = content.PublishNativeInitialProfile(*operation, &durable);
+    CHECK(durable);
+    REQUIRE(published == X_STATUS_SUCCESS);
+    CHECK(content.PublishNativeInitialProfile(*operation, &durable) ==
+          X_STATUS_INVALID_DEVICE_REQUEST);
+    CHECK_FALSE(durable);
+    operation.reset();
+
+    const auto guest_path = xe::utf8::join_guest_paths(
+        source->source.guest_root, xe::utf8::fix_guest_path_separators(relative.generic_string()));
+    vfs::File* published_file = nullptr;
+    REQUIRE(fixture.fs().OpenFile(nullptr, guest_path, vfs::FileDisposition::kOpen,
+        vfs::FileAccess::kFileReadData, false, true, &published_file, &action) ==
+        X_STATUS_SUCCESS);
+    REQUIRE(published_file);
+    auto reopened = std::unique_ptr<vfs::File, void(*)(vfs::File*)>(
+        published_file, [](auto* file) { file->Destroy(); });
+    CHECK(bool(reopened->folder_content_package()));
+    std::vector<uint8_t> observed(wire.size());
+    size_t read = 0;
+    REQUIRE(reopened->ReadSync(observed, 0, &read) == X_STATUS_SUCCESS);
+    CHECK(read == wire.size());
+    CHECK(observed == wire);
+    return;
+  }
+
+  CHECK(provisional->retiring());
+  CHECK(content.PublishNativeInitialProfile(*operation, &durable) ==
+        X_STATUS_INVALID_DEVICE_REQUEST);
+  CHECK_FALSE(durable);
+  operation.reset();
+  REQUIRE_FALSE(mutations->Recover());
+  CHECK_FALSE(std::filesystem::exists(source->storage->path() / relative));
+  CHECK_FALSE(std::filesystem::exists(source->storage->path() / header_path));
+}
+
 TEST_CASE("Native PIRS retains backing and retires only its own mount",
           "[kernel][stfs][native][ownership]") {
   const bool single_hash = GENERATE(true, false);
@@ -545,6 +739,64 @@ TEST_CASE("Native PIRS refuses unknown controls and state serialization",
   CHECK(stream.offset() == 0);
   REQUIRE_FALSE(f.kernel().Restore(&stream));
   CHECK(stream.offset() == 0);
+}
+
+TEST_CASE("Native STFS callback uses real current-thread refusal and execution transport failure",
+          "[kernel][stfs][native][abi][lifetime]") {
+  Fixture f;
+  REQUIRE(f.Create() == X_STATUS_SUCCESS);
+  const auto body = f.Load32(0x48);
+  const uint32_t input = f.packet() + 0x300;
+  const uint32_t callback = f.packet() + 0x400;
+  const uint32_t callback_context = f.packet() + 0x500;
+  f.Store32(0x300, callback);
+  f.Store32(0x304, callback_context);
+  f.Store32(0x400, 0x4E800020); // No CPU Module owns this mapped data page.
+  std::array<uint8_t, 0x40> before{};
+  std::memcpy(before.data(), f.memory().TranslateVirtual(callback_context), before.size());
+  CHECK(f.Call(0x4B, {0x92000, body, input, 8, 0, 0, 0}) ==
+        X_STATUS_INVALID_DEVICE_REQUEST); // Host caller has no guest context.
+  std::array<uint32_t, 5> observed{};
+  const auto* entry = f.emulator->export_resolver()->GetExportByOrdinal("xboxkrnl.exe", 0x4B);
+  REQUIRE(entry); REQUIRE(entry->function_data.trampoline);
+  auto run = [&](bool retired) {
+    auto thread = object_ref<XHostThread>(new XHostThread(&f.kernel(), 128 * 1024, 0, [&] {
+      auto* context = XThread::GetCurrentThread()->thread_state()->context();
+      const auto invoke = [&](uint32_t code, uint32_t bytes, uint32_t output) {
+        context->r[3] = code; context->r[4] = body;
+        context->r[5] = input; context->r[6] = bytes;
+        context->r[7] = output; context->r[8] = 0; context->r[9] = 0;
+        entry->function_data.trampoline(context);
+        return uint32_t(context->r[3]);
+      };
+      if (retired) { observed[4] = invoke(0x92000, 8, 0); return 0; }
+      observed[0] = invoke(0x92001, 8, 0);
+      observed[1] = invoke(0x92000, 4, 0);
+      observed[2] = invoke(0x92000, 8, callback_context);
+      // Real Processor::Execute cannot resolve this data page. Its false
+      // transport receipt must not become callback-context r3 or guest success.
+      observed[3] = invoke(0x92000, 8, 0);
+      return 0;
+    }, f.kernel().GetSystemProcess()));
+    REQUIRE(thread->Create() == X_STATUS_SUCCESS);
+    const auto waited = xe::threading::Wait(thread->thread(), false, std::chrono::seconds(10));
+    if (waited != xe::threading::WaitResult::kSuccess) {
+      // Never unwind the referenced fixture beneath an unjoined real thread.
+      std::terminate();
+    }
+  };
+  run(false);
+  CHECK(observed[0] == X_STATUS_INVALID_DEVICE_REQUEST);
+  CHECK(observed[1] == X_STATUS_INVALID_PARAMETER);
+  CHECK(observed[2] == X_STATUS_NOT_SUPPORTED);
+  CHECK(observed[3] == X_STATUS_UNSUCCESSFUL);
+  CHECK(std::memcmp(before.data(), f.memory().TranslateVirtual(callback_context), before.size()) == 0);
+  REQUIRE(f.Call(0x3B, {body}) == X_STATUS_SUCCESS);
+  run(true);
+  CHECK(observed[4] == XStfsDevice::kDisconnected);
+  CHECK(std::memcmp(before.data(), f.memory().TranslateVirtual(callback_context), before.size()) == 0);
+  // This is actual device/export/current-thread/failed-transport coverage.
+  // Successful PPC callback/inner flush/control-map acceptance is unverified.
 }
 
 TEST_CASE("Native PIRS rejects RW backing and malformed packets atomically",
@@ -1431,6 +1683,17 @@ TEST_CASE("CM folder Header projection reaches the real Stfs kernel mount and ex
   REQUIRE(f.f.Create() == X_STATUS_SUCCESS); CHECK(f.raw->position() == 37);
   const auto body_address = f.f.Load32(0x48); auto body = XStfsDevice::Lookup(f.f.kernel(), body_address);
   REQUIRE(body); REQUIRE_FALSE(body->retired());
+  const auto exact_package=original_file->folder_content_package();REQUIRE(exact_package);
+  CHECK(NativeStfsDeviceTestAccess::MatchesBacking(*body,*f.raw,*exact_package));
+  // A second real open of the SAME CM pathname/backend policy has distinct
+  // XFile and source-use identity. It cannot impersonate the Create backing.
+  vfs::File* other_raw=nullptr;vfs::FileAction other_action{};
+  REQUIRE(f.f.fs().OpenFile(nullptr,f.guest_package,vfs::FileDisposition::kOpen,
+      filesystem::FileAccess::kFileReadData,false,true,&other_raw,&other_action)==X_STATUS_SUCCESS);
+  REQUIRE(other_raw);
+  auto other=object_ref<XFile>(new XFile(&f.f.kernel(),other_raw,true,false,true));
+  CHECK_FALSE(NativeStfsDeviceTestAccess::MatchesBacking(*body,*other,*exact_package));
+  other->ReleaseHandle();other.reset();
   CHECK(xe::load_and_swap<uint32_t>(f.f.memory().TranslateVirtual(body->context_address())) == 0);
   // Kernel only allocates its genuine context; original native code must still
   // populate its own 971A header/context, which this low-level case does not run.
@@ -1449,6 +1712,7 @@ TEST_CASE("CM folder Header projection reaches the real Stfs kernel mount and ex
   member.reset();
   REQUIRE(f.f.Call(0x3B, {body_address}) == X_STATUS_SUCCESS);
   REQUIRE(body->retired());
+  CHECK_FALSE(NativeStfsDeviceTestAccess::MatchesBacking(*body,*f.raw,*exact_package));
   CHECK(f.f.Call(0x25A, {body_address, 3, output}) == XStfsDevice::kDisconnected);
   f.CloseRawHandle();
   REQUIRE(f.f.kernel().content_manager()->RefreshManagedContentView("native-wire") == X_STATUS_SUCCESS);
@@ -1520,6 +1784,10 @@ TEST_CASE("Native raw Header uses one issued stage and a stable File through gen
       f.package, captured, members, error);
   REQUIRE(session); REQUIRE_FALSE(error);
   REQUIRE(xam::NativeFolderContentTestAccess::Adopt(*source, session, f.NativeHeader()) == X_STATUS_SUCCESS);
+  CHECK_FALSE(xam::NativeFolderContentTestAccess::CaptureHeader(*source, wrong_before, error));
+  CHECK(error == std::errc::permission_denied);
+  CHECK_FALSE(xam::NativeFolderContentTestAccess::CaptureHeader(*source, f.NativeHeader().first(h), error));
+  CHECK(error == std::errc::permission_denied);
   CHECK_FALSE(xam::NativeFolderContentTestAccess::CaptureHeader(*source, f.NativeHeader(), error));
   CHECK(error == std::errc::device_or_resource_busy);
   auto changed = f.header;
@@ -1553,15 +1821,31 @@ TEST_CASE("Native raw Header uses one issued stage and a stable File through gen
   REQUIRE(std::equal(f.header.begin(), f.header.end(), session->expected()->bytes().begin()));
   const auto sealed = xam::NativeFolderContentTestAccess::Seal(*session, error);
   REQUIRE(sealed); REQUIRE_FALSE(error); REQUIRE(*sealed == changed);
+  // Matching sealed bytes do not stand in for a committed Header receipt.
+  CHECK_FALSE(xam::NativeFolderContentTestAccess::RetainedCacheToken(*session,error));
+  CHECK(error==std::errc::operation_in_progress);
   const auto prepared = xam::NativeFolderContentTestAccess::PrepareCommit(*session, *members, error);
   REQUIRE(prepared); REQUIRE_FALSE(error);
   const auto stage_inode = prepared->stage_info().file_id;
   const auto committed = xam::NativeFolderContentTestAccess::Commit(*session, *members);
   REQUIRE_FALSE(committed.error); REQUIRE(committed.published); REQUIRE(committed.durable);
   REQUIRE(committed.current); CHECK(committed.current->info().file_id == stage_inode);
-  // TestAccess exercises this boundary BELOW the genuine native cache issuer;
-  // the real NativeProfileSave owner must supply its actual checkpoint first.
-  REQUIRE(xam::NativeFolderContentTestAccess::Promote(*source, session, committed.current) == X_STATUS_SUCCESS);
+  const auto retained=xam::NativeFolderContentTestAccess::RetainedCacheToken(*session,error);
+  REQUIRE(retained);REQUIRE_FALSE(error);CHECK(retained==committed.current);
+  // TestAccess exercises the actual preparation BELOW the genuine native
+  // cache issuer. Releasing a prepared participant (for example after a real
+  // sibling GPD/model admission failure) must NOT switch this stable raw File.
+  X_STATUS promotion_status=X_STATUS_UNSUCCESSFUL;
+  auto abandoned=xam::NativeFolderContentTestAccess::PreparePromotion(*source,session,committed.current,promotion_status);
+  REQUIRE(abandoned);REQUIRE(promotion_status==X_STATUS_SUCCESS);
+  abandoned.reset();
+  REQUIRE(xam::NativeFolderContentTestAccess::StillAdopted(*source,session));
+  // The same already committed source remains eligible; no fresh writer/CAS.
+  auto promotion=xam::NativeFolderContentTestAccess::PreparePromotion(*source,session,committed.current,promotion_status);
+  REQUIRE(promotion);REQUIRE(promotion_status==X_STATUS_SUCCESS);
+  promotion->Apply();promotion->Apply(); // Actual prepared operation is idempotent.
+  promotion.reset();
+  CHECK_FALSE(xam::NativeFolderContentTestAccess::StillAdopted(*source,session));
   CHECK(file == f.raw->file()); CHECK(entry == f.raw->file()->entry());
   session.reset(); members.reset();
   auto ordinary = f.source.storage->OpenFile(f.package / "FFFE07D1.gpd",

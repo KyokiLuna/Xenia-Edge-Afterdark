@@ -165,6 +165,7 @@ std::optional<GameFileInfo> ReadGameFileInfo(const std::filesystem::path &path,
                       XContentType(m->content_type)};
     info.title_id = m->title_id;
     info.package_license_mask = m->package_license_mask;
+    info.unrestricted_package_license_mask = m->unrestricted_package_license_mask;
     info.native_category = m->native_category;
     info.title_resources_status = m->title_resources_status;
     info.title_resources = std::move(m->title_resources);

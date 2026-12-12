@@ -189,6 +189,12 @@ Memory::~Memory() {
       }
     }
     native_avatar_backing_.clear();
+    for (const auto& weak : native_avatar_physical_) {
+      if (const auto witness = weak.lock()) {
+        witness->current_.store(false, std::memory_order_release);
+      }
+    }
+    native_avatar_physical_.clear();
   }
 
   // Uninstall the MMIO handler, as we won't be able to service more
@@ -876,10 +882,18 @@ std::shared_ptr<const NativeServiceBackingLease> Memory::BorrowNativeServiceBack
 }
 
 std::shared_ptr<const NativeAvatarBackingLease>
+Memory::BorrowNativeAvatarBacking(std::span<const NativeAvatarBackingRange> ranges) {
+  return BorrowNativeAvatarBacking(ranges, nullptr);
+}
+
+std::shared_ptr<const NativeAvatarBackingLease>
 Memory::BorrowNativeAvatarBacking(
-    std::span<const NativeAvatarBackingRange> ranges) {
+    std::span<const NativeAvatarBackingRange> ranges,
+    const NativeAvatarPhysicalAllocation* witness) {
   if (ranges.empty() || ranges.size() > 16) return {};
   auto lock = global_critical_region_.Acquire();
+  if (witness && (witness->memory_ != this || !witness->current())) return {};
+
   std::erase_if(native_avatar_backing_,
                 [](const auto& weak) { return weak.expired(); });
   if (native_avatar_backing_.size() >= 256) return {};
@@ -921,6 +935,9 @@ Memory::BorrowNativeAvatarBacking(
     observed.physical = NativeAvatarPhysicalRangeLocked(
         *heap, requested.address, &observed.physical_address);
     if (observed.physical) {
+      if (witness && (observed.physical_address < witness->physical_ ||
+          uint64_t(observed.physical_address) + requested.length >
+              uint64_t(witness->physical_) + witness->bytes_)) return {};
       if (observed.physical_address >= 0x20000000u ||
           requested.length > 0x20000000u - observed.physical_address ||
           heaps_.physical.QueryRangeAccess(
@@ -932,6 +949,34 @@ Memory::BorrowNativeAvatarBacking(
   }
   native_avatar_backing_.push_back(token);
   return token;
+}
+
+std::shared_ptr<const NativeAvatarPhysicalAllocation>
+Memory::ObserveNativeAvatarPhysicalAllocation(uint32_t guest_base) {
+  auto lock = global_critical_region_.Acquire();
+  auto* heap = LookupHeap(guest_base);
+  uint32_t physical = 0;
+  HeapAllocationInfo alias{}, parent{};
+  if (!heap || heap->heap_type() != HeapType::kGuestPhysical ||
+      !NativeAvatarPhysicalRangeLocked(*heap, guest_base, &physical) ||
+      !heap->QueryRegionInfo(guest_base, &alias) ||
+      !heaps_.physical.QueryRegionInfo(physical, &parent) ||
+      alias.allocation_base != guest_base || parent.allocation_base != physical ||
+      !alias.allocation_size || alias.allocation_size != parent.allocation_size ||
+      !(alias.state & kMemoryAllocationCommit) ||
+      !(parent.state & kMemoryAllocationCommit) ||
+      native_avatar_physical_generation_ == UINT64_MAX) return {};
+
+  std::erase_if(native_avatar_physical_, [](const auto& item) { return item.expired(); });
+  auto witness = std::shared_ptr<NativeAvatarPhysicalAllocation>(
+      new NativeAvatarPhysicalAllocation());
+  witness->memory_ = this;
+  witness->generation_ = native_avatar_physical_generation_++;
+  witness->base_ = guest_base;
+  witness->physical_ = physical;
+  witness->bytes_ = alias.allocation_size;
+  native_avatar_physical_.push_back(witness);
+  return witness;
 }
 
 bool Memory::CanMutatePhysicalRangeLocked(const BaseHeap& heap,
@@ -984,6 +1029,19 @@ void Memory::ForgetPhysicalRangeLocked(const BaseHeap& heap, uint32_t address,
     physical = actual_alias->GetPhysicalAddress(address);
   }
   physical_range_leases_.ForgetLocked(physical, length);
+  if (!native_avatar_physical_.empty()) {
+    std::erase_if(native_avatar_physical_, [&](const auto& weak) {
+      const auto witness = weak.lock();
+      if (!witness) return true;
+      if (physical < uint64_t(witness->physical_) + witness->bytes_ &&
+          witness->physical_ < uint64_t(physical) + length) {
+        witness->current_.store(false, std::memory_order_release);
+        return true;
+      }
+      return false;
+    });
+  }
+
 }
 
 uint64_t Memory::RegisterOwnedPhysicalAllocationLocked(

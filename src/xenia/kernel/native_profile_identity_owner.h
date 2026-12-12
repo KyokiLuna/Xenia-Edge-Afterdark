@@ -11,6 +11,8 @@
 #include <system_error>
 #include <utility>
 #include "xenia/kernel/guest_runtime.h"
+#include "xenia/xbox.h"
+namespace xe::vfs { struct FileOpenContext; }
 namespace xe::cpu { struct GuestCallResult; }
 namespace xe::gpu { class NativeFramePresentationGuard; class NativeFrameExecutionRequest; struct NativeFrameExecutionResult; }
 namespace xe::kernel {
@@ -22,7 +24,10 @@ class GuestRuntimeCallExecutor;
 class NativeSystemAllocationAuthority;
 class NativeSystemTaskContinuation;
 class NativeSystemUiService;
-namespace identity_detail { class NativeIdentityJoinedHostStack; }
+namespace identity_detail {
+class NativeIdentityJoinedHostStack;
+class NativeTaskTerminalReceipt;
+}
 class NativeSystemUiStartupCatalog;
 class NativeInitialEmptyProfileWitness;
 class NativeNotificationPresentationObserver;
@@ -98,7 +103,7 @@ class NativeProfileIdentityOwner final
   static void ObserveContextReference(void*,uint32_t event) noexcept;
   // Observer-only loaded operands. Original calls/returns retain their native
   // ABI; opaque D3D return words are never interpreted as HRESULT success.
-  static constexpr std::array<TaskDiagnosticSite,17> kImageObservationSites{{
+  static constexpr std::array<TaskDiagnosticSite,20> kImageObservationSites{{
     {0x816B0B50,0x816B0B84,0x4807CA0D},
     {0x81798270,0x81798294,0x480A12FD},
     {0x81798270,0x81798298,0x38600000},
@@ -115,9 +120,13 @@ class NativeProfileIdentityOwner final
     {0x8183A180,0x8183A214,0x917F0030},
     {0x816921C8,0x81692368,0x93D90010},
     {0x81839780,0x81839B08,0x957E0004},
-    {0x81839C60,0x8183A048,0x957E0004}
+    {0x81839C60,0x8183A048,0x957E0004},
+    {0x81670B68,0x81670BAC,0x4803261D},
+    {0x8191BD50,0x8191C030,0x4BE01291},
+    {0x8191BD50,0x8191C034,0x2C030000}
   }};
   static void ObserveImageInstruction(void*,uint32_t site) noexcept;
+  static void ObserveNativeTileInstruction(void*,uint32_t site) noexcept;
 
   // Value-only factual observation. The caller supplies its independently
   // authenticated actual native Task; these values confer no request, roster,
@@ -126,6 +135,9 @@ class NativeProfileIdentityOwner final
     uint64_t kernel=0,domain=0,root_generation=0,birth_generation=0,invocation=0,module_generation=0;
     uint32_t task=0,thread=0,pcr=0,dispatcher_sp=0,body_sp=0;
     uint32_t callback=0,argument=0,module=0,callback_lr=0;
+    // Original B9C14, from the already authenticated initial publication.
+    // No resampling of a live, mutable Task or lookup of a reused pointer.
+    std::optional<uint32_t> original_queued_flags;
   };
   static std::optional<TaskExecutionObservation> CurrentTaskExecution(
       void* actual_context,uint32_t authenticated_actual_task) noexcept;
@@ -139,6 +151,8 @@ class NativeProfileIdentityOwner final
     uint32_t native_status=0,task=0;
     uint64_t birth_generation=0,birth_origin=0;
     bool validated_birth=false;
+    uint64_t terminal_capture=0,terminal_copy=0;
+    std::shared_ptr<const identity_detail::NativeTaskTerminalReceipt> terminal_receipt{};
   };
 
   // Only an already retained actual ThreadState cell is consulted under the
@@ -148,6 +162,9 @@ class NativeProfileIdentityOwner final
   static uint64_t PublishPreboundNativeCache(void*) noexcept;
   static void BeforeCompletionPublication(void*) noexcept;
   static void ObserveRenderIterationEnd(void*) noexcept;
+  static std::optional<X_STATUS> CaptureNativeLogonAccountOpen(
+      KernelState*, std::string_view, uint32_t access, uint32_t disposition,
+      vfs::FileOpenContext&) noexcept;
   static std::shared_ptr<NativeIdentityTileWork> CaptureTileWork(
       KernelState*,uint32_t type,uint32_t title,uint64_t item,uint32_t user,
       uint32_t output,uint32_t size_address,uint32_t capacity,std::error_code&);
@@ -265,6 +282,8 @@ class NativeProfileIdentityOwner final
 
   static std::optional<TaskAllocationReturnObservation> TakeTaskAllocationReturnAtNativeCut(
       void* actual_context) noexcept;
+  static bool ObservedTerminalTaskClose(
+      const std::shared_ptr<const identity_detail::NativeTaskTerminalReceipt>&) noexcept;
   // Permission to release exactly our own actual getter reference. This is
   // independent of execution Birth and carries no read/source/publication
   // authority. Only the retained Avatar producer can prepare it, before PPC.
@@ -405,7 +424,10 @@ class NativeProfileIdentityOwner final
   // Service supplies only its exact already-joined Bootstrap stack witness.
   // Other callers retain the guest-fiber-only stop contract above.
   bool RetainedWithJoinedHostStack(const identity_detail::NativeIdentityJoinedHostStack*,
-      StopObservation*) const noexcept;
+      StopObservation*, std::optional<std::chrono::steady_clock::time_point>
+                            listener_deadline = std::nullopt) const noexcept;
+  bool InspectRetainedStop(const identity_detail::NativeIdentityJoinedHostStack*,
+      StopObservation*, bool& listener_busy) const noexcept;
   bool RetireAfterActualKernelStop() noexcept;
   static GuestRuntime::ExecutionResult ExecuteBootstrapInputAuxiliary(
       GuestRuntimeCallExecutor&,XThread&,const GuestRuntime::Function&,
@@ -425,7 +447,7 @@ class NativeProfileIdentityOwner final
     uint64_t job_source=0;
   };
   std::optional<SaveSelectionCandidates> CaptureSaveSelectionCandidates() const noexcept;
-  static bool ObserveExecutionEntry(void*,uint32_t) noexcept;
+  static bool ObserveExecutionEntry(void*,uint32_t,uint64_t& guard_result) noexcept;
   static bool ObserveExecutionReturn(void*,uint32_t) noexcept;
   explicit NativeProfileIdentityOwner(std::shared_ptr<State>);
   std::shared_ptr<State> state_;

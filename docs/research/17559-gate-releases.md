@@ -23,6 +23,15 @@ follow the release contract below.
 
 ## Current HDD pre-closure review
 
+After the local profile and stock avatar acceptance passes, package one build
+containing the completed HDD work, Guide and onscreen keyboard, profiles,
+avatars and all other verified changes. Exercise the shared paths in that
+AppImage, including storage and account selection, Guide input capture and
+return, Xbox Home, and profile and avatar persistence. Sync the matching
+source to GitHub and publish the checkpoint with the verified scope. Resume
+media and remaining gate work after that checkpoint. The stable finished-gate
+release still requires the combined acceptance below.
+
 The user's 2026-11-25 instruction adds a core review before closing the combined
 HDD gate. First produce a meaningful tested HDD AppImage and sync its source
 to GitHub. Then review XNA, XMA, GPU and CPU behavior under the
@@ -37,6 +46,11 @@ requirements or fabricate success to reduce work. After resulting changes,
 repeat affected acceptance and package/test/sync the matching final artifacts.
 The earlier test AppImage does not itself close the gate or qualify a stable
 finished-gate release.
+
+Publish the accepted HDD AppImage and matching `source.zip` as Afterdark's
+first stable GitHub release. Use that exact published AppImage for the
+[performance and system-resource pass](17559-roadmap.md#next-phase-after-the-stable-hdd-release)
+before starting Live feature work.
 
 ## Upstream review at each gate
 
@@ -85,8 +99,10 @@ it does not substitute for final gate acceptance.
   justified deviations. Pin compiler, dependencies, submodules, configuration,
   patches, source archive and packaging-tool identities.
 - Budget packaging scratch space and the finished artifact before starting.
-  Preserve the absolute **20 GiB free-space floor**. Retain the diagnostic
-  executable; package/strip its staged copy without silently replacing it.
+  Keep local release work on the internal drive and preserve the absolute
+  **20 GiB free-space floor**. Retain the diagnostic executable and strip
+  only its staged copy. Historical build outputs may be compressed after
+  verifying that decompression reproduces their recorded checksums.
 - Launch the finished AppImage itself with isolated fresh and copied state.
   Verify the delivered payload's identity, library resolution, startup,
   configuration and the gate's relevant behavior. Native-ELF test results alone

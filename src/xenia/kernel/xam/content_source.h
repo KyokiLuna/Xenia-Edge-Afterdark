@@ -29,7 +29,7 @@ class ManagedDeviceIdentity;
 class ManagedVolumeAuthority;
 class ManagedVolumeFormatHandoff;
 }  // namespace xe::filesystem
-namespace xe::vfs { class VirtualFileSystem; }
+namespace xe::vfs { class VirtualFileSystem; struct FileOpenContext; }
 namespace xe::kernel {
 class NativeContentStorageSource;
 class NativeMediaService;
@@ -350,11 +350,15 @@ class ContentSourceRegistry {
 
  private:
   friend class xe::kernel::NativeMediaService;
-  // Nonwaiting admission only for the exact issued selected proof. No source
-  // refresh, filesystem observation or file/root capability is returned.
-  // Actual native query initialization/open must still succeed truthfully.
+  // Nonwaiting admission for the exact issued selected proof. A native caller
+  // that has separately proved its file path and actual open can also bind
+  // the existing FileOpenContext to this exact read-only Device generation.
+  // Keep the counted use through that open attempt. A successful ordinary
+  // File owns the actual backing and its close, independently of this use.
+  // No source refresh, path lookup, filesystem access or guest callback occurs.
   std::shared_ptr<SelectedMediaUse> CaptureSelectedMediaUse(
-      const std::shared_ptr<const SelectedMediaSourceProof>&,std::error_code&) const;
+      const std::shared_ptr<const SelectedMediaSourceProof>&, std::error_code&,
+      vfs::FileOpenContext* open_context = nullptr) const;
   friend class test::SelectedMediaTimingAccess;
   friend class test::SelectedMediaNativeAdmissionAccess;
   // Timing only, outside all locks, after actual capture/preparation. No probe

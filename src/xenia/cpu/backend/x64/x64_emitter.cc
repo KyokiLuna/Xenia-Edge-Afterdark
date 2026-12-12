@@ -40,8 +40,11 @@
 #include "xenia/cpu/processor.h"
 #include "xenia/base/native_system_ui_trace.h"
 #include "xenia/kernel/native_notification_presentation.h"
+#include "xenia/kernel/native_profile_save_owner.h"
+#include "xenia/kernel/native_profile_settings_hooks.h"
 #include "xenia/kernel/native_content_storage_driver.h"
 #include "xenia/kernel/native_content_resolve.h"
+#include "xenia/kernel/native_system_content.h"
 #include "xenia/kernel/native_xmsg_provenance.h"
 #include "xenia/kernel/native_managed_format_frontdoor.h"
 #include "xenia/kernel/native_avatar_service.h"
@@ -49,6 +52,7 @@
 #include "xenia/kernel/native_media_service.h"
 #include "xenia/kernel/native_profile_identity_hooks.h"
 #include "xenia/kernel/native_profile_identity_owner.h"
+#include "xenia/kernel/native_profile_creation_worker.h"
 #include "xenia/cpu/symbol.h"
 #include "xenia/cpu/thread_state.h"
 
@@ -122,6 +126,7 @@ bool X64Emitter::Emit(GuestFunction* function, HIRBuilder* builder,
   SCOPE_profile_cpu_f("cpu");
   guest_module_ = dynamic_cast<XexModule*>(function->module());
   current_guest_function_ = function->address();
+  dash_import_return_offset_ = 0;
   // Reset.
   debug_info_ = debug_info;
   debug_info_flags_ = debug_info_flags;
@@ -145,6 +150,7 @@ bool X64Emitter::Emit(GuestFunction* function, HIRBuilder* builder,
   // Copy the final code to the cache and relocate it.
   *out_code_size = getSize();
   *out_code_address = Emplace(func_info, function);
+  function->set_dash_import_return_offset(dash_import_return_offset_);
 
   // Stash source map.
   source_map_arena_.CloneContents(out_source_map);
@@ -193,6 +199,7 @@ void* X64Emitter::Emplace(const EmitFunctionInfo& func_info,
 bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   Xbyak::Label epilog_label;
   epilog_label_ = &epilog_label;
+  const bool settings_xam = kernel::IsNativeSettingsRoot(guest_module_);
 
   // Calculate stack size. We need to align things to their natural sizes.
   // This could be much better (sort by type/etc).
@@ -271,12 +278,26 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     mov(GetNativeParam(0),current_guest_function_);
     CallNative(reinterpret_cast<void*>(kernel::NativeSystemUiService::ObserveSigninEntry));
   }
+  if(kernel::NativeSystemContent::HooksIndexedLookup(current_guest_function_)){
+    mov(GetNativeParam(0),current_guest_function_);
+    CallNative(reinterpret_cast<void*>(kernel::NativeSystemContent::GuardIndexedEntry));
+    test(rax,rax);jz(epilog_label,CodeGenerator::T_NEAR);
+  }
+  if (kernel::NativeXmsgProvenance::HooksDashTitleCancelEntry(current_guest_function_)) {
+    // x64 CALL stored the incoming host PC above this allocated frame.
+    mov(GetNativeParam(0), qword[rsp + static_cast<uint32_t>(stack_size)]);
+    CallNative(reinterpret_cast<void*>(kernel::NativeXmsgProvenance::ObserveDashTitleCancelEntry));
+  }
   // Common provenance observes the real producer before the same Task
   // owner may consume a private authenticated TITLE metadata fact. No guard
   // result, register mutation or native entry denial is added by this hook.
   if(kernel::NativeXmsgProvenance::HooksFunction(current_guest_function_)){
     mov(GetNativeParam(0),current_guest_function_);
     CallNative(reinterpret_cast<void*>(kernel::NativeXmsgProvenance::ObserveEntry));
+  }
+  if (current_guest_function_ == kernel::NativeProfileCreationWorker::kAccountWorker) {
+    CallNative(reinterpret_cast<void*>(kernel::NativeProfileCreationWorker::GuardEntry));
+    test(rax,rax);jz(epilog_label,CodeGenerator::T_NEAR);
   }
   if(kernel::NativeContentResolve::HooksFunction(current_guest_function_)){
     mov(GetNativeParam(0),current_guest_function_);
@@ -287,6 +308,13 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     mov(GetNativeParam(0),current_guest_function_);
     CallNative(reinterpret_cast<void*>(kernel::NativeMediaService::GuardEntry));
     test(rax,rax);jz(epilog_label,CodeGenerator::T_NEAR);
+  }
+  if (settings_xam &&
+      kernel::HooksNativeSettingsFrame(current_guest_function_, false)) {
+    mov(GetNativeParam(0), current_guest_function_);
+    mov(GetNativeParam(1), 0);
+    CallNative(reinterpret_cast<void*>(
+        kernel::NativeProfileSaveOwner::ObserveSettingsFrame));
   }
   if(kernel::NativeAvatarService::HooksFunction(current_guest_function_)){
     mov(GetNativeParam(0),current_guest_function_);
@@ -414,6 +442,13 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
     mov(GetNativeParam(0),current_guest_function_);
     CallNative(reinterpret_cast<void*>(kernel::NativeMediaService::ObserveReturn));
   }
+  if (settings_xam &&
+      kernel::HooksNativeSettingsFrame(current_guest_function_, true)) {
+    mov(GetNativeParam(0), current_guest_function_);
+    mov(GetNativeParam(1), 1);
+    CallNative(reinterpret_cast<void*>(
+        kernel::NativeProfileSaveOwner::ObserveSettingsFrame));
+  }
   if(kernel::NativeAvatarService::HooksFunction(current_guest_function_)){
     mov(GetNativeParam(0),current_guest_function_);
     CallNative(reinterpret_cast<void*>(kernel::NativeAvatarService::ObserveReturn));
@@ -425,6 +460,9 @@ bool X64Emitter::Emit(HIRBuilder* builder, EmitFunctionInfo& func_info) {
   // The real B9A18 Task own-return above publishes its once-only scalar
   // cut after releasing State/GCRC. Consume it before original PPC resumes;
   // family duties then observe only the common authenticated provenance.
+  if (kernel::NativeXmsgProvenance::HooksDashTitleCancelEntry(current_guest_function_)) {
+    CallNative(reinterpret_cast<void*>(kernel::NativeXmsgProvenance::ClearDashTitleCancelEntry));
+  }
   if(kernel::NativeXmsgProvenance::HooksFunction(current_guest_function_)){
     mov(GetNativeParam(0),current_guest_function_);
     CallNative(reinterpret_cast<void*>(kernel::NativeXmsgProvenance::ObserveReturn));
@@ -1292,6 +1330,9 @@ void X64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
       mov(rcx, qword[rsp + StackLayout::GUEST_CALL_RET_ADDR]);
 
       call((void*)fn->machine_code());
+      if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
+        dash_import_return_offset_ = static_cast<uint32_t>(getSize());
+      }
       synchronize_stack_on_next_instruction_ = true;
     } else {
       // tail call
@@ -1363,6 +1404,9 @@ void X64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
     mov(rcx, qword[rsp + StackLayout::GUEST_CALL_RET_ADDR]);
 
     call(rax);
+    if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
+      dash_import_return_offset_ = static_cast<uint32_t>(getSize());
+    }
     synchronize_stack_on_next_instruction_ = true;
   }
 }
@@ -1499,7 +1543,7 @@ void X64Emitter::CallExtern(const hir::Instr* instr, const Function* function) {
       call(backend()->guest_to_host_thunk());
       // rax = host return
     }
-  } else if (function->behavior() == Function::Behavior::kExtern) {
+  } else if (function->has_extern()) {
     auto extern_function = static_cast<const GuestFunction*>(function);
     if (extern_function->extern_handler()) {
       undefined = false;
@@ -1507,9 +1551,18 @@ void X64Emitter::CallExtern(const hir::Instr* instr, const Function* function) {
       // rdx = arg0
       // r8  = arg1
       // r9  = arg2
-      mov(rcx, reinterpret_cast<uint64_t>(extern_function->extern_handler()));
-      mov(rdx,
-          qword[GetContextReg() + offsetof(ppc::PPCContext, kernel_state)]);
+      if (kernel::NativeXmsgProvenance::IsDashImportThunk(current_guest_function_) &&
+          function->address() == current_guest_function_) {
+        // The actual host caller PC pushed before this guest extern's prolog.
+        // Ordinary guest LR is an additional ABI check, never the host witness.
+        mov(rcx, reinterpret_cast<uint64_t>(kernel::NativeXmsgProvenance::DispatchDashImportExtern));
+        mov(rdx, reinterpret_cast<uint64_t>(extern_function));
+        mov(r8, qword[rsp + static_cast<uint32_t>(stack_size())]);
+      } else {
+        mov(rcx, reinterpret_cast<uint64_t>(extern_function->extern_handler()));
+        mov(rdx,
+            qword[GetContextReg() + offsetof(ppc::PPCContext, kernel_state)]);
+      }
       call(backend()->guest_to_host_thunk());
       // rax = host return
     }

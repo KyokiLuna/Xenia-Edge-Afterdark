@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <iterator>
 #include <set>
+#include "xenia/base/memory.h"
 #include "xenia/kernel/guest_runtime_plan.h"
 #include "xenia/kernel/native_system_ui_public_calls.h"
 namespace xe::kernel {
@@ -11,9 +12,9 @@ constexpr NativeAvatarBridgeProfile kBridges[] = {
     {0x231, 0x816DB860, 236, "bac3b00a84577306d315de348e379aa6690507ea3c12129e2fde30e7a8d6ee91"},
     {0x232, 0x816D7860, 56, "d23aaadb31b86b58d4ab63b6fe17e3c7e58ebc17e5ee7dd89609db84508ee819"},
     {0x22A, 0x816B16A8, 388, "3b796e145f20c340cb0aab1f1a667552fa919dbe39129aad96597f8ac002f8c6"},
-    {0x21A, 0x816B1968, 180, "93fccebe6fd57253625afd6e24dbde729bf48aeec2f0ee75a0efec57e87cc09d"},
+    {0x21A, 0x816B1968, 180, "93fccebe6fd57253625afd6e24dbde729bf48aeec2f0ee75a0efec57e87cc09d", NativeAvatarBridgeRoute::kAvatarSettings},
     {0x269, 0x816EFD80, 16, "e9fb780e48b3e55766bf8ed91cab8db437611aa3541e47b6e2136a639c86cebd"},
-    {0x25A, 0x816EEB78, 188, "0b6af2294c7e6fb7747029aaa683bf97ec1878f62f1d408726c478ddd230465d"},
+    {0x25A, 0x816EEB78, 188, "0b6af2294c7e6fb7747029aaa683bf97ec1878f62f1d408726c478ddd230465d", NativeAvatarBridgeRoute::kGuest},
 };
 constexpr NativeAvatarStartupProfile kStartup[] = {
     {"native-avatar-f3-descriptor-setup", 0x816BCC38, 108, "649c43fbcffe629316d6b1fcf4c61b58f25964e6902b12ccc01a8b70955956a9", 6, true},
@@ -23,11 +24,20 @@ constexpr NativeAvatarRequestStartProfile kRequestStarts[] = {
   {NativeSystemUiPublicCall::kAvatarInitialize,0x90,0x81675688,0x50,0,0xF2,0x600001,40,0xFF},
   {NativeSystemUiPublicCall::kAvatarGetManifestLocalUser,0x70,0x81674994,0x50,0,0xF3,0x600003,8,2},
   {NativeSystemUiPublicCall::kAvatarGetAssets,0x480,0x81674B4C,0x50,0,0xF2,0x600006,1016,5},
+  {NativeSystemUiPublicCall::kAvatarGenerateMipMaps,0x70,0x81674D18,0x50,0,0xF2,0x600007,16,4},
   {NativeSystemUiPublicCall::kAvatarSetManifest,0x460,0x81674E3C,0x50,0,0xF3,0x600009,1004,2},
   {NativeSystemUiPublicCall::kAvatarGetMetadataRandom,0x80,0x816752C0,0x58,0x50,0xF2,0x600010,12,3},
   {NativeSystemUiPublicCall::kAvatarGetMetadataSignedOutProfileCount,0x70,0x81675328,0x50,0,0xF3,0x600013,4,1},
   {NativeSystemUiPublicCall::kAvatarGetMetadataSignedOutProfile,0x70,0x8167539C,0x50,0,0xF3,0x600014,8,2},
   {NativeSystemUiPublicCall::kAvatarLoadAnimation,0xA0,0x81674DC0,0x50,0,0xF2,0x60000F,24,3},
+  {NativeSystemUiPublicCall::kAvatarGetAssetIcon, 0xC0, 0x81674C9C, 0x50, 0,
+   0xF2, 0x60000B, 28, 4},
+  {NativeSystemUiPublicCall::kAvatarGetAssetBinary, 0xC0, 0x81674BF4, 0x50, 0,
+   0xF2, 0x600008, 28, 4},
+};
+constexpr NativeAvatarAssetReadProfile kAssetReads[] = {
+    {NativeSystemUiPublicCall::kAvatarGetAssetIcon, 0x81632D88, 0x81964DD0},
+    {NativeSystemUiPublicCall::kAvatarGetAssetBinary, 0x81632D80, 0x81964D80},
 };
 constexpr NativeSystemUiPublicCall kPublic[] = {
   NativeSystemUiPublicCall::kAvatarInitialize,
@@ -143,6 +153,209 @@ bool MatchesNativeAvatarAnimationEdge(NativeAvatarAnimationEdge edge,
   return parent_sp && !(parent_sp&15) && parent_sp>=bytes && child_sp &&
       child_sp==parent_sp-bytes && child_lr==lr;
 }
+
+std::optional<NativeAvatarMipBuffers> CaptureNativeAvatarMipBuffers(
+    const NativeAvatarMipAssetResult& asset, const NativeAvatarMipCall& call,
+    const NativeAvatarMipGpuAllocation& gpu_allocation,
+    std::span<const uint8_t> job) noexcept {
+  constexpr uint32_t kAssetOverlap = 0x34;
+  constexpr uint32_t kMipOverlap = 0x50;
+  constexpr uint32_t kOverlapBytes = 0x1c;
+  constexpr uint32_t kJobBytes = 0x70;
+  constexpr uint32_t kMipAlignment = 0x1000;
+  const auto& owner = call.owner;
+  if (owner != asset.owner || !owner.session || !owner.title || !owner.job ||
+      !owner.object || (owner.object & 3) ||
+      owner.object > UINT32_MAX - kJobBytes || job.size() < kJobBytes ||
+      int32_t(asset.native_status) < 0 ||
+      asset.overlap != owner.object + kAssetOverlap ||
+      call.overlap != owner.object + kMipOverlap ||
+      !asset.gpu_allocation || asset.gpu_allocation != gpu_allocation.generation) {
+    return std::nullopt;
+  }
+
+  const auto field = [&](uint32_t offset) {
+    return xe::load_and_swap<uint32_t>(job.data() + offset);
+  };
+  if (call.cpu != asset.cpu || field(0x1c) != asset.cpu ||
+      field(0x20) != asset.cpu || field(0x24) != asset.gpu ||
+      field(0x28) != call.output || field(0x2c) != call.capacity ||
+      job[0x30] != 0 || field(kAssetOverlap) != 0 ||
+      field(kAssetOverlap + 0x18) != asset.native_status || field(0x6c) != call.flags) {
+    return std::nullopt;
+  }
+
+  // Current stock jobs take the exact CPU suballocation returned in 5E1 and
+  // the first physical address of the single GPU allocation. The aligned mip
+  // tail can be several megabytes after the base payload. Do not borrow or
+  // assume ownership of bytes in that gap.
+  const uint64_t cpu_end = uint64_t(asset.cpu) + asset.cpu_bytes;
+  const uint64_t gpu_end = uint64_t(asset.gpu) + asset.gpu_bytes;
+  const uint64_t parent_end = uint64_t(gpu_allocation.base) + gpu_allocation.bytes;
+  const uint64_t tail_end = uint64_t(call.output) + call.capacity;
+  if (!asset.cpu || (asset.cpu & 3) || asset.cpu_bytes < 0x14 ||
+      cpu_end > UINT32_MAX ||
+      (asset.cpu < owner.object + kJobBytes && owner.object < cpu_end) ||
+      !asset.gpu || !asset.gpu_bytes || (asset.gpu & (kMipAlignment - 1)) ||
+      gpu_allocation.base != asset.gpu || parent_end > UINT32_MAX ||
+      !call.capacity || (call.output & (kMipAlignment - 1)) ||
+      call.output < gpu_end || tail_end > parent_end) {
+    return std::nullopt;
+  }
+  return NativeAvatarMipBuffers{
+      {asset.cpu, asset.cpu_bytes}, {asset.gpu, asset.gpu_bytes},
+      {call.output, call.capacity}, {call.overlap, kOverlapBytes}};
+}
+
+bool MatchesNativeAvatarMipPacket(std::span<const uint8_t> packet,
+                                 const NativeAvatarMipCall& call) noexcept {
+  return packet.size() == 0x10 &&
+         xe::load_and_swap<uint32_t>(packet.data()) == call.cpu &&
+         xe::load_and_swap<uint32_t>(packet.data() + 4) == call.flags &&
+         xe::load_and_swap<uint32_t>(packet.data() + 8) == call.capacity &&
+         xe::load_and_swap<uint32_t>(packet.data() + 12) == call.output;
+}
+
+std::optional<NativeAvatarMipJobIdentity> NativeAvatarMipJobLedger::Begin(
+    uint32_t object, NativeAvatarMipRange cpu,
+    NativeAvatarMipGpuAllocation gpu_allocation) {
+  if (!session_ || !title_ || !object || (object & 3) ||
+      object > UINT32_MAX - 0x70 ||
+      !cpu.address || (cpu.address & 3) || cpu.bytes < 0x14 ||
+      cpu.bytes > UINT32_MAX - cpu.address ||
+      !gpu_allocation.generation || !gpu_allocation.base ||
+      (gpu_allocation.base & 0xfff) || !gpu_allocation.bytes ||
+      gpu_allocation.bytes > UINT32_MAX - gpu_allocation.base ||
+      next_job_ == UINT64_MAX) {
+    return std::nullopt;
+  }
+  const NativeAvatarMipJobIdentity identity{session_, title_, next_job_, object};
+  if (!jobs_.try_emplace(object, Job{identity, cpu, gpu_allocation, 0, {}, false}).second) {
+    return std::nullopt;
+  }
+  ++next_job_;
+  return identity;
+}
+
+NativeAvatarMipJobLedger::Job* NativeAvatarMipJobLedger::Find(
+    const NativeAvatarMipJobIdentity& owner) {
+  const auto it = jobs_.find(owner.object);
+  return it != jobs_.end() && it->second.owner == owner ? &it->second : nullptr;
+}
+
+bool NativeAvatarMipJobLedger::AdmitBase(
+    const NativeAvatarMipJobIdentity& owner, uint64_t request,
+    NativeAvatarMipRange cpu, NativeAvatarMipRange gpu, uint32_t overlap) {
+  auto* job = Find(owner);
+  if (!job || !request || job->base_request ||
+      overlap != owner.object + 0x34 ||
+      cpu.address != job->cpu.address || cpu.bytes < 0x14 ||
+      cpu.bytes > job->cpu.bytes ||
+      gpu.address != job->gpu.base || !gpu.bytes || gpu.bytes > job->gpu.bytes) {
+    return false;
+  }
+  job->base_request = request;
+  job->base_asset = NativeAvatarMipAssetResult{
+      owner, job->gpu.generation, cpu.address, cpu.bytes, gpu.address, gpu.bytes, overlap};
+  return true;
+}
+
+bool NativeAvatarMipJobLedger::CompleteBase(
+    const NativeAvatarMipJobIdentity& owner, uint64_t request,
+    uint32_t native_status) {
+  auto* job = Find(owner);
+  if (!job || !request || job->base_request != request || !job->base_asset ||
+      job->base_asset->native_status != 0xffffffff) {
+    return false;
+  }
+  if (int32_t(native_status) < 0) {
+    job->base_asset.reset();
+  } else {
+    job->base_asset->native_status = native_status;
+  }
+  return true;
+}
+
+std::optional<NativeAvatarMipBuffers> NativeAvatarMipJobLedger::AdmitMip(
+    const NativeAvatarMipCall& call,
+    const NativeAvatarMipGpuAllocation& current_gpu,
+    std::span<const uint8_t> job_fields) {
+  auto* job = Find(call.owner);
+  if (!job || job->mip_admitted || !job->base_asset ||
+      job->gpu.generation != current_gpu.generation ||
+      job->gpu.base != current_gpu.base || job->gpu.bytes != current_gpu.bytes) {
+    return std::nullopt;
+  }
+  auto buffers = CaptureNativeAvatarMipBuffers(
+      *job->base_asset, call, current_gpu, job_fields);
+  job->mip_admitted = buffers.has_value();
+  return buffers;
+}
+
+std::optional<NativeAvatarMipJobIdentity> NativeAvatarMipJobLedger::Owner(
+    uint32_t object) const {
+  const auto it = jobs_.find(object);
+  return it == jobs_.end() ? std::nullopt : std::optional(it->second.owner);
+}
+
+std::optional<NativeAvatarMipGpuAllocation> NativeAvatarMipJobLedger::Gpu(
+    const NativeAvatarMipJobIdentity& owner) {
+  auto* job = Find(owner);
+  return job ? std::optional(job->gpu) : std::nullopt;
+}
+
+bool NativeAvatarMipJobLedger::Retire(const NativeAvatarMipJobIdentity& owner) {
+  const auto it = jobs_.find(owner.object);
+  if (it == jobs_.end() || it->second.owner != owner) {
+    return false;
+  }
+  jobs_.erase(it);
+  return true;
+}
+
+const NativeAvatarAssetReadProfile* NativeAvatarAssetRead(
+    NativeSystemUiPublicCall call) noexcept {
+  for (const auto& profile : kAssetReads) {
+    if (profile.call == call) return &profile;
+  }
+  return nullptr;
+}
+
+std::optional<NativeAvatarAssetReadBuffers> CaptureNativeAvatarAssetReadBuffers(
+    uint32_t size_address, uint32_t capacity, uint32_t data_address) noexcept {
+  // Native 8196AB10 constructs data+capacity as a DWORD exclusive end.
+  if (!size_address || size_address > UINT32_MAX - 3 ||
+      (capacity && !data_address) || capacity > UINT32_MAX - data_address) {
+    return std::nullopt;
+  }
+  return NativeAvatarAssetReadBuffers{size_address, capacity, data_address};
+}
+
+bool MatchesNativeAvatarAssetReadPacket(
+    std::span<const uint8_t> packet, std::span<const uint8_t, 16> asset_id,
+    uint32_t flags, const NativeAvatarAssetReadBuffers& buffers) noexcept {
+  return packet.size() == 28 &&
+         std::equal(asset_id.begin(), asset_id.end(), packet.begin()) &&
+         xe::load_and_swap<uint32_t>(packet.data() + 16) == flags &&
+         xe::load_and_swap<uint32_t>(packet.data() + 20) == buffers.size_address &&
+         xe::load_and_swap<uint32_t>(packet.data() + 24) == buffers.data_address;
+}
+
+bool MatchesNativeAvatarAssetReadWorkerEdge(NativeAvatarAssetReadEdge edge,
+                                            uint32_t parent_sp,
+                                            uint32_t worker_sp,
+                                            uint32_t worker_lr) noexcept {
+  // Queued F2 worker reserves A0. The inline request Task reserves
+  // 80 (CoreDispatch) + 70 (setup) + 60 (poll) + 70 (JobState).
+  if (edge != NativeAvatarAssetReadEdge::kQueued &&
+      edge != NativeAvatarAssetReadEdge::kInline) return false;
+  const bool queued = edge == NativeAvatarAssetReadEdge::kQueued;
+  const uint32_t stack_bytes = queued ? 0xA0 : 0x1C0;
+  return parent_sp > stack_bytes && !(parent_sp & 15) &&
+         worker_sp == parent_sp - stack_bytes &&
+         worker_lr == (queued ? 0x819651DCu : 0x8196575Cu);
+}
+
 NativeAvatarPlanFamily CheckNativeAvatarPlanFamily(
     const ValidatedGuestRuntimePlan& plan, std::string* error) {
   bool present = false;
@@ -201,6 +414,24 @@ NativeAvatarPlanFamily CheckNativeAvatarPlanFamily(
   if(plan.catalog.contains(std::string(animation->identity)) ||
      plan.contracts.contains(std::string(animation->identity)))
     public_calls.push_back(animation->call);
+  const auto* mips =
+      NativeSystemUiPublicProfile(NativeSystemUiPublicCall::kAvatarGenerateMipMaps);
+  if (plan.catalog.contains(std::string(mips->identity)) ||
+      plan.contracts.contains(std::string(mips->identity))) {
+    public_calls.push_back(mips->call);
+  }
+
+  // An old plan may omit the pair. A partial extension cannot enable either
+  // operation, since they share the same native queue and provider.
+  if (std::any_of(std::begin(kAssetReads), std::end(kAssetReads),
+                  [&](const auto& asset) {
+                    const auto identity = std::string(
+                        NativeSystemUiPublicProfile(asset.call)->identity);
+                    return plan.catalog.contains(identity) ||
+                           plan.contracts.contains(identity);
+                  })) {
+    for (const auto& asset : kAssetReads) public_calls.push_back(asset.call);
+  }
   for (const auto call : public_calls) {
     const auto* p = NativeSystemUiPublicProfile(call);
     const auto f = plan.catalog.find(std::string(p->identity));

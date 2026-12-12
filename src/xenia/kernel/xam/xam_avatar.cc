@@ -48,6 +48,58 @@ dword_result_t XamLaunchAvatarEditor_entry(dword_t user_index, dword_t flags,
 }
 DECLARE_XAM_EXPORT2(XamLaunchAvatarEditor, kAvatars, kImplemented, kSketchy);
 
+dword_result_t XamPngDecode_entry(dword_t input, dword_t input_size,
+                                 dword_t output, dword_t output_size,
+                                 dword_t surface, dword_t surface_target,
+                                 dword_t overlap) {
+  if (surface || surface_target || overlap) {
+    return X_E_NOT_SUPPORTED;
+  }
+  const auto call = NativeSystemUiPublicCall::kPngDecode;
+  const std::array<uint64_t, 7> arguments{
+      input, input_size, output, output_size, 0, 0, 0};
+  if (!NativeSystemUiPublicArgumentsValid(call, arguments)) {
+    return X_E_INVALIDARG;
+  }
+  const auto result = NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
+      kernel_state(), call, arguments);
+  return result.disposition == NativeSystemUiPublicCallResult::Disposition::kReturned
+             ? result.value
+             : X_HRESULT_FROM_WIN32(result.handled() ? result.value
+                                                    : X_ERROR_NOT_READY);
+}
+DECLARE_XAM_EXPORT1(XamPngDecode, kAvatars, kImplemented);
+
+dword_result_t XamPngEncodeEx_entry(dword_t input, dword_t width, dword_t height,
+                                   dword_t stride, dword_t output,
+                                   dword_t count, dword_t flags,
+                                   dword_t overlap) {
+  if (overlap) {
+    return X_E_NOT_SUPPORTED;
+  }
+  const auto call = NativeSystemUiPublicCall::kPngEncodeEx;
+  const std::array<uint64_t, 8> arguments{
+      input, width, height, stride, output, count, flags, 0};
+  if (!NativeSystemUiPublicArgumentsValid(call, arguments)) {
+    return X_E_INVALIDARG;
+  }
+  const auto result = NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
+      kernel_state(), call, arguments);
+  return result.disposition == NativeSystemUiPublicCallResult::Disposition::kReturned
+             ? result.value
+             : X_HRESULT_FROM_WIN32(result.handled() ? result.value
+                                                    : X_ERROR_NOT_READY);
+}
+DECLARE_XAM_EXPORT1(XamPngEncodeEx, kAvatars, kImplemented);
+
+dword_result_t XamPngEncode_entry(dword_t input, dword_t width, dword_t height,
+                                 dword_t stride, dword_t output, dword_t count,
+                                 dword_t overlap) {
+  return XamPngEncodeEx_entry(input, width, height, stride, output, count, 0,
+                            overlap);
+}
+DECLARE_XAM_EXPORT1(XamPngEncode, kAvatars, kImplemented);
+
 // Start/End
 dword_result_t XamAvatarInitialize_entry(
     dword_t coordinate_system,  // 1, 2, 4, etc
@@ -342,30 +394,28 @@ dword_result_t XamAvatarGetInstrumentation_entry(qword_t unk1, lpdword_t unk2) {
 DECLARE_XAM_EXPORT1(XamAvatarGetInstrumentation, kAvatars, kStub);
 
 dword_result_t XamAvatarGetAssetIcon_entry(
-    lpqword_t unk1, dword_t unk2, lpqword_t unk3, lpqword_t unk4,
-    pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  if (overlapped_ptr) {
-    kernel_state()->CompleteOverlappedImmediate(overlapped_ptr,
-                                                X_ERROR_SUCCESS);
-    return X_ERROR_IO_PENDING;
-  }
-
-  return X_STATUS_SUCCESS;
+    lpvoid_t asset_id, dword_t flags, lpdword_t bytes, lpvoid_t data,
+    pointer_t<XAM_OVERLAPPED> overlapped) {
+  const auto native = NativeAvatarService::TryInvokeOnOriginalCaller(
+      kernel_state(), NativeSystemUiPublicCall::kAvatarGetAssetIcon,
+      std::array<uint64_t, 5>{asset_id.guest_address(), flags,
+                              bytes.guest_address(), data.guest_address(),
+                              overlapped.guest_address()});
+  return native.handled() ? native.value : X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamAvatarGetAssetIcon, kAvatars, kStub);
+DECLARE_XAM_EXPORT1(XamAvatarGetAssetIcon, kAvatars, kImplemented);
 
 dword_result_t XamAvatarGetAssetBinary_entry(
-    lpvoid_t asset_metadata, dword_t unk2, dword_t unk3, dword_t unk4,
-    pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  if (overlapped_ptr) {
-    kernel_state()->CompleteOverlappedImmediate(overlapped_ptr,
-                                                X_ERROR_SUCCESS);
-    return X_ERROR_IO_PENDING;
-  }
-
-  return X_STATUS_SUCCESS;
+    lpvoid_t asset_id, dword_t flags, lpdword_t bytes, lpvoid_t data,
+    pointer_t<XAM_OVERLAPPED> overlapped) {
+  const auto native = NativeAvatarService::TryInvokeOnOriginalCaller(
+      kernel_state(), NativeSystemUiPublicCall::kAvatarGetAssetBinary,
+      std::array<uint64_t, 5>{asset_id.guest_address(), flags,
+                              bytes.guest_address(), data.guest_address(),
+                              overlapped.guest_address()});
+  return native.handled() ? native.value : X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamAvatarGetAssetBinary, kAvatars, kStub);
+DECLARE_XAM_EXPORT1(XamAvatarGetAssetBinary, kAvatars, kImplemented);
 
 void XamAvatarGetInstalledAssetPackageDescription_entry(
     pointer_t<X_ASSET_ID> asset_id_ptr,
@@ -408,15 +458,13 @@ DECLARE_XAM_EXPORT2(XamAvatarLoadAnimation, kAvatars, kImplemented, kSketchy);
 dword_result_t XamAvatarGenerateMipMaps_entry(
     lpdword_t avatar_assets_ptr, dword_t flags, dword_t buffer_size,
     lpdword_t mip_map_buffer_ptr, pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  if (overlapped_ptr) {
-    kernel_state()->CompleteOverlappedImmediate(overlapped_ptr,
-                                                X_ERROR_SUCCESS);
-    return X_ERROR_IO_PENDING;
-  }
-
-  return X_STATUS_SUCCESS;
+  const auto native = NativeAvatarService::TryInvokeOnOriginalCaller(
+      kernel_state(), NativeSystemUiPublicCall::kAvatarGenerateMipMaps,
+      std::array<uint64_t, 5>{avatar_assets_ptr.guest_address(), flags, buffer_size,
+                              mip_map_buffer_ptr.guest_address(), overlapped_ptr.guest_address()});
+  return native.handled() ? native.value : X_E_FAIL;
 }
-DECLARE_XAM_EXPORT1(XamAvatarGenerateMipMaps, kAvatars, kStub);
+DECLARE_XAM_EXPORT1(XamAvatarGenerateMipMaps, kAvatars, kImplemented);
 
 // Enum
 dword_result_t XamAvatarBeginEnumAssets_entry(

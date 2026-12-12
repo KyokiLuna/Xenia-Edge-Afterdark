@@ -697,7 +697,8 @@ void Emulator::HostContentImport::Cancel() { state_->Cancel(); }
 
 X_STATUS Emulator::HostContentImport::Prepare(
     const std::filesystem::path& path, ContentInstallEntry& entry,
-    const std::optional<ContentImportTarget>& target) {
+    const std::optional<ContentImportTarget>& target,
+    filesystem::RetainedFileInput retained) {
   State::Worker work(state_, &entry.cancelled_);
   if (!work) {
     return ImportFailure(entry, std::make_error_code(std::errc::operation_canceled));
@@ -727,7 +728,7 @@ X_STATUS Emulator::HostContentImport::Prepare(
   XContentType type = XContentType::kInvalid;
   try {
     job = work.runtime()->content_manager()->PrepareHostImport(
-        path, destination, error);
+        path, destination, error, std::move(retained));
     if (job) {
       const auto& summary = job->summary();
       const auto display = summary.descriptor.display_name();
@@ -915,14 +916,24 @@ bool Emulator::ShutdownOnOwnedWorker(EmulatorLifecycle::Work& work) {
   return lifecycle_->MarkShutdownReturned(work, this);
 }
 void Emulator::PrepareTitleStop(bool close_ui) {
-  title_execution_state_.BeginStopping();
   if (!kernel_state_ ||
       native_stop_phase_returned_kernel_ == kernel_state_.get()) {
+    title_execution_state_.BeginStopping();
     return;
   }
   // Preserve already-captured receipts before a strict native stop can fail
   // or wait. This existing reporter reads cached host observations only.
   kernel::NativeSystemUiService::ReportForEmulatorOnHostExit(this);
+  const auto foreground = title_execution_state_.snapshot();
+  if (foreground.phase == kernel::TitleExecutionState::Phase::kRunning &&
+      OwnsTitleExecution(kernel_state_.get())) {
+    if (const auto transport =
+            kernel::NativeSystemGraphicsTransport::Lookup(kernel_state_.get());
+        transport && !transport->DrainTitleFramesBeforeForegroundStop()) {
+      XELOGW("Native SYSTEM frames did not retire before foreground stop");
+    }
+  }
+  title_execution_state_.BeginStopping();
   kernel::NativeSystemUiService::SealHostUiFallbackForKernelOrFailStop(
       kernel_state_.get());
   if (close_ui) {
@@ -944,8 +955,8 @@ bool Emulator::ShutdownInternal(bool owned_ui_close) {
   if(title_cache_owner_)title_cache_owner_->Retire();
   if(!RetireTitleCaches(false))XELOGW("Cache namespace withdrawal remains pending during Kernel stop");
   XELOGI("Emulator::Shutdown: starting teardown");
-  const uint64_t closing_generation = title_execution_state_.BeginStopping();
   PrepareTitleStop(owned_ui_close || relaunching_);
+  const uint64_t closing_generation = title_execution_state_.BeginStopping();
   if (owned_ui_close && kernel_state_) {
     // The native path already performs this join. Also close the ordinary
     // scheduler cohort before final provider destruction; this is idempotent.
@@ -1069,6 +1080,22 @@ X_STATUS Emulator::Setup(
         graphics_system_factory,
     std::function<std::vector<std::unique_ptr<hid::InputDriver>>(ui::Window*)>
         input_driver_factory) {
+  return SetupInternal(display_window, imgui_drawer, require_cpu_backend,
+                       std::move(audio_system_factory),
+                       std::move(graphics_system_factory),
+                       std::move(input_driver_factory), nullptr);
+}
+
+X_STATUS Emulator::SetupInternal(
+    ui::Window* display_window, ui::ImGuiDrawer* imgui_drawer,
+    bool require_cpu_backend,
+    std::function<std::unique_ptr<apu::AudioSystem>(cpu::Processor*)>
+        audio_system_factory,
+    std::function<std::unique_ptr<gpu::GraphicsSystem>()>
+        graphics_system_factory,
+    std::function<std::vector<std::unique_ptr<hid::InputDriver>>(ui::Window*)>
+        input_driver_factory,
+    const kernel::xam::ProfileRelaunchRoster* relaunch_roster) {
   std::lock_guard<std::recursive_mutex> runtime_boundary(launch_mutex_);
   if (host_runtime_captures_ || HostContentImportPending()) {
     return X_STATUS_UNSUCCESSFUL;
@@ -1310,7 +1337,8 @@ X_STATUS Emulator::Setup(
     return X_STATUS_UNSUCCESSFUL;
   }
 #endif
-  kernel_state_->xam_state()->profile_manager()->InitializeProfiles();
+  kernel_state_->xam_state()->profile_manager()->InitializeProfiles(
+      relaunch_roster);
   if (installed_system_source_) {
     const auto image = installed_system_source_->snapshot();
     const auto catalog =
@@ -1753,23 +1781,38 @@ X_STATUS Emulator::LaunchPath(const std::filesystem::path& path,
   }
 }
 
-void Emulator::SetDeploymentType(XDeploymentType detected_type) {
+void Emulator::SetDeploymentType(XDeploymentType detected_type,
+                                 std::string_view media_override) {
   XDeploymentType type = detected_type;
-  if (cvars::media_type == "hdd") {
+  if (media_override == "hdd") {
     // kDownload is already an HDD device, and says more about the title.
     if (detected_type != XDeploymentType::kDownload) {
       type = XDeploymentType::kInstalledToHDD;
     }
-  } else if (cvars::media_type == "odd") {
+  } else if (media_override == "odd") {
     type = XDeploymentType::kOpticalDisc;
-  } else if (cvars::media_type != "auto") {
-    XELOGW("Unknown media_type '{}', using auto", cvars::media_type);
+  } else if (media_override != "auto") {
+    XELOGW("Unknown media_type '{}', using auto", media_override);
   }
 
   if (type != detected_type) {
-    XELOGI("Deployment type overridden to {}", cvars::media_type);
+    XELOGI("Deployment type overridden to {}", media_override);
   }
   kernel_state_->deployment_type_ = type;
+}
+
+std::optional<uint32_t> Emulator::TitleContentLicenseMask(
+    const kernel::KernelState* owner, uint64_t generation) const {
+  if (!owner || title_execution_owner_.load(std::memory_order_acquire) != owner) {
+    return {};
+  }
+  return title_execution_state_.ContentLicenseMask(generation);
+}
+
+bool Emulator::UpdateTitleContentLicenseConfiguration(
+    const kernel::KernelState* owner, uint64_t generation, uint32_t mask) {
+  return owner && title_execution_owner_.load(std::memory_order_acquire) == owner &&
+         title_execution_state_.UpdateContentLicenseConfiguration(generation, mask);
 }
 
 X_STATUS Emulator::LaunchXexFile(const std::filesystem::path& path) {
@@ -1800,27 +1843,26 @@ X_STATUS Emulator::LaunchXexFile(const std::filesystem::path& path) {
            fmt::format("{}\\$flash_xam.xex", kDefaultGameSymbolicLink)))) {
     file_system_->RegisterSymbolicLink("\\SystemRoot", package_root);
   }
-  X_STATUS result = CompleteLaunch(path, fs_path);
+  return CompleteLaunch(path, fs_path, XDeploymentType::kInstalledToHDD);
+}
 
-  if (XFAILED(result)) {
-    return result;
-  }
-
-  SetDeploymentType(XDeploymentType::kInstalledToHDD);
-  return result;
+static bool CanRetryDefaultLaunchModule() {
+  return !cvars::launch_module.empty() &&
+         !std::string_view(cvars::launch_module).starts_with(kCatalogLaunchModuleRoot);
 }
 
 X_STATUS Emulator::LaunchDiscImage(const std::filesystem::path& path) {
   if (setup_purpose_ != SetupPurpose::kGuestExecution) {
     return X_STATUS_INVALID_PARAMETER;
   }
+  const auto original_mount = kernel_state_->title_mount_path_;
   std::string module_path = FindLaunchModule();
-  X_STATUS result = CompleteLaunch(path, module_path);
+  const auto result =
+      CompleteLaunch(path, module_path, XDeploymentType::kOpticalDisc);
 
-  if (result == X_STATUS_NOT_FOUND && !cvars::launch_module.empty()) {
-    return LaunchDefaultModule(path);
+  if (result == X_STATUS_NOT_FOUND && CanRetryDefaultLaunchModule()) {
+    return LaunchDefaultModule(path, XDeploymentType::kOpticalDisc, original_mount);
   }
-  SetDeploymentType(XDeploymentType::kOpticalDisc);
   return result;
 }
 
@@ -2038,15 +2080,16 @@ X_STATUS Emulator::LaunchDiscArchive(const std::filesystem::path& path) {
   if (setup_purpose_ != SetupPurpose::kGuestExecution) {
     return X_STATUS_INVALID_PARAMETER;
   }
+  const auto original_mount = kernel_state_->title_mount_path_;
   std::string module_path = FindLaunchModule();
   XELOGI("LaunchDiscArchive: FindLaunchModule returned '{}'", module_path);
-  X_STATUS result = CompleteLaunch(path, module_path);
+  const auto result =
+      CompleteLaunch(path, module_path, XDeploymentType::kOpticalDisc);
   XELOGI("LaunchDiscArchive: CompleteLaunch returned {:08X}", result);
 
-  if (result == X_STATUS_NOT_FOUND && !cvars::launch_module.empty()) {
-    return LaunchDefaultModule(path);
+  if (result == X_STATUS_NOT_FOUND && CanRetryDefaultLaunchModule()) {
+    return LaunchDefaultModule(path, XDeploymentType::kOpticalDisc, original_mount);
   }
-  SetDeploymentType(XDeploymentType::kOpticalDisc);
   return result;
 }
 
@@ -2054,23 +2097,27 @@ X_STATUS Emulator::LaunchStfsContainer(const std::filesystem::path& path) {
   if (setup_purpose_ != SetupPurpose::kGuestExecution) {
     return X_STATUS_INVALID_PARAMETER;
   }
-  std::string module_path = FindLaunchModule();
-  X_STATUS result = CompleteLaunch(path, module_path);
-
-  if (result == X_STATUS_NOT_FOUND && !cvars::launch_module.empty()) {
-    return LaunchDefaultModule(path);
+  const auto mounted =
+      file_system_->AcquirePathDevice(kernel_state_->title_mount_path_);
+  const auto* container =
+      dynamic_cast<const vfs::XContentContainerDevice*>(mounted.get());
+  if (!container) {
+    return X_STATUS_NO_SUCH_FILE;
   }
-
-  auto* container = dynamic_cast<vfs::XContentContainerDevice*>(
-      file_system_->GetDevice("\\Device\\Package_0"));
-  const uint32_t content_type = container ? container->content_type() : 0;
+  const auto content_type = container->content_type();
   // A disc rip installed to the HDD still runs as a disc title.
   const bool is_disc_content =
       content_type == static_cast<uint32_t>(XContentType::kInstalledGame);
-  SetDeploymentType(is_disc_content ? XDeploymentType::kOpticalDisc
-                                    : XDeploymentType::kDownload);
+  const auto detected_type =
+      is_disc_content ? XDeploymentType::kOpticalDisc : XDeploymentType::kDownload;
   XELOGI("LaunchStfsContainer: content type {:08X}, running as {}",
          content_type, is_disc_content ? "optical disc" : "download");
+  std::string module_path = FindLaunchModule();
+  const auto result = CompleteLaunch(path, module_path, detected_type, mounted);
+  if (result == X_STATUS_NOT_FOUND && CanRetryDefaultLaunchModule()) {
+    return LaunchDefaultModule(path, detected_type,
+                               std::string(mounted->mount_path()), mounted);
+  }
   return result;
 }
 
@@ -2106,21 +2153,28 @@ X_STATUS Emulator::LaunchDiscPackage(const std::filesystem::path& path,
   return LaunchStfsContainer(path);
 }
 
-X_STATUS Emulator::LaunchDefaultModule(const std::filesystem::path& path) {
+X_STATUS Emulator::LaunchDefaultModule(const std::filesystem::path& path,
+                                       XDeploymentType detected_type,
+                                       const std::string& original_mount,
+                                       const std::shared_ptr<vfs::Device>& package) {
   if (setup_purpose_ != SetupPurpose::kGuestExecution) {
     return X_STATUS_INVALID_PARAMETER;
   }
-  cvars::launch_module = "";
-  std::string module_path = FindLaunchModule();
-  X_STATUS result = CompleteLaunch(path, module_path);
-
-  if (XSUCCEEDED(result)) {
-    // No media info on this path, so assume a disc unless it's a system title.
-    SetDeploymentType(kernel::IsSystemTitle(kernel_state_->title_id())
-                          ? XDeploymentType::kInstalledToHDD
-                          : XDeploymentType::kOpticalDisc);
+  const auto mounted = file_system_->AcquirePathDevice(original_mount);
+  if (!mounted || mounted->mount_path() != original_mount ||
+      (package && mounted != package)) {
+    return X_STATUS_NO_SUCH_FILE;
   }
-  return result;
+  // A missing named executable may already have remapped GAME: to its
+  // subdirectory. Restore the original selected Device before default launch.
+  kernel_state_->title_mount_path_ = original_mount;
+  for (const auto link : {kDefaultPartitionSymbolicLink, kDefaultGameSymbolicLink}) {
+    file_system_->UnregisterSymbolicLink(link);
+    file_system_->RegisterSymbolicLink(link, original_mount);
+  }
+  cvars::launch_module = "";
+  const auto module_path = fmt::format("{}\\default.xex", kDefaultGameSymbolicLink);
+  return CompleteLaunch(path, module_path, detected_type, package);
 }
 
 // Title folders from before profiles, which content/<xuid> replaces. Dashboard
@@ -2576,12 +2630,14 @@ void Emulator::RelaunchTitle(const std::string& host_path,
     }
   };
 
+  const auto relaunch_roster =
+      kernel_state_->xam_state()->profile_manager()->CaptureRelaunchRoster();
   Shutdown();
   // After Shutdown() closes the title, which reads the game while it's open.
   if (!keep_xbox_game) {
     EjectXboxGame();
   }
-  SetupAgain();
+  SetupAgain(relaunch_roster);
   if (const X_STATUS result = SetupSubsystems(); XFAILED(result)) {
     XELOGE("RelaunchTitle: setting up subsystems failed: {:08X}", result);
     fail();
@@ -2682,10 +2738,12 @@ void Emulator::ResetTitle() {
     }
   }
 
+  const auto relaunch_roster =
+      kernel_state_->xam_state()->profile_manager()->CaptureRelaunchRoster();
   Shutdown();
   // Nothing is left in the drive for the next launch.
   EjectXboxGame();
-  SetupAgain();
+  SetupAgain(relaunch_roster);
 
   relaunching_ = false;
   XELOGI("ResetTitle: complete");
@@ -3176,22 +3234,28 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     return true;
   }
 
-  // Check to see if the exception occurred in guest code.
-  auto code_cache = processor()->backend()->code_cache();
-  auto code_base = code_cache->execute_base_address();
-  auto code_end = code_base + code_cache->total_size();
+  auto* active_processor = processor();
+  if (!active_processor) {
+    return false;
+  }
 
-  if (!processor()->is_debugger_attached() && debugging::IsDebuggerAttached()) {
+  if (!active_processor->is_debugger_attached() &&
+      debugging::IsDebuggerAttached()) {
     // If Xenia's debugger isn't attached but another one is, pass it to that
     // debugger.
     return false;
-  } else if (processor()->is_debugger_attached()) {
+  } else if (active_processor->is_debugger_attached()) {
     // Let the debugger handle this exception. It may decide to continue past
     // it (if it was a stepping breakpoint, etc).
-    return processor()->OnUnhandledException(ex);
+    return active_processor->OnUnhandledException(ex);
   }
 
-  if (!(ex->pc() >= code_base && ex->pc() < code_end)) {
+  // NullBackend has no JIT address range. Handle it as a host-side fault.
+  auto* backend = active_processor->backend();
+  auto* code_cache = backend ? backend->code_cache() : nullptr;
+  const auto code_base = code_cache ? code_cache->execute_base_address() : 0;
+  if (!code_cache || ex->pc() < code_base ||
+      ex->pc() - code_base >= code_cache->total_size()) {
     // Not in JIT'd guest code. In host-thread mode let the OS default handler
     // deal with it. In fiber mode the faulting thread is the shared dispatch
     // loop, so if a fiber is current halt just that fiber to keep the
@@ -3442,6 +3506,21 @@ std::string Emulator::RemountAndResolveLaunchPath(
 std::string Emulator::FindLaunchModule() {
   std::string path(fmt::format("{}\\", kDefaultGameSymbolicLink));
 
+  const std::string_view requested = cvars::launch_module;
+  if (requested.starts_with(kCatalogLaunchModuleRoot)) {
+    const auto relative = requested.substr(kCatalogLaunchModuleRoot.size());
+    const auto normalized = CatalogLaunchModule(relative);
+    if (!normalized || *normalized != requested) {
+      return {};
+    }
+    if (relative.find('\\') != std::string_view::npos) {
+      std::string path(relative);
+      std::ranges::replace(path, '\\', '/');
+      return RemountAndResolveLaunchPath(path);
+    }
+    return *normalized;
+  }
+
   auto xam = kernel_state()->GetKernelModule<kernel::xam::XamModule>("xam.xex");
 
   if (!xam->loader_data().launch_path.empty()) {
@@ -3482,7 +3561,9 @@ static std::string format_version(xex2_version version) {
 }
 
 X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
-                                  const std::string_view module_path) {
+                                  std::string_view module_path,
+                                  XDeploymentType detected_type,
+                                  const std::shared_ptr<vfs::Device>& package) {
   if (setup_purpose_ != SetupPurpose::kGuestExecution) {
     return X_STATUS_INVALID_PARAMETER;
   }
@@ -3513,7 +3594,9 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
               XELOGW("Failed launch cache namespace withdrawal remains pending");
           }catch(...){XELOGE("Failed launch cache withdrawal retained after exception");}
         }
-        state.CancelPreparing(generation);
+        if (state.CancelPreparing(generation)) {
+          emulator.kernel_state_->deployment_type_ = XDeploymentType::kOther;
+        }
       }
     }
   } failed_preparation{*this, title_execution_state_, generation, accepted};
@@ -3521,8 +3604,8 @@ X_STATUS Emulator::CompleteLaunch(const std::filesystem::path& path,
   // The window icon and on_launch listeners need the UI thread.
   X_STATUS result = X_STATUS_UNSUCCESSFUL;
   display_window_->app_context().CallInUIThreadSynchronous(
-      [this, &path, &module_path, &result]() {
-        result = PrepareLaunch(path, module_path);
+      [this, &path, module_path, detected_type, &package, &result]() {
+        result = PrepareLaunch(path, module_path, detected_type, package.get());
       });
   if (XFAILED(result)) {
     return result;
@@ -4079,9 +4162,11 @@ bool Emulator::PlayBootAnimation() {
   return true;
 }
 
-void Emulator::SetupAgain() {
+void Emulator::SetupAgain(
+    const kernel::xam::ProfileRelaunchRoster& relaunch_roster) {
   const X_STATUS result =
-      Setup(nullptr, nullptr, require_cpu_backend_, nullptr, nullptr, nullptr);
+      SetupInternal(nullptr, nullptr, require_cpu_backend_, nullptr, nullptr,
+                    nullptr, &relaunch_roster);
   if (XFAILED(result)) {
     xe::FatalError(
         fmt::format("Failed to set the emulator up again: {:08X}", result));
@@ -4097,7 +4182,9 @@ void Emulator::ResetTitleState() {
 }
 
 X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
-                                 const std::string_view module_path) {
+                                 std::string_view module_path,
+                                 XDeploymentType detected_type,
+                                 const vfs::Device* package) {
   if(!RetireTitleCaches(true))return vfs::HostStorageError(
       std::make_error_code(std::errc::device_or_resource_busy));
   // Per-title config has been applied by now and no guest code has been
@@ -4167,6 +4254,19 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
            xe::strip_pii(xe::path_to_utf8(path)));
     return X_STATUS_NOT_SUPPORTED;
   }
+
+  // Capture license authority only from the Device that supplied this
+  // executable. An update can change title data, not the selected base mount.
+  const uint32_t base_title_id = module->title_id();
+  const auto* launch_package =
+      dynamic_cast<const vfs::XContentContainerDevice*>(package);
+  const auto* launch_entry =
+      launch_package ? file_system_->ResolvePath(module_path) : nullptr;
+  const uint32_t package_mask =
+      launch_package && launch_entry && launch_entry->device() == launch_package &&
+              base_title_id && base_title_id == launch_package->title_id()
+          ? launch_package->unrestricted_license_mask()
+          : 0;
 
   X_RESULT result = kernel_state_->ApplyTitleUpdate(module);
   if (XFAILED(result)) {
@@ -4423,6 +4523,14 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
         [this]() { on_shader_storage_initialization(false); });
   }
 
+  const uint32_t license_config_title =
+      base_title_id == kXeFuTitleId ? game_config_title_id() : base_title_id;
+  const auto content_config =
+      config::ResolveTitleContentConfig(license_config_title);
+  SetDeploymentType(detected_type, content_config.media_type);
+  const kernel::TitleExecutionState::Content content{
+      kernel_state_->deployment_type_, package_mask, content_config.license_mask};
+
   auto main_thread = kernel_state_->LaunchModule(module);
   if (!main_thread) {
     ResetTitleState();
@@ -4432,7 +4540,8 @@ X_STATUS Emulator::PrepareLaunch(const std::filesystem::path& path,
   const uint64_t generation = title_execution_state_.snapshot().generation;
   if (!title_execution_state_.SetPreparedIdentity(generation, title_id_.value(),
                                                   module->hmodule_ptr(),
-                                                  main_thread_->thread_id())) {
+                                                  main_thread_->thread_id(),
+                                                  content)) {
     ResetTitleState();
     return X_STATUS_UNSUCCESSFUL;
   }

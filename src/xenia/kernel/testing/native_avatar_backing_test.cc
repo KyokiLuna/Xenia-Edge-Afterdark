@@ -23,6 +23,14 @@ class NativeAvatarServiceTestAccess {
       Memory& memory, std::span<const NativeAvatarBackingRange> ranges) {
     return memory.BorrowNativeAvatarBacking(ranges);
   }
+  static auto Observe(Memory& memory, uint32_t address) {
+    return memory.ObserveNativeAvatarPhysicalAllocation(address);
+  }
+  static auto Borrow(Memory& memory, std::span<const NativeAvatarBackingRange> ranges,
+                     const NativeAvatarPhysicalAllocation& witness) {
+    return memory.BorrowNativeAvatarBacking(ranges, &witness);
+  }
+
 };
 namespace {
 constexpr uint32_t kRW = kMemoryProtectRead | kMemoryProtectWrite;
@@ -89,6 +97,60 @@ TEST_CASE("Avatar backing borrow does not retag title physical memory and covers
   borrowed.reset();
   CHECK(alias->Release(at));
 }
+TEST_CASE("Avatar physical observation distinguishes release and same-address reuse",
+          "[kernel][native_avatar][native_avatar_mip_witness][memory]") {
+  Memory memory;
+  REQUIRE(memory.Initialize());
+  auto* alias = static_cast<PhysicalHeap*>(memory.LookupHeap(0xE1000000));
+  uint32_t at = 0;
+  constexpr uint32_t committed = kMemoryAllocationReserve | kMemoryAllocationCommit;
+  REQUIRE(alias->AllocRange(0xE1000000, 0xE1400000, 0x3000, 0x1000,
+                           committed, kRW, true, &at));
+  const auto witness = NativeAvatarServiceTestAccess::Observe(memory, at);
+  REQUIRE(witness);
+  CHECK(witness->current());
+  CHECK(witness->base() == at);
+  CHECK(witness->bytes() == 0x3000);
+  CHECK_FALSE(NativeAvatarServiceTestAccess::Observe(memory, at + 0x1000));
+  const std::array ranges{NativeAvatarBackingRange{at, 0x1000, false},
+                          NativeAvatarBackingRange{at + 0x2000, 0x1000, true}};
+  auto borrowed = NativeAvatarServiceTestAccess::Borrow(memory, ranges, *witness);
+  REQUIRE(borrowed);
+  CHECK_FALSE(alias->Release(at));
+  borrowed.reset();
+
+  REQUIRE(alias->Release(at));
+  CHECK_FALSE(witness->current());
+  REQUIRE(alias->AllocFixed(at, 0x3000, 0x1000, committed, kRW));
+  CHECK_FALSE(NativeAvatarServiceTestAccess::Borrow(memory, ranges, *witness));
+  const auto replacement = NativeAvatarServiceTestAccess::Observe(memory, at);
+  REQUIRE(replacement);
+  CHECK(replacement->generation() != witness->generation());
+  CHECK(NativeAvatarServiceTestAccess::Borrow(memory, ranges, *replacement));
+
+  // Decommit the canonical parent, without releasing via the observed alias.
+  REQUIRE(memory.GetPhysicalHeap()->Decommit(memory.GetPhysicalAddress(at), 0x1000));
+  CHECK_FALSE(replacement->current());
+  CHECK_FALSE(NativeAvatarServiceTestAccess::Borrow(memory, ranges, *replacement));
+}
+
+TEST_CASE("Avatar physical observation expires at Memory destruction",
+          "[kernel][native_avatar][native_avatar_mip_witness][memory]") {
+  std::shared_ptr<const NativeAvatarPhysicalAllocation> witness;
+  {
+    Memory memory;
+    REQUIRE(memory.Initialize());
+    auto* alias = static_cast<PhysicalHeap*>(memory.LookupHeap(0xE1000000));
+    uint32_t at = 0;
+    REQUIRE(alias->AllocRange(0xE1000000, 0xE1400000, 0x1000, 0x1000,
+        kMemoryAllocationReserve | kMemoryAllocationCommit, kRW, true, &at));
+    witness = NativeAvatarServiceTestAccess::Observe(memory, at);
+    REQUIRE(witness);
+    CHECK(witness->current());
+  }
+  CHECK_FALSE(witness->current());
+}
+
 TEST_CASE("Avatar borrow refuses invalid, inaccessible and cross-parent ranges",
           "[kernel][native_avatar][memory]") {
   Memory memory;

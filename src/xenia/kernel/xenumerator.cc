@@ -9,6 +9,9 @@
 
 #include "xenia/kernel/xenumerator.h"
 
+#include <unordered_map>
+
+#include "xenia/config.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/vfs/devices/stfs_xbox.h"
 
@@ -302,7 +305,8 @@ uint32_t ContentEnumerator::WriteItems(uint8_t* buffer_data,
 
 // Reads the package's header, so only for items being written.
 static xam::XCONTENT_DATA_INTERNAL InternalContentData(
-    KernelState* kernel_state, const xam::XCONTENT_AGGREGATE_DATA& data) {
+    KernelState* kernel_state, const xam::XCONTENT_AGGREGATE_DATA& data,
+    std::unordered_map<uint32_t, uint32_t>& configured_masks) {
   xam::XCONTENT_DATA_INTERNAL item = {};
   item.device_id = data.device_id;
   item.content_type = data.content_type;
@@ -313,8 +317,10 @@ static xam::XCONTENT_DATA_INTERNAL InternalContentData(
   item.title_id = data.title_id;
 
   std::vector<uint8_t> metadata;
-  if (!kernel_state->content_manager()->GetContentMetadata(data.xuid, data,
-                                                           &metadata) &&
+  xam::ContentManager::MetadataLicense license;
+  if (!kernel_state->content_manager()->GetContentMetadata(
+          data.xuid, data, &metadata, /*include_catalog_artwork=*/false,
+          &license) &&
       metadata.size() == sizeof(vfs::XContentMetadata)) {
     const auto* header =
         reinterpret_cast<const vfs::XContentMetadata*>(metadata.data());
@@ -322,13 +328,16 @@ static xam::XCONTENT_DATA_INTERNAL InternalContentData(
     item.content_size = header->content_size;
     xe::string_util::copy_and_swap_truncating(
         item.title_name, header->title_name(), xe::countof(item.title_name));
-  }
-  if (const auto variant =
-          kernel_state->content_manager()->LibraryContentVariant(data.xuid,
-                                                                 data)) {
-    item.license_mask = variant->presentation.effective_license_mask;
-    if (variant->native_category) {
-      item.category = *variant->native_category;
+    if (license.catalog_effective) {
+      item.license_mask = *license.catalog_effective;
+    } else if (license.installed_unrestricted) {
+      const uint32_t title_id = item.title_id;
+      auto [configured, inserted] = configured_masks.try_emplace(title_id, 0);
+      if (inserted) {
+        configured->second = static_cast<uint32_t>(
+            config::ResolveInt32GameConfig(title_id, "license_mask").value_or(0));
+      }
+      item.license_mask = *license.installed_unrestricted | configured->second;
     }
   }
   return item;
@@ -347,6 +356,7 @@ uint32_t ContentAggregateEnumerator::WriteItems(uint8_t* buffer_data,
   assert_false(buffer_size < item_size());
   const size_t available_count =
       std::min(items_per_enumerate(), buffer_size / item_size());
+  std::unordered_map<uint32_t, uint32_t> configured_masks;
   size_t count = 0;
   for (; current_item_ < items_.size() && count < available_count;
        ++current_item_) {
@@ -355,7 +365,7 @@ uint32_t ContentAggregateEnumerator::WriteItems(uint8_t* buffer_data,
       continue;
     }
     const xam::XCONTENT_DATA_INTERNAL data =
-        InternalContentData(kernel_state(), item.data);
+        InternalContentData(kernel_state(), item.data, configured_masks);
     std::memcpy(buffer_data + count * item_size(), &data, item_size());
     ++count;
   }

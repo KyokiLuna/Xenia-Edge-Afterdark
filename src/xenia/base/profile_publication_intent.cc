@@ -1,5 +1,6 @@
 /** Xenia : Xbox 360 Emulator Research Project; BSD license, see LICENSE. */
 #include "xenia/base/profile_publication_intent.h"
+#include "xenia/base/mutex.h"
 #include <algorithm>
 #include <cstdio>
 #include <map>
@@ -69,6 +70,7 @@ bool BindingOwnedBy(const GpdIntentBinding& binding,
              GpdManagedSourceIdentity{identity.uuid(), identity.content_epoch(),
                                       identity.directory_file_id()};
 }
+// Durable namespace identity survives changes to the live source generation.
 bool SameBinding(const GpdIntentBinding& a, const GpdIntentBinding& b) {
   return a.source_id == b.source_id && a.device_id == b.device_id &&
          a.xuid == b.xuid && a.profile_relative == b.profile_relative &&
@@ -185,6 +187,9 @@ struct ProfilePublicationIntentRecord {
 };
 namespace {
 constexpr std::string_view kArtifactMagic = "XPGDI04\n", kArtifactDoneMagic = "XPGDD04\n";
+constexpr std::string_view kHeaderArtifactMagic = "XPGDI05\n", kHeaderArtifactDoneMagic = "XPGDD05\n";
+constexpr std::string_view kCanonicalArtifactMagic = "XPGDI06\n", kCanonicalArtifactDoneMagic = "XPGDD06\n";
+constexpr std::string_view kCacheArtifactMagic = "XPGDI07\n", kCacheArtifactDoneMagic = "XPGDD07\n";
 constexpr uint64_t kMaximumArtifactPayload = 256ull << 20;
 std::string Fold(std::string value) {
   for (auto& c : value) { if (c >= 'A' && c <= 'Z') { c += 'a' - 'A'; } }
@@ -219,22 +224,61 @@ bool ArtifactLeafMatches(ProfileArtifactKind kind, uint32_t title,
   return !expected.empty() && !actual.has_parent_path() &&
       Fold(actual.generic_string()) == Fold(expected.generic_string());
 }
+bool HeaderTargetMatches(const GpdIntentBinding& binding,
+                         const std::filesystem::path& target) {
+  if (!CanonicalBinding(binding)) return false;
+  content_mutation_wire::Record slot;
+  slot.kind = content_mutation_wire::Kind::kHeader;
+  slot.package = binding.profile_relative;
+  slot.target = target;
+  // Existing CM grammar independently derives Headers/type/package.header
+  // from the exact canonical profile package. Text alone grants no source.
+  return !target.empty() && content_mutation_wire::Target(slot) == target;
+}
+bool ArtifactTargetMatches(ProfileArtifactKind kind, uint32_t title,
+    const std::filesystem::path& target, uint32_t version,
+    const GpdIntentBinding& binding) {
+  return kind == ProfileArtifactKind::kPackageHeader
+      ? version >= 5 && !title && HeaderTargetMatches(binding, target)
+      : ArtifactLeafMatches(kind, title, target);
+}
+bool CacheAssetMatches(const std::filesystem::path& path,
+                       const std::filesystem::path& directory) {
+  if (path.parent_path() != directory) return false;
+  const auto key = Fold(path.filename().generic_string());
+  return key.size() == 32 && std::ranges::all_of(key, [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+  });
+}
 uint64_t ArtifactMaximum(ProfileArtifactKind kind) {
-  return kind == ProfileArtifactKind::kThumbnail
+  return kind == ProfileArtifactKind::kThumbnail || kind == ProfileArtifactKind::kPackageHeader
       ? content_mutation_wire::kMaximumMetadataBytes : ProfileGpdSnapshotStore::kMaximumBytes;
 }
 std::error_code ArtifactBytes(ProfileArtifactKind kind, std::span<const uint8_t> bytes) {
   if (bytes.size() > ArtifactMaximum(kind)) { return std::make_error_code(std::errc::file_too_large); }
+  // Format-neutral storage never fabricates signing/parse success. Actual
+  // CM/native producer validates complete signed metadata before submission.
+  if (kind == ProfileArtifactKind::kPackageHeader && bytes.size() < 0x971A) return Bad();
   return kind == ProfileArtifactKind::kGpd ? ValidateProfileGpdSnapshot(bytes) : std::error_code{};
 }
 bool HasMagic(std::span<const uint8_t> bytes, std::string_view magic) {
   return bytes.size() >= magic.size() && Equal(bytes.first(magic.size()),
       {reinterpret_cast<const uint8_t*>(magic.data()), magic.size()});
 }
+uint32_t ArtifactVersion(std::span<const uint8_t> bytes) {
+  if (HasMagic(bytes, kCacheArtifactMagic)) return 7;
+  if (HasMagic(bytes, kCanonicalArtifactMagic)) return 6;
+  if (HasMagic(bytes, kHeaderArtifactMagic)) return 5;
+  return HasMagic(bytes, kArtifactMagic) ? 4 : 0;
+}
 struct ArtifactRecord {
+  uint32_t version = 4;
   std::array<uint8_t, 16> id{};
   GpdIntentBinding binding;
   HostStorageRootIdentity root;
+  std::filesystem::path cache_directory;
+  uint64_t cache_file = 0;
+  bool create_cache = false;
   struct File {
     ProfileArtifactKind kind = ProfileArtifactKind::kGpd;
     ProfileArtifactAction action = ProfileArtifactAction::kObserve;
@@ -247,13 +291,77 @@ struct ArtifactRecord {
   std::vector<File> files;
   Digest journal_hash{};
 };
+
+class CanonicalRecoveryMembers final : public ContentPackageStreamSource {
+ public:
+  CanonicalRecoveryMembers(HostStorageContentSnapshot& observed,
+                           const ArtifactRecord& record) : observed_(observed) {
+    const auto existing = observed_.members();
+    std::map<std::filesystem::path, Payload> tree;
+    for (size_t i = 0; i < existing.size(); ++i) {
+      tree.emplace(existing[i].relative, Payload{i, {}});
+    }
+    if (record.create_cache) tree.try_emplace(record.cache_directory, Payload{{}, {}, true});
+    for (const auto& file : record.files) {
+      if (file.kind == ProfileArtifactKind::kPackageHeader ||
+          file.action == ProfileArtifactAction::kObserve) continue;
+      if (file.action == ProfileArtifactAction::kDelete) {
+        tree.erase(file.leaf);
+      } else {
+        tree.insert_or_assign(file.leaf, Payload{{}, file.intended});
+      }
+    }
+    members_.reserve(tree.size());
+    payloads_.reserve(tree.size());
+    for (const auto& [path, payload] : tree) {
+      if (payload.observed_index) {
+        members_.push_back(existing[*payload.observed_index]);
+      } else {
+        members_.push_back({path, payload.bytes.size(), payload.directory});
+      }
+      payloads_.push_back(payload);
+    }
+  }
+
+  std::span<const ContentPackageStreamMember> members() const override { return members_; }
+  FileIoResult Read(size_t index, uint64_t offset, std::span<uint8_t> output) override {
+    if (index >= payloads_.size() || members_[index].directory || offset > members_[index].size) {
+      return {std::make_error_code(std::errc::invalid_argument), 0};
+    }
+    const auto& payload = payloads_[index];
+    if (payload.observed_index) return observed_.Read(*payload.observed_index, offset, output);
+    const auto available = payload.bytes.subspan(size_t(offset));
+    const auto count = std::min(available.size(), output.size());
+    std::copy_n(available.begin(), count, output.begin());
+    return {{}, count};
+  }
+  std::error_code CheckCurrent() const override { return observed_.CheckCurrent(); }
+
+ private:
+  struct Payload {
+    std::optional<size_t> observed_index;
+    std::span<const uint8_t> bytes;
+    bool directory = false;
+  };
+  HostStorageContentSnapshot& observed_;
+  std::vector<ContentPackageStreamMember> members_;
+  std::vector<Payload> payloads_;
+};
 std::vector<uint8_t> EncodeArtifact(const ArtifactRecord& r, std::error_code& error) {
-  Writer w; w.Raw({reinterpret_cast<const uint8_t*>(kArtifactMagic.data()), 8}); w.Raw(r.id);
+  const auto magic = r.version == 7 ? kCacheArtifactMagic :
+                     r.version == 6 ? kCanonicalArtifactMagic :
+                     r.version == 5 ? kHeaderArtifactMagic : kArtifactMagic;
+  Writer w; w.Raw({reinterpret_cast<const uint8_t*>(magic.data()), 8}); w.Raw(r.id);
   w.Text(r.binding.source_id); w.U64(r.binding.device_id); w.U64(r.binding.xuid);
   w.U64(r.binding.source_generation); w.Text(r.binding.profile_relative.generic_string());
   w.Raw(r.binding.managed_source.uuid); w.U64(r.binding.managed_source.content_epoch);
   w.U64(r.binding.managed_source.directory); w.U64(r.files.size());
   w.U64(r.root.filesystem); w.U64(r.root.directory); w.U64(r.root.mount);
+  if (r.version == 7) {
+    w.Text(r.cache_directory.generic_string());
+    w.U64(r.cache_file);
+    w.U64(r.create_cache ? 1 : 0);
+  }
   for (const auto& f : r.files) {
     w.U64(uint64_t(f.kind)); w.U64(uint64_t(f.action)); w.U64(f.title);
     w.Text(f.leaf.generic_string()); w.U64(f.before_exists ? 1 : 0);
@@ -271,13 +379,17 @@ std::vector<uint8_t> ReadArtifactBlob(Reader& in, uint64_t maximum) {
 }
 std::unique_ptr<ArtifactRecord> DecodeArtifact(std::span<const uint8_t> bytes,
     const std::filesystem::path& journal, std::error_code& error) {
-  if (bytes.size() < 56 || bytes.size() > kMaximumJournal || !HasMagic(bytes, kArtifactMagic)) {
+  const auto version = ArtifactVersion(bytes);
+  const bool header_format = version >= 5;
+  const bool cache_format = version == 7;
+  if (bytes.size() < 56 || bytes.size() > kMaximumJournal || !version) {
     error = Bad(); return {};
   }
   const auto body = bytes.first(bytes.size() - 32);
   const auto hash = Hash(body, error);
   if (error || !Equal(hash, bytes.last(32))) { error = Bad(); return {}; }
   Reader in{body, {}}; in.Take(8); auto r = std::make_unique<ArtifactRecord>();
+  r->version = version;
   const auto id = in.Take(16); std::copy(id.begin(), id.end(), r->id.begin());
   r->binding.source_id = in.Text(256); const auto device = in.U64();
   r->binding.device_id = uint32_t(device); r->binding.xuid = in.U64();
@@ -286,26 +398,61 @@ std::unique_ptr<ArtifactRecord> DecodeArtifact(std::span<const uint8_t> bytes,
   if (uuid.size() == 16) { std::copy(uuid.begin(), uuid.end(), r->binding.managed_source.uuid.begin()); }
   r->binding.managed_source.content_epoch = in.U64(); r->binding.managed_source.directory = in.U64();
   const auto count = in.U64();
-  if (in.error || count < 1 || count > 16) { error = Bad(); return {}; }
-  r->root = {in.U64(), in.U64(), in.U64()}; r->files.resize(size_t(count));
-  std::set<std::string> leaves; uint64_t total = 0; size_t main_members = 0;
+  if (in.error || count < 1 ||
+      count > (cache_format ? HostStorageRoot::kMaximumSnapshotBatchTokens : 16)) {
+    error = Bad(); return {};
+  }
+  r->root = {in.U64(), in.U64(), in.U64()};
+  if (cache_format) {
+    r->cache_directory = in.Text(12);
+    r->cache_file = in.U64();
+    const auto create = in.U64();
+    r->create_cache = create == 1;
+    if (create > 1 || !r->cache_file ||
+        Fold(r->cache_directory.generic_string()) != "avatarassets" ||
+        (r->create_cache && r->cache_directory != "AvatarAssets") ||
+        !content_mutation_wire::ValidNonce(Hex(r->id))) {
+      error = Bad(); return {};
+    }
+  }
+  r->files.resize(size_t(count));
+  std::set<std::string> leaves; uint64_t total = 0; size_t main_members = 0, gpd_members = 0, headers = 0, thumbnails = 0, assets = 0;
   for (auto& f : r->files) {
     const auto kind = in.U64(), action = in.U64(), title = in.U64();
     f.kind = ProfileArtifactKind(kind); f.action = ProfileArtifactAction(action);
-    f.title = uint32_t(title); f.leaf = in.Text(32); const auto exists = in.U64();
+    f.title = uint32_t(title);
+    const bool cache_asset = cache_format && f.kind == ProfileArtifactKind::kAvatarAsset;
+    f.leaf = in.Text(header_format && f.kind == ProfileArtifactKind::kPackageHeader ? 4096
+                     : cache_asset ? 45 : 32);
+    const auto exists = in.U64();
     f.before_exists = exists == 1; f.before_info.filesystem_id = in.U64();
     f.before_info.file_id = in.U64(); f.before_info.size = in.U64();
     f.before_info.regular = f.before_exists; f.before_info.links = f.before_exists ? 1 : 0;
     f.before = ReadArtifactBlob(in, ArtifactMaximum(f.kind));
     f.intended = ReadArtifactBlob(in, ArtifactMaximum(f.kind));
-    if (kind < 1 || kind > 8 || action < 1 || action > 4 || title > UINT32_MAX || exists > 1 ||
-        !ArtifactLeafMatches(f.kind, f.title, f.leaf) || !leaves.insert(Fold(f.leaf.generic_string())).second ||
+    const bool valid_target = cache_asset
+        ? !title && CacheAssetMatches(f.leaf, r->cache_directory) &&
+              f.action != ProfileArtifactAction::kObserve &&
+              (!r->create_cache || f.action == ProfileArtifactAction::kCreate)
+        : ArtifactTargetMatches(f.kind, f.title, f.leaf, r->version, r->binding);
+    if (kind < 1 || kind > (cache_format ? 10u : header_format ? 9u : 8u) ||
+        action < 1 || action > 4 || title > UINT32_MAX || exists > 1 || !valid_target ||
+        !leaves.insert(Fold(f.leaf.generic_string())).second ||
         f.before_info.size != f.before.size() ||
         (f.before_exists ? !f.before_info.file_id :
           (!f.before.empty() || f.before_info.file_id || f.before_info.filesystem_id || f.before_info.size))) {
       in.error = Bad();
     }
-    if (f.kind != ProfileArtifactKind::kThumbnail) { ++main_members; }
+    if (f.kind == ProfileArtifactKind::kPackageHeader) {
+      ++headers;
+      if (!f.before_exists || (f.action != ProfileArtifactAction::kReplace &&
+          f.action != ProfileArtifactAction::kObserve) ||
+          (f.action == ProfileArtifactAction::kReplace && version == 5 &&
+           f.before.size() != f.intended.size()) ||
+          (version >= 6 && f.action != ProfileArtifactAction::kReplace)) in.error = Bad();
+    } else if (f.kind == ProfileArtifactKind::kThumbnail) { ++thumbnails; }
+    else if (cache_asset) { ++assets; }
+    else { ++main_members; if (f.kind == ProfileArtifactKind::kGpd) ++gpd_members; }
     if (f.before_exists && ArtifactBytes(f.kind, f.before)) { in.error = Bad(); }
     if (f.action == ProfileArtifactAction::kObserve) {
       if (!f.intended.empty()) { in.error = Bad(); }
@@ -320,13 +467,19 @@ std::unique_ptr<ArtifactRecord> DecodeArtifact(std::span<const uint8_t> bytes,
     if (f.intended.size() > kMaximumArtifactPayload - total) { in.error = Bad(); }
     else { total += f.intended.size(); }
   }
-  if (in.error || !in.bytes.empty() || !main_members || device > UINT32_MAX ||
+  if (in.error || !in.bytes.empty() || !main_members ||
+      (cache_format && ((!assets && !r->create_cache) ||
+                       r->files.back().kind != ProfileArtifactKind::kPackageHeader)) ||
+      (header_format ? headers != 1 || thumbnails != 0 || !gpd_members : headers != 0) || device > UINT32_MAX ||
       !CanonicalBinding(r->binding) || !r->root.directory || !r->root.mount ||
       journal != "intent-" + Hex(r->id) + ".bin") { error = Bad(); return {}; }
   r->journal_hash = Hash(bytes, error); return error ? nullptr : std::move(r);
 }
 std::vector<uint8_t> ArtifactDone(const ArtifactRecord& r) {
-  Writer w; w.Raw({reinterpret_cast<const uint8_t*>(kArtifactDoneMagic.data()), 8});
+  const auto magic = r.version == 7 ? kCacheArtifactDoneMagic :
+                     r.version == 6 ? kCanonicalArtifactDoneMagic :
+                     r.version == 5 ? kHeaderArtifactDoneMagic : kArtifactDoneMagic;
+  Writer w; w.Raw({reinterpret_cast<const uint8_t*>(magic.data()), 8});
   w.Raw(r.id); w.Raw(r.journal_hash); return std::move(w.bytes);
 }
 std::filesystem::path ArtifactDoneLeaf(const ArtifactRecord& r) {
@@ -479,15 +632,37 @@ struct ProfileArtifactAdmission::Data {
   std::shared_ptr<const HostStorageIntentLease> target;
   std::shared_ptr<SnapshotPublicationSet> members;
   std::shared_ptr<ContentMutationOwner::ProfileThumbnailParticipant> thumbnail;
+  std::shared_ptr<ContentMutationOwner::ProfileHeaderPublication> header;
+  std::error_code initialization_error;
+  std::atomic<bool> accepting{true};
   std::vector<ProfileArtifactExpected> expected;
 };
 ProfileArtifactAdmission::ProfileArtifactAdmission(std::shared_ptr<Data> data) : data_(std::move(data)) {}
 ProfileArtifactAdmission::~ProfileArtifactAdmission() = default;
 const std::vector<ProfileArtifactExpected>& ProfileArtifactAdmission::expected() const { return data_->expected; }
 const std::shared_ptr<SnapshotPublicationSet>& ProfileArtifactAdmission::members() const { return data_->members; }
+bool ProfileArtifactAdmission::Matches(
+    const std::shared_ptr<const ProfileIntentOwner>& owner,
+    const std::shared_ptr<const SnapshotRecoveryOwner>& recovery,
+    const GpdIntentBinding& binding) const {
+  return data_ && data_->accepting.load(std::memory_order_acquire) &&
+      data_->owner == owner && data_->recovery == recovery &&
+      data_->binding.source_generation == binding.source_generation &&
+      SameBinding(data_->binding, binding);
+}
+const std::shared_ptr<ContentMutationOwner::ProfileHeaderPublication>& ProfileArtifactAdmission::header() const { return data_->header; }
 struct ProfilePublicationIntentStore::ArtifactState {
   std::unique_ptr<ArtifactRecord> record;
   std::shared_ptr<ProfileArtifactAdmission> admission;
+  // Issued stage is owned by admission.header(); never borrowed from native
+  // memory. PIS/CM serial ownership keeps this prepared object stable.
+  const PreparedSnapshotPublication* header_prepared = nullptr;
+  // The startup producer verified this baseline plus the actual journal
+  // edits against the signed map. Retain it through the common Done guard.
+  std::shared_ptr<HostStorageContentSnapshot> recovery_tree;
+  std::vector<std::filesystem::path> cache_paths;
+  std::vector<std::shared_ptr<const HostStorageSnapshotToken>> cache_expected;
+  bool cache_directory_durable = false;
 };
 std::filesystem::path ProfilePublicationIntentStore::ProfileRelative(uint64_t xuid) {
   return CanonicalProfile(xuid);
@@ -530,10 +705,10 @@ std::vector<GpdIntentSummary> ProfilePublicationIntentStore::ScanLocked(
     row.journal = leaf;
     const auto token = Capture(owner, leaf, kMaximumJournal, row.error);
     bool decoded = false; std::filesystem::path done_leaf; std::vector<uint8_t> expected_done;
-    if (token && !row.error && HasMagic(token->bytes(), kArtifactMagic)) {
+    if (token && !row.error && ArtifactVersion(token->bytes())) {
       auto record = DecodeArtifact(token->bytes(), leaf, row.error);
       if (record) {
-        decoded = true; row.format_version = 4; row.binding = record->binding;
+        decoded = true; row.format_version = record->version; row.binding = record->binding;
         done_leaf = ArtifactDoneLeaf(*record); expected_done = ArtifactDone(*record);
       }
     } else {
@@ -781,12 +956,26 @@ std::shared_ptr<ProfileArtifactAdmission> ProfilePublicationIntentStore::Acquire
   return AcquireArtifactsInternal(std::move(owner), std::move(recovery), std::move(metadata),
       std::move(binding), std::move(main), thumbnail, error);
 }
+std::shared_ptr<ProfileArtifactAdmission> ProfilePublicationIntentStore::AcquireHeaderArtifacts(
+    std::shared_ptr<const ProfileIntentOwner> owner,
+    std::shared_ptr<const SnapshotRecoveryOwner> recovery,
+    std::shared_ptr<ContentMutationOwner> metadata, GpdIntentBinding binding,
+    std::vector<ProfileArtifactExpected> main,
+    std::shared_ptr<const HostStorageSnapshotToken> actual_header,
+    std::error_code& error,std::shared_ptr<const std::atomic<bool>> original_mutation_open) {
+  if (!actual_header) { error = Bad(); return {}; }
+  return AcquireArtifactsInternal(std::move(owner), std::move(recovery), std::move(metadata),
+      std::move(binding), std::move(main), false, error, {}, std::move(actual_header),
+      std::move(original_mutation_open));
+}
 std::shared_ptr<ProfileArtifactAdmission> ProfilePublicationIntentStore::AcquireArtifactsInternal(
     std::shared_ptr<const ProfileIntentOwner> owner,
     std::shared_ptr<const SnapshotRecoveryOwner> recovery,
     std::shared_ptr<ContentMutationOwner> metadata, GpdIntentBinding binding,
     std::vector<ProfileArtifactExpected> main, bool thumbnail, std::error_code& error,
-    const std::filesystem::path& recovering) {
+    const std::filesystem::path& recovering,
+    std::shared_ptr<const HostStorageSnapshotToken> actual_header,
+    std::shared_ptr<const std::atomic<bool>> original_mutation_open) {
   error.clear();
   if (!owner || !recovery || owner->error() || recovery->error()) {
     error = owner && owner->error() ? owner->error() : recovery && recovery->error()
@@ -794,9 +983,12 @@ std::shared_ptr<ProfileArtifactAdmission> ProfilePublicationIntentStore::Acquire
   }
   if (!CanonicalBinding(binding) || !owner->managed_identity() ||
       !BindingOwnedBy(binding, *owner->managed_identity()) || main.empty() ||
-      main.size() > (thumbnail ? 15u : 16u)) { error = Bad(); return {}; }
+      main.size() > (thumbnail || actual_header ? 15u : 16u) || (thumbnail && actual_header) ||
+      (actual_header && std::none_of(main.begin(),main.end(),[](const auto& member) {
+        return member.kind==ProfileArtifactKind::kGpd;
+      }))) { error = Bad(); return {}; }
   error = owner->managed_identity()->CheckCurrent(); if (error) { return {}; }
-  if (thumbnail && (!metadata || metadata->identity_ != owner->managed_identity() ||
+  if ((thumbnail || actual_header) && (!metadata || metadata->identity_ != owner->managed_identity() ||
       metadata->content_ != owner->source() || metadata->source_lease_ != owner->source_lease_)) {
     error = std::make_error_code(std::errc::permission_denied); return {};
   }
@@ -811,7 +1003,8 @@ std::shared_ptr<ProfileArtifactAdmission> ProfilePublicationIntentStore::Acquire
   std::set<std::string> leaves; uint64_t bytes = 0;
   for (const auto& expected : main) {
     const auto& token = expected.token;
-    if (expected.kind == ProfileArtifactKind::kThumbnail || !token || token->root() != view ||
+    if (expected.kind == ProfileArtifactKind::kThumbnail || expected.kind == ProfileArtifactKind::kPackageHeader ||
+        !token || token->root() != view ||
         !token->ascii_folded_leaf() || !ArtifactLeafMatches(expected.kind, expected.title_id, token->relative()) ||
         !leaves.insert(Fold(token->relative().generic_string())).second ||
         (token->exists() && ArtifactBytes(expected.kind, token->bytes()))) { error = Bad(); return {}; }
@@ -837,13 +1030,39 @@ std::shared_ptr<ProfileArtifactAdmission> ProfilePublicationIntentStore::Acquire
   data->members = SnapshotPublicationSet::Reserve(view, std::move(tokens), error);
   if (!data->members) { return {}; }
   data->expected = std::move(main);
+  // All output/control-block/vector allocation precedes a Header factory that
+  // can create a real uncertain artifact. A returned session+error must have
+  // this already-owned exact retention slot; no post-IO allocation can lose it.
+  data->expected.reserve(data->expected.size() + (thumbnail || actual_header ? 1u : 0u));
+  auto issued = std::shared_ptr<ProfileArtifactAdmission>(new ProfileArtifactAdmission(data));
   if (thumbnail) {
     data->thumbnail = data->metadata_owner->PrepareProfileThumbnail(data->binding.profile_relative,
                                                                    data->members, error);
     if (!data->thumbnail) { return {}; }
     data->expected.push_back({ProfileArtifactKind::kThumbnail, 0, data->thumbnail->expected()});
   }
-  return std::shared_ptr<ProfileArtifactAdmission>(new ProfileArtifactAdmission(std::move(data)));
+  if (actual_header) {
+    if (actual_header->root() != data->owner->source() ||
+        !HeaderTargetMatches(data->binding, actual_header->relative())) { error = Bad(); return {}; }
+    data->header = data->metadata_owner->PrepareProfileHeader(data->binding.profile_relative,
+        std::move(actual_header), data->members, error,std::move(original_mutation_open));
+    if (!data->header) return {};
+    data->initialization_error = error;
+    data->expected.push_back({ProfileArtifactKind::kPackageHeader, 0, data->header->expected()});
+  }
+  return issued;
+}
+std::shared_ptr<const std::vector<uint8_t>> ProfilePublicationIntentStore::SealAdmittedHeader(
+    const std::shared_ptr<ProfileArtifactAdmission>& admission, std::error_code& error) {
+  error.clear();
+  if (!admission || !admission->data_ || !admission->data_->header || !admission->data_->members) {
+    error=Bad(); return {};
+  }
+  auto& data=*admission->data_;
+  error=data.accepting.load(std::memory_order_acquire)?data.initialization_error:
+      std::make_error_code(std::errc::operation_canceled);
+  if (!error) error=data.header->CheckCurrent(*data.members);
+  return error ? nullptr : data.header->Seal(error);
 }
 std::unique_ptr<ProfilePublicationIntentStore> ProfilePublicationIntentStore::PrepareArtifacts(
     std::shared_ptr<ProfileArtifactAdmission> admission,
@@ -854,12 +1073,20 @@ std::unique_ptr<ProfilePublicationIntentStore> ProfilePublicationIntentStore::Pr
   if (!admission || !admission->data_ || mutations.empty() || mutations.size() > 16 ||
       dependencies.size() > HostStorageRoot::kMaximumSnapshotBatchTokens) { error = Bad(); return {}; }
   auto& data = *admission->data_;
+  if(!data.accepting.load(std::memory_order_acquire)){error=std::make_error_code(std::errc::operation_canceled);return {};}
   if (!data.owner || !data.members || !data.target || mutations.size() != data.expected.size()) {
     error = Bad(); return {};
   }
-  error = data.owner->managed_identity()->CheckCurrent();
+  error = data.initialization_error;
+  if (!error) error = data.owner->managed_identity()->CheckCurrent();
   if (!error && data.thumbnail) { error = data.thumbnail->CheckCurrent(*data.members); }
+  if (!error && data.header) { error = data.header->CheckCurrent(*data.members); }
   if (error) { return {}; }
+  // This call is the real outer producer's IO-quiescent submission boundary.
+  // Closing/serializing the ONE retained Header stage does not imply native
+  // request/DB completion; those duties remain with the authenticated caller.
+  const auto header_bytes = data.header ? SealAdmittedHeader(admission,error) : nullptr;
+  if (data.header && (!header_bytes || error)) return {};
   std::unique_lock lock(data.owner->mutex_, std::try_to_lock);
   if (!lock.owns_lock()) { error = std::make_error_code(std::errc::device_or_resource_busy); return {}; }
   const auto rows = ScanLocked(*data.owner, error); if (error) { return {}; }
@@ -877,6 +1104,7 @@ std::unique_ptr<ProfilePublicationIntentStore> ProfilePublicationIntentStore::Pr
   result->target_lease_ = data.target; result->artifacts_ = std::make_unique<ArtifactState>();
   result->artifacts_->admission = std::move(admission);
   result->artifacts_->record = std::make_unique<ArtifactRecord>(); auto& record = *result->artifacts_->record;
+  record.version = data.header ? 5 : 4;
   record.binding = data.binding; record.root = data.owner->Identity(*result->view_, error);
   if (error) { return {}; }
   std::set<std::pair<uint64_t, uint32_t>> seen; uint64_t total = 0;
@@ -887,14 +1115,29 @@ std::unique_ptr<ProfilePublicationIntentStore> ProfilePublicationIntentStore::Pr
     });
     if (before == data.expected.end() || !seen.insert(key).second) { error = Bad(); return {}; }
     ArtifactRecord::File file; file.kind = mutation.kind; file.title = mutation.title_id;
-    file.action = mutation.action; file.leaf = before->token->relative();
+    file.action = mutation.action;
+    file.leaf = mutation.kind == ProfileArtifactKind::kPackageHeader && data.header
+        ? data.header->target() : before->token->relative();
     file.before_exists = before->token->exists();
     if (file.before_exists) { file.before_info = before->token->info(); }
     file.before.assign(before->token->bytes().begin(), before->token->bytes().end());
     file.intended = std::move(mutation.intended);
     const auto action = uint64_t(file.action);
-    if (action < 1 || action > 4 || !ArtifactLeafMatches(file.kind, file.title, file.leaf) ||
+    if (action < 1 || action > 4 ||
+        !ArtifactTargetMatches(file.kind, file.title, file.leaf, record.version, record.binding) ||
         (file.before_exists && ArtifactBytes(file.kind, file.before))) { error = Bad(); return {}; }
+    if (file.kind == ProfileArtifactKind::kPackageHeader) {
+      if (data.header && file.action == ProfileArtifactAction::kReplace &&
+          data.header->HasSealedCanonicalMap()) record.version = 6;
+      if (!data.header || !header_bytes || !file.before_exists ||
+          (file.action != ProfileArtifactAction::kObserve && file.action != ProfileArtifactAction::kReplace) ||
+          !Equal(*header_bytes, file.action == ProfileArtifactAction::kObserve
+              ? std::span<const uint8_t>(file.before) : std::span<const uint8_t>(file.intended)) ||
+          (file.action == ProfileArtifactAction::kReplace && record.version == 5 &&
+           file.intended.size() != file.before.size())) {
+        error = Bad(); return {};
+      }
+    }
     if (file.action == ProfileArtifactAction::kObserve || file.action == ProfileArtifactAction::kDelete) {
       if (!file.intended.empty() || (file.action == ProfileArtifactAction::kDelete && !file.before_exists)) {
         error = Bad(); return {};
@@ -907,6 +1150,114 @@ std::unique_ptr<ProfilePublicationIntentStore> ProfilePublicationIntentStore::Pr
     total += file.intended.size(); record.files.push_back(std::move(file));
   }
   std::random_device random; for (auto& byte : record.id) { byte = uint8_t(random()); }
+  if (data.header) {
+    const auto header = std::find_if(record.files.begin(), record.files.end(), [](const auto& file) {
+      return file.kind == ProfileArtifactKind::kPackageHeader;
+    });
+    if (header == record.files.end()) { error = Bad(); return {}; }
+    const bool replaces_header = header->action == ProfileArtifactAction::kReplace;
+    if (data.header->HasSealedCanonicalMap()) {
+      std::vector<ContentMutationOwner::CanonicalMemberMutation> writes;
+      for (const auto& file : record.files) {
+        if (file.kind == ProfileArtifactKind::kPackageHeader ||
+            file.action == ProfileArtifactAction::kObserve) continue;
+        auto& edit = writes.emplace_back(
+            ContentMutationOwner::CanonicalMemberMutation{file.leaf, file.before_exists, {}});
+        if (file.action != ProfileArtifactAction::kDelete) edit.output = file.intended;
+      }
+      std::vector<ContentMutationOwner::CanonicalMemberMutation> cache_edits;
+      auto cache_before = data.header->GetSealedAvatarCacheEdits(cache_edits);
+      writes.insert(writes.end(), cache_edits.begin(), cache_edits.end());
+      error = data.header->CheckSealedCanonicalMembers(writes);
+      if (error) return {};
+      if (!cache_edits.empty()) {
+        if (!replaces_header || !cache_before || !data.metadata_owner) {
+          error = Bad(); return {};
+        }
+        auto& state = *result->artifacts_;
+        state.recovery_tree = std::move(cache_before);
+        record.version = 7;
+        for (const auto& edit : cache_edits) {
+          if (edit.directory) {
+            if (record.create_cache || edit.relative != "AvatarAssets" ||
+                edit.existed || edit.output) {
+              error = Bad(); return {};
+            }
+            record.create_cache = true;
+            continue;
+          }
+          const auto parent = edit.relative.parent_path();
+          if (Fold(parent.generic_string()) != "avatarassets" ||
+              !CacheAssetMatches(edit.relative, parent)) {
+            error = Bad(); return {};
+          }
+          state.cache_paths.push_back(edit.relative);
+        }
+        record.cache_directory = record.create_cache ? std::filesystem::path("AvatarAssets")
+            : state.cache_paths.front().parent_path();
+        if (state.cache_paths.size() + record.files.size() >
+            HostStorageRoot::kMaximumSnapshotBatchTokens) {
+          error = std::make_error_code(std::errc::file_too_large); return {};
+        }
+        for (const auto& path : state.cache_paths) {
+          if (!CacheAssetMatches(path, record.cache_directory)) { error = Bad(); return {}; }
+        }
+        if (record.create_cache) {
+          record.cache_file = data.members->PrepareAvatarCacheDirectory(
+              *state.recovery_tree, *data.metadata_owner, Hex(record.id), 0, error);
+          if (!record.cache_file || error) return {};
+        } else {
+          const auto entries = state.recovery_tree->layout().entries();
+          const auto dir = std::ranges::find(entries, record.cache_directory,
+                                            &ContentPackageTreeEntry::relative);
+          if (dir == entries.end() || !dir->directory) { error = Conflict(); return {}; }
+          record.cache_file = dir->file;
+          state.cache_expected = data.members->AttachAvatarCacheFiles(
+              *state.recovery_tree, state.cache_paths, error);
+          if (error) return {};
+          if (state.cache_expected.size() != state.cache_paths.size()) { error = Conflict(); return {}; }
+        }
+        size_t asset = 0;
+        for (const auto& edit : cache_edits) {
+          if (edit.directory) continue;
+          const auto before = record.create_cache ? nullptr : state.cache_expected[asset];
+          ++asset;
+          if ((before && before->exists()) != edit.existed || (!edit.existed && !edit.output)) {
+            error = Conflict(); return {};
+          }
+          ArtifactRecord::File file;
+          file.kind = ProfileArtifactKind::kAvatarAsset;
+          file.action = edit.existed
+              ? (edit.output ? ProfileArtifactAction::kReplace : ProfileArtifactAction::kDelete)
+              : ProfileArtifactAction::kCreate;
+          file.leaf = edit.relative;
+          file.before_exists = edit.existed;
+          if (edit.existed) {
+            file.before_info = before->info();
+            file.before.assign(before->bytes().begin(), before->bytes().end());
+          }
+          if (edit.output) {
+            if ((error = ArtifactBytes(file.kind, *edit.output))) return {};
+            file.intended.assign(edit.output->begin(), edit.output->end());
+          }
+          if (file.before.size() + file.intended.size() > kMaximumArtifactPayload - total) {
+            error = std::make_error_code(std::errc::file_too_large); return {};
+          }
+          total += file.before.size() + file.intended.size();
+          record.files.push_back(std::move(file));
+        }
+        // The namespace and asset effects precede the signed Header.
+        auto home = std::ranges::find(record.files, ProfileArtifactKind::kPackageHeader,
+                                     &ArtifactRecord::File::kind);
+        std::rotate(home, std::next(home), record.files.end());
+      }
+    }
+    if (replaces_header) {
+      // Transfer the actual native stage; never create a second image of it.
+      result->artifacts_->header_prepared = data.header->PrepareCanonical(*data.members, error);
+      if (!result->artifacts_->header_prepared || error) return {};
+    }
+  }
   result->journal_ = "intent-" + Hex(record.id) + ".bin";
   auto encoded = EncodeArtifact(record, error); if (error) { return {}; }
   // Reuse the EXACT decoder before any journal mutation. It closes every new
@@ -916,6 +1267,9 @@ std::unique_ptr<ProfilePublicationIntentStore> ProfilePublicationIntentStore::Pr
   result->published_.resize(record.files.size());
   std::vector<std::shared_ptr<const HostStorageSnapshotToken>> checked(dependencies.begin(), dependencies.end());
   for (const auto& item : data.expected) {
+    // External Header owns its separate reservation and joins this same guard
+    // explicitly; main SnapshotPublicationSet remains one profile directory.
+    if (item.kind == ProfileArtifactKind::kPackageHeader) continue;
     const auto previous = std::find_if(checked.begin(), checked.end(), [&](const auto& token) {
       return token && token->root() == item.token->root() &&
           Fold(token->relative().generic_string()) == Fold(item.token->relative().generic_string());
@@ -935,7 +1289,27 @@ std::unique_ptr<ProfilePublicationIntentStore> ProfilePublicationIntentStore::Pr
     }
   }
   {
-    auto batch = data.members->Validate(std::move(checked), error); if (!batch) { return {}; }
+    const auto& complete = result->artifacts_->recovery_tree;
+    auto batch = complete ? complete->Validate(error) : data.members->Validate(std::move(checked), error);
+    if (!batch) return {};
+    if (complete) {
+      for (const auto& token : checked) {
+        if (!token || token->root() != batch->root()) { error = Bad(); return {}; }
+        const auto current = std::ranges::find_if(batch->tokens(), [&](const auto& row) {
+          return Fold(row->relative().generic_string()) == Fold(token->relative().generic_string());
+        });
+        if (current == batch->tokens().end()) {
+          if (!token->exists()) continue;
+          error = Conflict(); return {};
+        }
+        const auto& actual = **current;
+        if (actual.relative() != token->relative() || actual.exists() != token->exists() ||
+            actual.info().file_id != token->info().file_id ||
+            actual.info().filesystem_id != token->info().filesystem_id ||
+            !Equal(actual.bytes(), token->bytes())) { error = Conflict(); return {}; }
+      }
+    }
+    if (data.header && (error = data.header->CheckWithSnapshotGuard(*data.members, *batch, data.header->expected()))) return {};
     attempted = result->journal_;
     const auto write = data.owner->root()->WriteNewIntentWithSnapshotGuard(*batch, result->journal_, encoded);
     error = write.error; if (!write.created) { attempted.clear(); }
@@ -956,7 +1330,7 @@ std::unique_ptr<ProfilePublicationIntentStore> ProfilePublicationIntentStore::Re
   if (owner && !owner->error()) {
     const auto probe = Capture(*owner, journal, kMaximumJournal, error);
     if (!probe) { return {}; }
-    if (HasMagic(probe->bytes(), kArtifactMagic)) {
+    if (ArtifactVersion(probe->bytes())) {
       return RecoverArtifacts(std::move(owner), std::move(recovery), std::move(metadata_owner),
                               journal, std::move(binding), std::move(view), error);
     }
@@ -1076,20 +1450,105 @@ std::unique_ptr<ProfilePublicationIntentStore> ProfilePublicationIntentStore::Re
     return result;
   }
   std::vector<ProfileArtifactExpected> main; bool thumbnail = false;
+  std::shared_ptr<const HostStorageSnapshotToken> source_header;
+  const ArtifactRecord::File* header_record = nullptr;
+  bool header_was_before = false;
   for (const auto& file : saved.files) {
+    if (file.kind == ProfileArtifactKind::kAvatarAsset) {
+      result->artifacts_->cache_paths.push_back(file.leaf);
+      continue;
+    }
     if (file.kind == ProfileArtifactKind::kThumbnail) { thumbnail = true; continue; }
+    if (file.kind == ProfileArtifactKind::kPackageHeader) {
+      // The closed role/managed binding was decoded first. Actual CM source
+      // resolution and issued token, never journal text, owns this access.
+      if (!metadata || !HeaderTargetMatches(binding, file.leaf)) { error = Bad(); return {}; }
+      // Read through actual registered filesystem authority; do not invoke a
+      // metadata producer that creates missing Header parents on a conflict.
+      // The actual CM issuer below still independently validates this token.
+      source_header = owner->source()->CaptureSnapshot(file.leaf,
+          ArtifactMaximum(file.kind), error, true);
+      if (!source_header || error || source_header->root() != owner->source() ||
+          !source_header->exists() || (error = ArtifactBytes(file.kind, source_header->bytes()))) return {};
+      header_record = &file;
+      header_was_before = Equal(source_header->bytes(), file.before) &&
+          source_header->info().file_id == file.before_info.file_id;
+      if (!header_was_before && (file.action == ProfileArtifactAction::kObserve ||
+          !Equal(source_header->bytes(), file.intended))) { error = Conflict(); return {}; }
+      continue;
+    }
     auto current = view->CaptureSnapshot(file.leaf, ArtifactMaximum(file.kind), error, true);
     if (!current || (current->exists() && (error = ArtifactBytes(file.kind, current->bytes())))) { return {}; }
     main.push_back({file.kind, file.title, std::move(current)});
   }
   auto admission = AcquireArtifactsInternal(owner, recovery, std::move(metadata), std::move(binding),
-      std::move(main), thumbnail, error, journal);
-  if (!admission) { return {}; }
+      std::move(main), thumbnail, error, journal, std::move(source_header));
+  if (!admission || error) { return {}; }
   result->target_lease_ = admission->data_->target;
   result->artifacts_->admission = std::move(admission); result->published_.resize(saved.files.size());
+  if (header_record) {
+    auto& held = *result->artifacts_->admission->data_;
+    if (!held.header) { error = Bad(); return {}; }
+    if (saved.version >= 6) {
+      auto before = held.header->CaptureMemberSnapshot(error);
+      if (!before) return {};
+      try {
+        CanonicalRecoveryMembers pending(*before, saved);
+        error = held.header->SealRecoveredCanonicalMap(header_record->before,
+                                                       header_record->intended, pending);
+        if (error) return {};
+      } catch (const std::bad_alloc&) {
+        error = std::make_error_code(std::errc::not_enough_memory);
+        return {};
+      }
+      if (saved.version == 7) {
+        auto& state = *result->artifacts_;
+        if (saved.create_cache) {
+          if (!held.members->PrepareAvatarCacheDirectory(
+                  *before, *held.metadata_owner, Hex(saved.id), saved.cache_file, error)) {
+            return {};
+          }
+        } else {
+          const auto entries = before->layout().entries();
+          const auto directory = std::ranges::find(entries, saved.cache_directory,
+                                                    &ContentPackageTreeEntry::relative);
+          if (directory == entries.end() || !directory->directory ||
+              directory->file != saved.cache_file) { error = Conflict(); return {}; }
+          state.cache_expected = held.members->AttachAvatarCacheFiles(
+              *before, state.cache_paths, error);
+          if (error) return {};
+          if (state.cache_expected.size() != state.cache_paths.size()) { error = Conflict(); return {}; }
+        }
+      }
+      result->artifacts_->recovery_tree = std::move(before);
+    } else if (header_record->action == ProfileArtifactAction::kReplace && header_was_before) {
+      // Recovery has no live native producer. Recreate only the SAME journal's
+      // intended image in the ONE CM-issued stage; no standalone publication.
+      for (size_t done = 0; done < header_record->intended.size();) {
+        const auto part = std::span<const uint8_t>(header_record->intended).subspan(done,
+            std::min(size_t(1 << 20), header_record->intended.size() - done));
+        const auto wrote = held.header->Write(done, part);
+        if (wrote.bytes > part.size() || wrote.error || wrote.bytes != part.size()) {
+          error = wrote.error ? wrote.error : Conflict(); return {};
+        }
+        done += wrote.bytes;
+      }
+    }
+    const auto sealed = held.header->Seal(error);
+    const auto& required = header_record->action == ProfileArtifactAction::kObserve
+        ? header_record->before : header_record->intended;
+    if (!sealed || error || !Equal(*sealed, required)) {
+      if (!error) error = Conflict(); return {};
+    }
+    if (header_record->action == ProfileArtifactAction::kReplace && header_was_before) {
+      result->artifacts_->header_prepared = held.header->PrepareCanonical(*held.members, error);
+      if (!result->artifacts_->header_prepared || error) return {};
+    }
+  }
   return result;
 }
-GpdIntentAttempt ProfilePublicationIntentStore::AdvanceArtifacts() {
+GpdIntentAttempt ProfilePublicationIntentStore::AdvanceArtifacts(
+    size_t stop_after_real_members, bool stop_during_avatar_asset_write) {
   GpdIntentAttempt attempt;
   if (!artifacts_ || !artifacts_->record || !owner_ || !journal_token_) {
     attempt.error = Bad(); return attempt;
@@ -1115,22 +1574,75 @@ GpdIntentAttempt ProfilePublicationIntentStore::AdvanceArtifacts() {
   }
   if (!artifacts_->admission || !artifacts_->admission->data_) { attempt.error = Bad(); return attempt; }
   auto& data = *artifacts_->admission->data_;
+  if(!data.accepting.load(std::memory_order_acquire)){attempt.error=std::make_error_code(std::errc::operation_canceled);return attempt;}
   if (data.owner != owner_ || data.members->base() != view_ || !SameBinding(data.binding, record.binding)) {
     attempt.error = Conflict(); return attempt;
   }
+  if (data.initialization_error) { attempt.error = data.initialization_error; return attempt; }
   if (data.thumbnail && (attempt.error = data.thumbnail->CheckCurrent(*data.members))) { return attempt; }
+  if (data.header && (attempt.error = data.header->CheckCurrent(*data.members))) { return attempt; }
+  if ((record.version >= 5) != bool(data.header)) { attempt.error = Conflict(); return attempt; }
+  const auto& recovery_tree = artifacts_->recovery_tree;
+  // Recheck the authenticated, complete baseline before allowing a new
+  // directory or any member write. After an entered directory publication
+  // its exact receipt can already be part of this previously absent tree.
+  if (recovery_tree && std::none_of(published_.begin(), published_.end(),
+                                   [](const auto& token) { return bool(token); }) &&
+      !recovery_tree->ValidateAfterOwnPublications({}, attempt.error)) return attempt;
+  const size_t directory_step = record.create_cache ? 1 : 0;
+  if (record.create_cache) {
+    if (!artifacts_->cache_directory_durable) {
+      const auto directory = data.members->PublishAvatarCacheDirectory();
+      attempt.error = directory.error;
+      if (!attempt.error && (!directory.matched || !directory.durable)) attempt.error = Conflict();
+      if (attempt.error) return attempt;
+      artifacts_->cache_directory_durable = true;
+    }
+    if (stop_after_real_members == 1) {
+      attempt.error = std::make_error_code(std::errc::operation_canceled); return attempt;
+    }
+    if (artifacts_->cache_expected.empty() && !artifacts_->cache_paths.empty()) {
+      artifacts_->cache_expected = data.members->AttachAvatarCacheFiles(
+          *recovery_tree, artifacts_->cache_paths, attempt.error);
+      if (attempt.error) return attempt;
+    }
+  }
   std::vector<std::shared_ptr<const HostStorageSnapshotToken>> current(record.files.size());
   std::vector<std::shared_ptr<const HostStorageSnapshotToken>> expected(record.files.size());
+  size_t asset = 0;
   for (size_t i = 0; i != record.files.size(); ++i) {
     const auto& file = record.files[i]; auto& out = attempt.files[i];
-    const auto before = std::find_if(data.expected.begin(), data.expected.end(), [&](const auto& item) {
-      return item.kind == file.kind && item.title_id == file.title;
-    });
-    if (before == data.expected.end()) { out.error = Bad(); }
-    else { expected[i] = before->token; }
-    if (!out.error) { current[i] = data.members->Capture(file.leaf, ArtifactMaximum(file.kind), out.error, true); }
-    if (!out.error && current[i]->exists()) { out.error = ArtifactBytes(file.kind, current[i]->bytes()); }
-    if (!out.error && !ArtifactLeafMatches(file.kind, file.title, current[i]->relative())) { out.error = Conflict(); }
+    const bool cache_asset = file.kind == ProfileArtifactKind::kAvatarAsset;
+    if (cache_asset) {
+      if (asset < artifacts_->cache_expected.size()) expected[i] = artifacts_->cache_expected[asset++];
+    } else {
+      const auto before = std::find_if(data.expected.begin(), data.expected.end(), [&](const auto& item) {
+        return item.kind == file.kind && item.title_id == file.title;
+      });
+      if (before != data.expected.end()) expected[i] = before->token;
+    }
+    if (!expected[i]) out.error = Bad();
+    if (!out.error) {
+      if (file.kind == ProfileArtifactKind::kPackageHeader) {
+        if (!data.header || file.leaf != data.header->target() ||
+            !HeaderTargetMatches(record.binding, file.leaf)) out.error = Conflict();
+        else {
+          const auto* prepared = artifacts_->header_prepared;
+          current[i] = prepared && prepared->receipt().current
+              ? prepared->receipt().current : data.header->expected();
+        }
+      } else current[i] = data.members->Capture(file.leaf, ArtifactMaximum(file.kind), out.error, true);
+    }
+    if (!out.error && (!current[i] || (current[i]->exists() &&
+        (out.error = ArtifactBytes(file.kind, current[i]->bytes()))))) {
+      if (!out.error) out.error = Conflict();
+    }
+    if (!out.error && file.kind != ProfileArtifactKind::kPackageHeader) {
+      const bool matches = cache_asset
+          ? current[i]->relative() == file.leaf
+          : ArtifactLeafMatches(file.kind, file.title, current[i]->relative());
+      if (!matches) out.error = Conflict();
+    }
     if (!out.error) {
       const auto& token = current[i];
       const bool before_matches = token->exists() == file.before_exists &&
@@ -1152,30 +1664,80 @@ GpdIntentAttempt ProfilePublicationIntentStore::AdvanceArtifacts() {
     }
   }
   if (attempt.error) { return attempt; } // All members preflight before mutation.
+  const auto guard_recovery_tree = [&] {
+    std::vector<std::shared_ptr<const HostStorageSnapshotToken>> receipts;
+    for (size_t i = 0; i < published_.size(); ++i) {
+      if (record.files[i].kind != ProfileArtifactKind::kPackageHeader && published_[i]) {
+        receipts.push_back(published_[i]);
+      }
+    }
+    return record.version == 7
+        ? recovery_tree->ValidateOwnPublicationsForMetadata(receipts, attempt.error)
+        : recovery_tree->ValidateAfterOwnPublications(receipts, attempt.error);
+  };
+  bool observed_prior_asset_move = false;
   for (size_t i = 0; i != record.files.size(); ++i) {
     const auto& file = record.files[i]; auto& out = attempt.files[i];
+    const bool cache_write = file.kind == ProfileArtifactKind::kAvatarAsset &&
+                             file.action != ProfileArtifactAction::kDelete;
     if (out.state == GpdIntentFileReceipt::State::kBefore) {
-      out.publication = file.action == ProfileArtifactAction::kDelete
-          ? data.members->Delete(*recovery_, expected[i])
-          : data.members->Publish(*recovery_, expected[i], file.intended);
+      out.publication = file.kind == ProfileArtifactKind::kPackageHeader
+          ? data.header->CommitCanonical(*data.members)
+          : file.action == ProfileArtifactAction::kDelete
+              ? data.members->Delete(*recovery_, expected[i])
+              : data.members->PublishInternal(*recovery_, expected[i], file.intended, nullptr,
+                                               cache_write && stop_during_avatar_asset_write);
       if (out.publication.published && out.publication.current) { published_[i] = out.publication.current; }
       out.error = out.publication.error;
       if (!out.error && !out.publication.durable) { out.error = Conflict(); }
       if (out.publication.current) { current[i] = out.publication.current; }
     } else if (published_[i]) {
-      out.retry = data.members->RetryDurability(published_[i]); out.error = out.retry.error;
-      if (out.retry.current) { current[i] = out.retry.current; }
+      out.retry = file.kind == ProfileArtifactKind::kPackageHeader
+          ? published_[i]->root()->RetrySnapshotDurability(published_[i])
+          : data.members->RetryDurability(published_[i]);
+      out.error = out.retry.error;
+      if (out.retry.current) {
+        current[i] = out.retry.current;
+        // Keep the exact latest SAME-set retry projection. Slot.last advances
+        // its actual current token too; retaining the old projection would
+        // make a second retry/real continuation falsely conflict with itself.
+        published_[i] = out.retry.current;
+      }
     } else {
-      out.observation = data.members->ObserveDurability(current[i]); out.error = out.observation.error;
+      out.observation = file.kind == ProfileArtifactKind::kPackageHeader
+          ? current[i]->root()->ObserveSnapshotDurability(*current[i])
+          : data.members->ObserveDurability(current[i]);
+      out.error = out.observation.error;
       if (!out.error && (!out.observation.matched || !out.observation.durable)) { out.error = Conflict(); }
+      observed_prior_asset_move |= recovered_ && cache_write;
     }
     if (out.error) { attempt.error = out.error; return attempt; }
+    if(stop_after_real_members && i+1+directory_step==stop_after_real_members) {
+      // A fixture can stop only AFTER this genuine effect/observation and its
+      // exact own receipt. No flags/receipts are manufactured for later rows.
+      attempt.error=std::make_error_code(std::errc::operation_canceled);return attempt;
+    }
   }
+  // A prior process may have entered the cross-directory rename before its
+  // source-parent barrier. Reconcile that parent once for the replayed set.
+  if (observed_prior_asset_move && (attempt.error = recovery_->root()->FlushDirectory())) return attempt;
   attempt.all_durable_sequentially_observed = true;
   // The typed CM member and all main members are rechecked under the SAME
   // genuine guard through Done publication, not only sequentially observed.
   {
-    auto batch = data.members->Validate(current, attempt.error); if (!batch) { return attempt; }
+    std::unique_ptr<HostStorageSnapshotBatch> batch;
+    if (recovery_tree) {
+      batch = guard_recovery_tree();
+    } else {
+      std::vector<std::shared_ptr<const HostStorageSnapshotToken>> main_current;
+      main_current.reserve(current.size());
+      for (size_t i = 0; i != current.size(); ++i) {
+        if (record.files[i].kind != ProfileArtifactKind::kPackageHeader) main_current.push_back(current[i]);
+      }
+      batch = data.members->Validate(std::move(main_current), attempt.error);
+    }
+    if (!batch) return attempt;
+    if ((attempt.error = CheckPublishedArtifactsWithSnapshotGuard(*batch))) return attempt;
     const auto bytes = ArtifactDone(record);
     const auto written = owner_->root()->WriteNewProfileDoneWithSnapshotGuard(*batch, attempt.done, bytes);
     attempt.error = written.error;
@@ -1186,7 +1748,259 @@ GpdIntentAttempt ProfilePublicationIntentStore::AdvanceArtifacts() {
   }
   const auto verified = Capture(*owner_, attempt.done, 56, attempt.error);
   if (!attempt.error && !Equal(verified->bytes(), ArtifactDone(record))) { attempt.error = Conflict(); }
-  attempt.done_durable = !attempt.error; return attempt;
+  attempt.done_durable = !attempt.error;
+  if(attempt.done_durable)completed_current_=std::move(current);
+  return attempt;
+}
+std::unique_ptr<HostStorageSnapshotBatch> ProfilePublicationIntentStore::ValidatePublishedModelBatch(
+    std::vector<std::shared_ptr<const HostStorageSnapshotToken>> tokens, std::error_code& error) const {
+  if (!artifacts_) return view_->ValidateSnapshotBatch(std::move(tokens), error);
+  const auto& members = artifacts_->admission->members();
+  if (artifacts_->record->version != 7) return members->Validate(std::move(tokens), error);
+  if (!artifacts_->recovery_tree) {
+    error = Conflict();
+    return {};
+  }
+  const auto receipts = CompletedOwnMemberTokens(error);
+  if (error) return {};
+  auto complete = artifacts_->recovery_tree->ValidateOwnPublicationsForMetadata(receipts, error);
+  if (!complete) return {};
+  return members->ProjectAvatarCacheModelBatch(std::move(complete), std::move(tokens), error);
+}
+
+std::error_code ProfilePublicationIntentStore::CheckPublishedArtifactsWithSnapshotGuard(
+    const HostStorageSnapshotBatch& batch) const {
+  if (!artifacts_) return {}; // Exact03 has no external artifact participant.
+  if (!artifacts_->record || !artifacts_->admission || !artifacts_->admission->data_) return Bad();
+  const auto& data = *artifacts_->admission->data_;
+  const auto& record = *artifacts_->record;
+  if (!data.owner || data.owner != owner_ || !data.members ||
+      data.members->base() != view_ || !SameBinding(data.binding, record.binding) ||
+      data.initialization_error) return data.initialization_error ? data.initialization_error : Bad();
+  if (!data.header) return record.version == 4 ? std::error_code{} : Bad();
+  if (record.version < 5) return Bad();
+  if (record.version == 7) {
+    if (!batch.whole_snapshot_) return Conflict();
+    const auto entries = batch.whole_snapshot_->layout().entries();
+    const auto directory = std::ranges::find(entries, record.cache_directory,
+                                              &ContentPackageTreeEntry::relative);
+    if (directory == entries.end() || !directory->directory ||
+        directory->file != record.cache_file) return Conflict();
+  }
+  const auto found = std::find_if(record.files.begin(), record.files.end(), [](const auto& file) {
+    return file.kind == ProfileArtifactKind::kPackageHeader;
+  });
+  if (found == record.files.end() || found->leaf != data.header->target()) return Bad();
+  const auto* prepared = artifacts_->header_prepared;
+  const auto current = prepared && prepared->receipt().current
+      ? prepared->receipt().current : data.header->expected();
+  const auto required = found->action == ProfileArtifactAction::kObserve
+      ? std::span<const uint8_t>(found->before) : std::span<const uint8_t>(found->intended);
+  if (!current || !current->exists() || !Equal(current->bytes(), required))
+    return std::make_error_code(std::errc::operation_in_progress);
+  return data.header->CheckWithSnapshotGuard(*data.members, batch, current);
+}
+struct ProfilePublicationIntentStore::PreparedContinuation::Data {
+  std::shared_ptr<ProfileArtifactAdmission> old,next;
+  std::vector<std::shared_ptr<const HostStorageSnapshotToken>> own_current;
+  std::shared_ptr<ContentMutationOwner::ProfileHeaderPublication> next_header;
+  std::unique_ptr<SnapshotPublicationSet::PreparedContinuation> members;
+  std::unique_ptr<ContentMutationOwner::ProfileHeaderPublication::PreparedContinuation> header;
+  // Release metadata locks before native guard and all real admission holders.
+  std::unique_lock<std::mutex> owner_lock;
+  bool applied=false,released=false;
+};
+ProfilePublicationIntentStore::PreparedContinuation::PreparedContinuation(
+    std::unique_ptr<Data> data):data_(std::move(data)) {}
+ProfilePublicationIntentStore::PreparedContinuation::~PreparedContinuation() {
+  ReleaseLocksAfterApply();
+}
+const std::shared_ptr<ProfileArtifactAdmission>&
+ProfilePublicationIntentStore::PreparedContinuation::predecessor() const {return data_->old;}
+const std::shared_ptr<ProfileArtifactAdmission>&
+ProfilePublicationIntentStore::PreparedContinuation::successor() const {return data_->next;}
+const HostStorageSnapshotBatch*
+ProfilePublicationIntentStore::PreparedContinuation::batch() const {
+  return data_->members?&data_->members->batch():nullptr;
+}
+std::unique_ptr<HostStorageContentSnapshot>
+ProfilePublicationIntentStore::PreparedContinuation::CaptureSuccessorSnapshot(
+    std::error_code& error) const {
+  error.clear();
+  if(data_->applied || data_->released || !data_->members || !data_->header ||
+      !data_->owner_lock.owns_lock()) {
+    error=std::make_error_code(std::errc::operation_canceled);return {};
+  }
+  return data_->members->CaptureSuccessorSnapshot(error);
+}
+std::error_code ProfilePublicationIntentStore::PreparedContinuation::Join(
+    const HostStorageContentSnapshot& captured) {
+  if(global_critical_region::is_held_by_current_thread())return std::make_error_code(std::errc::operation_would_block);
+  if(data_->applied || data_->released || data_->members || !data_->old || !data_->next ||
+      !data_->next_header || data_->next->data_->initialization_error)
+    return std::make_error_code(std::errc::operation_not_permitted);
+  std::error_code error;
+  auto members=data_->old->members()->PrepareContinuation(captured,data_->own_current,error);
+  if(!members)return error;
+  auto header=data_->old->header()->PrepareContinuation(*data_->old->members(),
+      members->successor(),members->batch(),data_->next_header,error);
+  if(!header)return error;
+  std::unique_lock owner(data_->old->data_->owner->mutex_,std::try_to_lock);
+  if(!owner.owns_lock())return std::make_error_code(std::errc::device_or_resource_busy);
+  if(!data_->old->data_->accepting.load(std::memory_order_acquire) ||
+      data_->next->data_->accepting.load(std::memory_order_acquire) ||
+      data_->old->data_->initialization_error || data_->next->data_->initialization_error)
+    return std::make_error_code(std::errc::operation_canceled);
+  // All storage IO/creation preceded this actual batch. Rebind only exact
+  // projection tokens minted by its SAME owned member continuation.
+  auto& next=*data_->next->data_;
+  for(auto& expected:next.expected) {
+    if(expected.kind==ProfileArtifactKind::kPackageHeader) {
+      expected.token=data_->next_header->expected();continue;
+    }
+    const auto found=std::find_if(members->before().begin(),members->before().end(),
+        [&](const auto& token){return token->relative()==expected.token->relative();});
+    if(found==members->before().end())return Bad();
+    expected.token=*found;
+  }
+  next.members=members->successor();next.header=data_->next_header;
+  data_->members=std::move(members);data_->header=std::move(header);
+  data_->owner_lock=std::move(owner);return {};
+}
+bool ProfilePublicationIntentStore::PreparedContinuation::Apply() noexcept {
+  if(data_->applied || data_->released || !data_->members || !data_->header ||
+      !data_->owner_lock.owns_lock())return false;
+  // This first actual custody cut is the only remaining refusal. A failure
+  // transfers nothing; the later participant swaps have no fallible step.
+  if(!data_->members->Apply())return false;
+  data_->header->Apply();
+  data_->old->data_->accepting.store(false,std::memory_order_release);
+  data_->next->data_->accepting.store(true,std::memory_order_release);
+  data_->applied=true;return true;
+}
+void ProfilePublicationIntentStore::PreparedContinuation::ReleaseLocksAfterApply() noexcept {
+  if(data_->released)return;
+  if(data_->owner_lock.owns_lock())data_->owner_lock.unlock();
+  if(data_->header)data_->header->ReleaseLocksAfterApply();
+  if(data_->members)data_->members->ReleaseLocksAfterApply();
+  data_->released=true;
+}
+std::unique_ptr<ProfilePublicationIntentStore::PreparedContinuation>
+ProfilePublicationIntentStore::PreparedContinuation::RetryAfterReleasedAttempt(
+    std::error_code& error) const {
+  error.clear();
+  if(global_critical_region::is_held_by_current_thread()) {
+    error=std::make_error_code(std::errc::operation_would_block);return {};
+  }
+  if(!data_->released || data_->applied || !data_->old || !data_->next ||
+      !data_->old->data_ || !data_->next->data_ || !data_->next_header ||
+      !data_->old->data_->accepting.load(std::memory_order_acquire) ||
+      data_->next->data_->accepting.load(std::memory_order_acquire)) {
+    error=std::make_error_code(std::errc::operation_not_permitted);return {};
+  }
+  // A real partial stage/initialization failure stays factual. Rejoining an
+  // abandoned metadata preparation cannot normalize or recreate that artifact.
+  if(data_->old->data_->initialization_error || data_->next->data_->initialization_error) {
+    error=data_->old->data_->initialization_error?data_->old->data_->initialization_error:
+        data_->next->data_->initialization_error;return {};
+  }
+  try {
+    auto next=std::make_unique<Data>();next->old=data_->old;next->next=data_->next;
+    next->next_header=data_->next_header;next->own_current=data_->own_current;
+    return std::unique_ptr<PreparedContinuation>(new PreparedContinuation(std::move(next)));
+  }catch(const std::bad_alloc&){error=std::make_error_code(std::errc::not_enough_memory);return {};}
+}
+std::vector<std::shared_ptr<const HostStorageSnapshotToken>>
+ProfilePublicationIntentStore::CompletedOwnMemberTokens(std::error_code& error) const {
+  error.clear();
+  if(global_critical_region::is_held_by_current_thread()) {
+    error=std::make_error_code(std::errc::operation_would_block);return {};
+  }
+  if(!owner_ || !artifacts_ || !artifacts_->record || !artifacts_->admission ||
+      !artifacts_->admission->data_) {
+    error=std::make_error_code(std::errc::operation_in_progress);return {};
+  }
+  std::unique_lock held(owner_->mutex_,std::try_to_lock);
+  if(!held.owns_lock()){error=std::make_error_code(std::errc::device_or_resource_busy);return {};}
+  const auto& admission=*artifacts_->admission->data_;
+  const auto& files=artifacts_->record->files;
+  if(!admission.accepting.load(std::memory_order_acquire) || admission.initialization_error ||
+      completed_current_.size()!=files.size() || completed_current_.empty() ||
+      published_.size()!=files.size()) {
+    error=admission.initialization_error?admission.initialization_error:
+        std::make_error_code(std::errc::operation_in_progress);return {};
+  }
+  try {
+    std::vector<std::shared_ptr<const HostStorageSnapshotToken>> out;
+    out.reserve(files.size());
+    for(size_t i=0;i<files.size();++i) {
+      if(!completed_current_[i]){error=Bad();return {};}
+      if(files[i].kind==ProfileArtifactKind::kPackageHeader || !published_[i])continue;
+      const bool matches = files[i].kind == ProfileArtifactKind::kAvatarAsset
+          ? published_[i]->relative() == files[i].leaf
+          : ArtifactLeafMatches(files[i].kind, files[i].title, published_[i]->relative());
+      if(published_[i]!=completed_current_[i] || files[i].action==ProfileArtifactAction::kObserve ||
+          !matches) {
+        error=Conflict();return {};
+      }
+      out.push_back(published_[i]);
+    }
+    return out;
+  }catch(const std::bad_alloc&){error=std::make_error_code(std::errc::not_enough_memory);return {};}
+}
+std::unique_ptr<ProfilePublicationIntentStore::PreparedContinuation>
+ProfilePublicationIntentStore::PrepareContinuationArtifacts(std::error_code& error) {
+  error.clear();
+  if(global_critical_region::is_held_by_current_thread()) {
+    error=std::make_error_code(std::errc::operation_would_block);return {};
+  }
+  if(!artifacts_ || !artifacts_->record || artifacts_->record->version<5 ||
+      !artifacts_->admission || !artifacts_->admission->data_ ||
+      completed_current_.size()!=artifacts_->record->files.size() || completed_current_.empty()) {
+    error=std::make_error_code(std::errc::operation_in_progress);return {};
+  }
+  const auto& old=artifacts_->admission;
+  if(!old->data_->accepting.load(std::memory_order_acquire) || old->data_->initialization_error ||
+      !old->header() || !old->members() || !old->data_->target || old->data_->thumbnail) {
+    error=std::make_error_code(std::errc::operation_canceled);return {};
+  }
+  auto own_current=CompletedOwnMemberTokens(error);
+  if(error)return {};
+  try {
+    auto data=std::make_unique<PreparedContinuation::Data>();data->old=old;
+    data->own_current=std::move(own_current);
+    auto next=std::make_shared<ProfileArtifactAdmission::Data>();
+    next->accepting.store(false,std::memory_order_relaxed);
+    next->owner=old->data_->owner;next->recovery=old->data_->recovery;
+    next->metadata_owner=old->data_->metadata_owner;next->binding=old->data_->binding;
+    next->target=old->data_->target; // SAME actual flock, never AcquireTarget.
+    next->expected=old->expected();
+    data->next=std::shared_ptr<ProfileArtifactAdmission>(new ProfileArtifactAdmission(next));
+    std::shared_ptr<const HostStorageSnapshotToken> header;
+    for(size_t i=0;i<artifacts_->record->files.size();++i) {
+      if(!completed_current_[i]){error=Bad();return {};}
+      if(artifacts_->record->files[i].kind==ProfileArtifactKind::kPackageHeader)header=completed_current_[i];
+    }
+    if(!header){error=Bad();return {};}
+    // A genuine durability retry may return another observation token for
+    // the same physical Header. Its issued CM participant retains the exact
+    // original CAS token used by its external-header join; use that token,
+    // not an arbitrary equal path recapture or a caller-supplied replacement.
+    const auto retained=old->header()->RetainedPublishedCacheToken(error);
+    if(!retained)return {};
+    if(retained->info().file_id!=header->info().file_id ||
+        retained->info().filesystem_id!=header->info().filesystem_id ||
+        !Equal(retained->bytes(),header->bytes())){error=Conflict();return {};}
+    header=retained;
+    auto issued=std::unique_ptr<PreparedContinuation>(new PreparedContinuation(std::move(data)));
+    issued->data_->next_header=old->header()->PrepareSuccessorArtifacts(header,error);
+    next->header=issued->data_->next_header;
+    next->initialization_error=error;
+    // Preserve any actually created successor stage even on failure. The
+    // existing parent keeps this result until real cleanup/recovery; no abort
+    // or completed next epoch is claimed by object destruction.
+    return issued;
+  } catch(const std::bad_alloc&) {error=std::make_error_code(std::errc::not_enough_memory);return {};}
 }
 std::error_code ProfilePublicationIntentStore::ReplayBeforeGuestAdmission(
     std::shared_ptr<const ProfileIntentOwner> owner,

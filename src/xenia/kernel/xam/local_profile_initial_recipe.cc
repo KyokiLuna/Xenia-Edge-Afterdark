@@ -39,10 +39,25 @@ std::error_code CheckPicture(const TileService::OwnedPng& png,uint32_t side) {
       ? std::error_code{} : Error(std::errc::bad_message);
 }
 }  // namespace
+std::optional<XCONTENT_AGGREGATE_DATA> DescribeLooseLocalProfile(
+    const X_XAMACCOUNTINFO& account, uint64_t xuid) {
+  const auto name = xe::string_util::read_u16string_and_swap(
+      account.gamertag, xe::countof(account.gamertag));
+  if (!xuid || !NameValid(name)) { return {}; }
+  XCONTENT_AGGREGATE_DATA descriptor{};
+  descriptor.content_type = XContentType::kProfile;
+  descriptor.title_id = kDashboardID;
+  descriptor.xuid = xuid;
+  descriptor.set_file_name(fmt::format("{:016X}", xuid));
+  descriptor.set_display_name(name);
+  return descriptor;
+}
+
 std::optional<LocalProfileInitialRecipe> BuildInitialLocalProfile(
     const X_XAMACCOUNTINFO& account, uint64_t xuid,
     std::shared_ptr<const vfs::InstalledSystemSource::Snapshot> installed,
-    uint32_t preset_index, uint32_t stock_picture_index, std::error_code& error) {
+    uint32_t preset_index, uint32_t stock_picture_index, std::error_code& error,
+    InitialProfileAccountProducer account_producer) {
   error.clear();
   if (global_critical_region::is_held_by_current_thread()) {
     error=Error(std::errc::device_or_resource_busy); return {};
@@ -57,9 +72,8 @@ std::optional<LocalProfileInitialRecipe> BuildInitialLocalProfile(
       account.GetSubscriptionTier()!=X_XAMACCOUNTINFO::kSubscriptionTierNone) {
     error=Error(std::errc::operation_not_supported); return {};
   }
-  const auto name=xe::string_util::read_u16string_and_swap(
-      account.gamertag,xe::countof(account.gamertag));
-  if (!NameValid(name)) { error=Error(std::errc::invalid_argument); return {}; }
+  const auto descriptor = DescribeLooseLocalProfile(account, xuid);
+  if (!descriptor) { error=Error(std::errc::invalid_argument); return {}; }
   try {
     const auto presets=StockAvatarPresets::Capture(installed,error);
     if (!presets) { return {}; }
@@ -80,16 +94,21 @@ std::optional<LocalProfileInitialRecipe> BuildInitialLocalProfile(
     // Same new-retail Account format as ProfileAccountWriter::Create. New
     // account bytes contain the complete input struct. No existing suffix or
     // devkit flavor is inferred/replaced; this is not a repair operation.
-    std::vector<uint8_t> account_bytes(ProfileAccountSnapshot::kPrefixBytes);
-    ProfileManager::EncryptAccountFile(&account,account_bytes.data(),false);
-    X_XAMACCOUNTINFO verified{};
-    if (!ProfileManager::DecryptAccountFile(account_bytes,&verified,false) ||
-        std::memcmp(&verified,&account,sizeof(account))) {
-      error=Error(std::errc::bad_message); return {};
+    std::vector<uint8_t> account_bytes;
+    if (account_producer == InitialProfileAccountProducer::kHost) {
+      account_bytes.resize(ProfileAccountSnapshot::kPrefixBytes);
+      ProfileManager::EncryptAccountFile(&account, account_bytes.data(), false);
+      X_XAMACCOUNTINFO verified{};
+      if (!ProfileManager::DecryptAccountFile(account_bytes, &verified, false) ||
+          std::memcmp(&verified, &account, sizeof(account))) {
+        error = Error(std::errc::bad_message);
+        return {};
+      }
     }
     auto appearance=preset->appearance;  // Never mutate the installed preset.
     if ((error=NormalizeAvatarManifest(appearance,xuid))) { return {}; }
     GpdInfoProfile dashboard;
+    dashboard.InitializeMissingLocalSyncData();
     // Recovered native17559 missing-setting defaults, not current legacy Gold
     // fallback or a blanket persisted collection of zero/empty binary records.
     const std::array<std::pair<UserSettingId,int32_t>,5> defaults = {{
@@ -126,13 +145,10 @@ std::optional<LocalProfileInitialRecipe> BuildInitialLocalProfile(
     }
     LocalProfileInitialRecipe out;
     out.presets=presets; out.preset_index=preset_index;
-    out.descriptor.device_id=0;  // Selected managed source fills actual device.
-    out.descriptor.content_type=XContentType::kProfile;
-    out.descriptor.title_id=kDashboardID;
-    out.descriptor.xuid=xuid;
-    out.descriptor.set_file_name(fmt::format("{:016X}",xuid));
-    out.descriptor.set_display_name(name);
-    out.members.push_back({"Account",std::move(account_bytes),false});
+    out.descriptor = *descriptor;  // CM fills the selected device.
+    if (!account_bytes.empty()) {
+      out.members.push_back({"Account", std::move(account_bytes), false});
+    }
     out.members.push_back({"FFFE07D1.gpd",std::move(dashboard_bytes),false});
     out.members.push_back({"tile_64.png",std::move(large.bytes),false});
     out.members.push_back({"tile_32.png",std::move(small.bytes),false});

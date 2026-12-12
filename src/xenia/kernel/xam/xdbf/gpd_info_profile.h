@@ -29,6 +29,9 @@ class GpdInfoProfile : public GpdInfo {
 
   ~GpdInfoProfile() = default;
 
+  bool NeedsLocalSyncData() const;
+  void InitializeMissingLocalSyncData();
+
   void AddNewTitle(const SpaInfo* title_data);
   // SPA-less overload. achievement_count / total_gamerscore default to 0
   // and get filled in on the next real launch via UpdateProfileGpd.
@@ -52,6 +55,9 @@ class GpdInfoProfile : public GpdInfo {
     std::filesystem::path path;
   };
   std::vector<DiscInfo> GetTitleDiscs(uint32_t title_id) const;
+
+ private:
+  bool CanInitializeLocalSyncData(GpdSection section) const;
 };
 
 }  // namespace xam

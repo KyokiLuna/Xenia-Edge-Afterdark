@@ -5400,6 +5400,17 @@ when either proof fails. The source package stays reserved while
 retirement is unresolved. The native storage adapter shares this path
 for unchanged-owner, managed folder Move.
 
+The Linux Release base test exercised interruption before retirement, a
+matching destination after restart, a same-number replacement device,
+changes to the destination both before and after restart, and a source
+rewrite with unchanged length and modification time. It also confirmed
+that a durable retirement can finish during source-only restart. The
+kernel test persisted an ordinary save on managed HDD, moved it to USB,
+then reopened the destination save after restart and verified the original
+HDD row was gone. See
+`r26-managed-move-retirement-r5/move-only/result.json` for both executable
+and log hashes.
+
 Stock Dashboard dispatch through FE/`2000C` still needs the original
 Task, callbacks, and completion wired to that adapter. Packed STFS Move,
 SVOD companion transfers, owner changes and move-only preparation

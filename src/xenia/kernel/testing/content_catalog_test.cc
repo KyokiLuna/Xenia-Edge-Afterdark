@@ -16,13 +16,17 @@
 #include "xenia/emulator.h"
 #include "xenia/cpu/export_resolver.h"
 #include "xenia/cpu/ppc/ppc_context.h"
+#include "xenia/cpu/processor.h"
+#include "xenia/cpu/raw_module.h"
 #include "xenia/cpu/thread_state.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/xfile.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 #include "xenia/kernel/xenumerator.h"
 #include "xenia/kernel/testing/isolated_kernel_runtime_settings.h"
 #include "xenia/kernel/native_content_transfer_storage.h"
+#include "xenia/kernel/native_content_transfer_progress.h"
 #include "xenia/vfs/file.h"
 
 #include <algorithm>
@@ -48,6 +52,15 @@
 DECLARE_int32(license_mask);
 
 namespace xe::kernel::test {
+class NativeContentTransferProgressTestAccess {
+ public:
+  static auto Create(KernelState& kernel, cpu::ThreadState& thread,
+      const NativeContentTransferRequest& request, std::shared_ptr<vfs::Device> source,
+      std::shared_ptr<vfs::Device> destination, X_RESULT& status) {
+    return NativeContentTransferProgress::CreateForCallback(
+        kernel, thread, request, std::move(source), std::move(destination), status);
+  }
+};
 class NativeManagedFormatFrontdoorTestAccess {
  public:
   using Lineage = NativeManagedFormatFrontdoor::Lineage;
@@ -2152,7 +2165,8 @@ struct ContentRestartRuntime {
   xe::kernel::test::IsolatedKernelRuntimeSettings settings;
   CatalogScratch scratch;
   std::unique_ptr<Emulator> emulator;
-  ContentRestartRuntime() {
+  explicit ContentRestartRuntime(bool execute_guest = false) {
+    if (execute_guest) { ::cvars::cpu = "any"; }
     REQUIRE(std::filesystem::create_directory(scratch.root / "content"));
     REQUIRE(std::filesystem::create_directory(scratch.root / "cache"));
     REQUIRE(KernelState::shared() == nullptr);
@@ -2811,6 +2825,140 @@ TEST_CASE("Managed copy honors the captured catalog row and selected device",
   }
 }
 
+TEST_CASE("Stock transfer callback sees live guest files and cancels managed Move",
+          "[.native_transfer_stock_files]") {
+  const auto* image_path = std::getenv("XENIA_TEST_NATIVE_TRANSFER_DASH");
+  REQUIRE(image_path);
+  constexpr uint32_t callback = 0x922FDB00;
+  constexpr uint32_t image_base = 0x92000000;
+  constexpr uint32_t code_page = callback & ~0xFFFu;
+  ContentRestartRuntime runtime(true);
+  auto& kernel = *runtime.emulator->kernel_state();
+  auto& memory = *kernel.memory();
+  auto& processor = *kernel.processor();
+  REQUIRE(memory.LookupHeap(code_page)->AllocFixed(code_page, 0x1000, 0x1000,
+      kMemoryAllocationReserve | kMemoryAllocationCommit,
+      kMemoryProtectRead | kMemoryProtectWrite));
+  std::ifstream image(image_path, std::ios::binary);
+  REQUIRE(image.seekg(callback - image_base));
+  REQUIRE(image.read(memory.TranslateVirtual<char*>(callback), 0x40));
+  auto code = std::make_unique<cpu::RawModule>(&processor);
+  code->SetAddressRange(callback, 0x40);
+  REQUIRE(processor.AddModule(std::move(code)));
+  constexpr uint32_t stack_size = 64 * 1024;
+  const auto stack = memory.SystemHeapAlloc(stack_size);
+  const auto progress_address = memory.SystemHeapAlloc(0x200);
+  REQUIRE(stack);
+  REQUIRE(progress_address);
+  cpu::ThreadState thread(&processor, 0x100, stack + stack_size);
+  auto* progress_bytes = memory.TranslateVirtual<uint8_t*>(progress_address);
+  std::memset(progress_bytes, 0, 0x200);
+
+  const auto usb_root = runtime.scratch.root / "transfer-usb";
+  REQUIRE(std::filesystem::create_directory(usb_root));
+  const ContentSource usb_definition{
+      "transfer-usb", 3, DeviceType::USBMASS, ContentSourceKind::kManaged,
+      usb_root, "\\TransferUsbContent", u"Transfer USB", false, 0,
+      "\\TransferUsb", {}, runtime.scratch.root};
+  REQUIRE(runtime.content().RegisterManagedSource(usb_definition));
+  const auto hdd = runtime.content().sources().Source("hdd");
+  const auto usb = runtime.content().sources().Source("transfer-usb");
+  REQUIRE(hdd);
+  REQUIRE(usb);
+  const auto file_device = [&](const ContentSourceState& source) {
+    auto device = std::make_shared<vfs::HostPathDevice>(
+        source.source.guest_root, source.source.root, false, false, "FATX",
+        source.storage);
+    REQUIRE(device->Initialize());
+    REQUIRE(device->SetStorageVolume(
+        runtime.content().sources().CaptureStorageVolume(source)));
+    return device;
+  };
+  auto origin = file_device(*hdd);
+  auto target = file_device(*usb);
+
+  const auto save = runtime.Save("transfer-guest-handles");
+  REQUIRE(runtime.content().CreateContent("NativeProgress", 1, save) == X_ERROR_SUCCESS);
+  const std::vector<uint8_t> payload((2u << 16) + 37, 0xD3);
+  WriteRestartPayload(runtime, "NativeProgress", payload);
+  REQUIRE(runtime.content().CloseContent("NativeProgress") == X_ERROR_SUCCESS);
+  ContentCatalogLocation location;
+  REQUIRE(runtime.content().CaptureContentLocation(1, save, location) == X_ERROR_SUCCESS);
+  auto expected = usb_root / location.package_path.lexically_relative(hdd->source.root);
+
+  NativeContentTransferRequest request{};
+  request.kind = NativeContentTransferKind::kMove;
+  request.progress_callback = callback;
+  request.progress_context = progress_address;
+  request.original_overlap = progress_address + 0xE0;
+  X_RESULT status;
+  auto progress = xe::kernel::test::NativeContentTransferProgressTestAccess::Create(
+      kernel, thread, request, origin, target, status);
+  REQUIRE(progress);
+  REQUIRE(status == X_ERROR_SUCCESS);
+
+  class InspectTransfer final : public filesystem::ContentPackageTransferObserver {
+   public:
+    InspectTransfer(KernelState& kernel, NativeContentTransferProgress& progress,
+                    uint8_t* progress_bytes)
+        : kernel(kernel), progress(progress), progress_bytes(progress_bytes) {}
+    Decision Report(const filesystem::ContentPackageTransferEvent& event) noexcept override {
+      if (event.bytes_transferred) { progress_bytes[0x11D] = 1; }
+      const auto decision = progress.Report(event);
+      if (event.bytes_transferred || duplicate) { return decision; }
+      try {
+        for (const auto& file : kernel.object_table()->GetObjectsByType<XFile>()) {
+          if (file->name() != "marker.bin") { continue; }
+          vfs::File::Information info{};
+          const auto queried = file->file()->QueryInformation(&info);
+          if (file->file_access() & vfs::FileAccess::kFileReadData) {
+            source_handle = file->handle();
+            source_live = queried == X_STATUS_SUCCESS && info.end_of_file == event.file_bytes;
+            duplicated = kernel.object_table()->DuplicateHandle(source_handle, &duplicate);
+          } else {
+            destination_handle = file->handle();
+            destination_live = queried == X_STATUS_SUCCESS && info.end_of_file == 0;
+          }
+        }
+      } catch (...) { return Decision::kAbort; }
+      return decision;
+    }
+    void CloseFile() noexcept override { progress.CloseFile(); }
+    KernelState& kernel;
+    NativeContentTransferProgress& progress;
+    uint8_t* progress_bytes;
+    X_HANDLE source_handle = 0, destination_handle = 0, duplicate = 0;
+    X_STATUS duplicated = X_STATUS_UNSUCCESSFUL;
+    bool source_live = false, destination_live = false;
+  } inspect(kernel, *progress, progress_bytes);
+
+  CHECK(runtime.content().MoveManagedContent(location, *usb, nullptr, nullptr,
+                                              &inspect) == X_ERROR_CANCELLED);
+  CHECK(progress->status() == X_ERROR_ABORTED);
+  CHECK(inspect.source_live);
+  CHECK(inspect.destination_live);
+  REQUIRE(inspect.source_handle);
+  REQUIRE(inspect.destination_handle);
+  REQUIRE(inspect.duplicated == X_STATUS_SUCCESS);
+  CHECK_FALSE(kernel.object_table()->LookupObject<XFile>(inspect.source_handle));
+  CHECK_FALSE(kernel.object_table()->LookupObject<XFile>(inspect.destination_handle));
+  const auto retained = kernel.object_table()->LookupObject<XFile>(inspect.duplicate);
+  REQUIRE(retained);
+  vfs::File::Information expired{};
+  CHECK(retained->file()->QueryInformation(&expired) == X_STATUS_INVALID_HANDLE);
+  CHECK(kernel.object_table()->ReleaseHandle(inspect.duplicate) == X_STATUS_SUCCESS);
+  CHECK(xe::load_and_swap<uint64_t>(progress_bytes + 0x38) == (1u << 16));
+  CHECK(runtime.content().IsContentLocationCurrent(location));
+  CHECK_FALSE(std::filesystem::exists(expected));
+  REQUIRE(runtime.content().MoveManagedContent(location, *usb) == X_ERROR_SUCCESS);
+  auto usb_save = save;
+  usb_save.device_id = 3;
+  uint32_t license = 0;
+  REQUIRE(runtime.content().OpenContent("MovedAfterCallback", 1, usb_save,
+                                        license) == X_ERROR_SUCCESS);
+  ReadRestartPayload(runtime, "MovedAfterCallback", payload);
+}
+
 TEST_CASE("Managed Copy preserves a supplied packed STFS package across restart",
           "[.][kernel][content][catalog][managed_copy_supplied]") {
   const auto* path = std::getenv("XENIA_TEST_MANAGED_STFS_PACKAGE");
@@ -2855,6 +3003,33 @@ TEST_CASE("Managed Copy preserves a supplied packed STFS package across restart"
                 *hdd, descriptor, location) == X_ERROR_SUCCESS);
     REQUIRE(location.package_path == original_path);
     REQUIRE_FALSE(location.directory);
+    class StopAfterChunk final : public filesystem::ContentPackageTransferObserver {
+     public:
+      Decision Report(const filesystem::ContentPackageTransferEvent& event) noexcept override {
+        std::error_code error;
+        const auto source = event.source.QueryInfo(error);
+        const auto destination = event.destination.QueryInfo(error);
+        handles_current &= source && destination && !error &&
+                           source->size == event.file_bytes &&
+                           destination->size == event.bytes_transferred;
+        ++calls;
+        bytes = event.bytes_transferred;
+        return bytes ? Decision::kAbort : Decision::kContinue;
+      }
+      void CloseFile() noexcept override { ++closed; }
+      bool handles_current = true;
+      unsigned calls = 0, closed = 0;
+      uint64_t bytes = 0;
+    } stop;
+    CHECK(runtime.content().CopyManagedContent(location, *usb, nullptr,
+          nullptr, &stop) == X_ERROR_CANCELLED);
+    CHECK(stop.handles_current);
+    CHECK(stop.calls == 2);
+    CHECK(stop.closed == 1);
+    CHECK(stop.bytes == (64u << 10));
+    CHECK_FALSE(std::filesystem::exists(usb_root / relative));
+    CHECK(runtime.content().IsContentLocationCurrent(location));
+
     std::atomic<uint64_t> progress{0};
     REQUIRE(runtime.content().CopyManagedContent(location, *usb, nullptr,
                                                  &progress) == X_ERROR_SUCCESS);

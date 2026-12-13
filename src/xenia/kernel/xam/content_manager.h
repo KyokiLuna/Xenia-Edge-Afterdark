@@ -672,11 +672,13 @@ class ContentManager {
   X_RESULT CopyManagedContent(const ContentCatalogLocation&,
       const ContentSourceState& selected_destination,
       const std::atomic<bool>* canceled = nullptr,
-      std::atomic<uint64_t>* progress = nullptr);
+      std::atomic<uint64_t>* progress = nullptr,
+      filesystem::ContentPackageTransferObserver* observer = nullptr);
   X_RESULT MoveManagedContent(const ContentCatalogLocation&,
       const ContentSourceState& selected_destination,
       const std::atomic<bool>* canceled = nullptr,
-      std::atomic<uint64_t>* progress = nullptr);
+      std::atomic<uint64_t>* progress = nullptr,
+      filesystem::ContentPackageTransferObserver* observer = nullptr);
   // Owns only opened native input and exact managed destination authorities;
   // never retains this manager or a Kernel pointer after preparation.
   class PreparedImport final {
@@ -770,7 +772,7 @@ class ContentManager {
                            BorrowedContentMountDiagnostic*) const;
   X_RESULT TransferManagedContent(const ContentCatalogLocation&,
       const ContentSourceState&, bool move, const std::atomic<bool>*,
-      std::atomic<uint64_t>*);
+      std::atomic<uint64_t>*, filesystem::ContentPackageTransferObserver*);
   std::array<std::shared_ptr<PackageAdmission>, 2> ClaimTransferPackages(
       const std::filesystem::path& source,
       const std::filesystem::path& destination, bool move);

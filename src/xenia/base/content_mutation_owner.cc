@@ -2468,21 +2468,32 @@ std::error_code ContentMutationOwner::FolderTransferSource::CheckCurrent() const
 
 FileIoResult ContentMutationOwner::FolderTransferSource::Read(
     size_t member, uint64_t offset, std::span<uint8_t> buffer) {
-  auto error = CheckCurrent();
-  if (error) { return {error, 0}; }
   if (member >= members_.size() || members_[member].directory ||
       offset > SIZE_MAX || offset > members_[member].size ||
       buffer.size() > members_[member].size - offset) {
     return {Error(std::errc::invalid_argument), 0};
   }
+  std::error_code error;
+  if (!BorrowTransferMember(member, error)) { return {error, 0}; }
+  return file_->ReadResult(size_t(offset), buffer);
+}
+
+FileHandle* ContentMutationOwner::FolderTransferSource::BorrowTransferMember(
+    size_t member, std::error_code& error) {
+  error = CheckCurrent();
+  if (error) { return nullptr; }
+  if (member >= members_.size() || members_[member].directory) {
+    error = Error(std::errc::invalid_argument);
+    return nullptr;
+  }
   if (!file_ || open_member_ != member) {
     file_.reset();
     // The root of a folder is already implicit in the stream destination.
     file_ = package_view_->OpenTransferSourceFile(*tree_, member + 1, error);
-    if (!file_) { return {error, 0}; }
+    if (!file_) { return nullptr; }
     open_member_ = member;
   }
-  return file_->ReadResult(size_t(offset), buffer);
+  return file_.get();
 }
 
 std::error_code ContentMutationOwner::FolderTransferSource::CheckCompleteRead() {
@@ -2704,7 +2715,8 @@ ContentMutationOwner::CreateStreamWithCustody(
     std::shared_ptr<const HostStorageSnapshotToken> header_before,
     std::span<const uint8_t> header, ContentPackageStreamSource& source,
     std::shared_ptr<const HostStorageRoot> admission_root,
-    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress) {
+    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress,
+    ContentPackageTransferObserver* observer) {
   HeldStreamPublication result;
   if (!admission_root) {
     result.receipt.error = Error(std::errc::invalid_argument);
@@ -2721,7 +2733,7 @@ ContentMutationOwner::CreateStreamWithCustody(
   }
   result.receipt = StreamInternal(package, std::move(header_before), header,
                                   source, canceled, progress, UINT64_MAX, {},
-                                  nullptr, 0, custody.get());
+                                  nullptr, 0, custody.get(), false, 0, observer);
   if (result.receipt.complete) {
     result.custody = std::move(custody);
   }
@@ -2907,7 +2919,8 @@ ContentMutationOwner::CreatePackedStreamWithCustody(
     const std::filesystem::path& package, ContentPackageStreamSource& source,
     std::shared_ptr<const HostStorageRoot> admission_root,
     const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress,
-    uint64_t stop_after_bytes, unsigned stop_publication) {
+    uint64_t stop_after_bytes, unsigned stop_publication,
+    ContentPackageTransferObserver* observer) {
   HeldStreamPublication result;
   if (!admission_root) {
     result.receipt.error = Error(std::errc::invalid_argument);
@@ -2918,7 +2931,7 @@ ContentMutationOwner::CreatePackedStreamWithCustody(
   custody->admission_root_ = std::move(admission_root);
   result.receipt = StreamInternal(package, {}, {}, source, canceled, progress,
                                   stop_after_bytes, {}, nullptr, 0,
-                                  custody.get(), true, stop_publication);
+                                  custody.get(), true, stop_publication, observer);
   if (result.receipt.complete) {
     result.custody = std::move(custody);
   }
@@ -2933,12 +2946,13 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
     uint64_t stop_after_bytes, std::optional<uint64_t> space_ceiling,
     std::atomic<bool>* cancel_after_authentication,
     unsigned preparation_boundary, StreamPublicationCustody* custody,
-    bool packed, unsigned stop_publication) {
+    bool packed, unsigned stop_publication,
+    ContentPackageTransferObserver* observer) {
   Receipt receipt;
   if (xe::global_critical_region::is_held_by_current_thread()) {
     receipt.error = Error(std::errc::operation_not_permitted); return receipt;
   }
-  std::lock_guard operation(operation_mutex_); Active active(active_);
+  std::unique_lock operation(operation_mutex_); Active active(active_);
   auto& error = receipt.error;
   error = CheckCurrent();
   if (!error && (!ready() || active_.load(std::memory_order_acquire) != 1)) {
@@ -2969,6 +2983,12 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
   }
   if (!error && canceled && canceled->load(std::memory_order_acquire)) { error = Error(std::errc::operation_canceled); }
   if (error) { return receipt; }
+  auto* transfer_reader = observer
+      ? dynamic_cast<ContentPackageTransferReader*>(&source) : nullptr;
+  if (observer && !transfer_reader) {
+    error = Error(std::errc::operation_not_supported);
+    return receipt;
+  }
   // A bounded metadata snapshot, never a detached aggregate payload.
   const auto supplied = source.members();
   if (packed && (supplied.size() != 1 || supplied.front().directory ||
@@ -3106,7 +3126,14 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
   receipt.stream_admitted_durable = true;
   if (progress) { progress->store(0, std::memory_order_release); }
   uint64_t transferred = 0;
-  std::vector<uint8_t> buffer(1u << 20);
+  std::vector<uint8_t> buffer(observer ? 64u << 10 : 1u << 20);
+  const auto with_observer = [&](auto&& notify) {
+    transfer_callback_live_ = true;
+    operation.unlock();
+    notify();
+    operation.lock();
+    transfer_callback_live_ = false;
+  };
   for (size_t index = 0; index != members.size() && !error; ++index) {
     const auto& member = members[index];
     if (member.directory) { continue; }
@@ -3119,6 +3146,36 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
         opened->links != 1 || opened->size || opened->file_id != admitted->entry.file) {
       if (!error) { error = Error(std::errc::state_not_recoverable); } break;
     }
+    FileHandle* input = transfer_reader
+        ? transfer_reader->BorrowTransferMember(index, error) : nullptr;
+    if (transfer_reader && !input) {
+      if (!error) { error = Error(std::errc::io_error); }
+      break;
+    }
+    using Decision = ContentPackageTransferObserver::Decision;
+    bool quiet = false;
+    bool interrupted = false;
+    // Native descriptor handles can have no pathname at all. Preserve the
+    // member's actual package-relative name, including for private raw stages.
+    std::filesystem::path callback_path;
+    if (input) {
+      callback_path = packed ? record.package : record.package / member.relative;
+    }
+    const auto report = [&](uint64_t offset) {
+      if (!input || quiet) { return; }
+      Decision decision = Decision::kAbort;
+      with_observer([&] {
+        decision = observer->Report(
+            {index, member.size, offset, callback_path, *input, *file});
+      });
+      if (decision == Decision::kAbort) {
+        error = Error(std::errc::operation_canceled);
+      } else if (custody && custody->admission_root_->retiring()) {
+        error = Error(std::errc::no_such_device);
+      }
+      quiet = decision == Decision::kQuietCurrentFile;
+    };
+    report(0);
     for (uint64_t offset = 0; offset != member.size && !error;) {
       if (canceled && canceled->load(std::memory_order_acquire)) { error = Error(std::errc::operation_canceled); break; }
       // A retained packed reader checks its actual root on each read. Its
@@ -3139,11 +3196,20 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
       if (progress) { progress->fetch_add(written.bytes, std::memory_order_release); }
       if (written.error || written.bytes != count) { error = written.error ? written.error : Error(std::errc::io_error); break; }
       offset += count;
+      report(offset);
+      if (error) { break; }
       if (transferred >= stop_after_bytes) {
-        error = Error(std::errc::operation_canceled); RetainMutationNamespace(record, *scope); return receipt;
+        error = Error(std::errc::operation_canceled);
+        interrupted = true;
+        break;
       }
     }
     if (!error) { error = file->FlushResult(); }
+    if (input) { with_observer([&] { observer->CloseFile(); }); }
+    if (interrupted) {
+      RetainMutationNamespace(record, *scope);
+      return receipt;
+    }
   }
   if (!error && canceled && canceled->load(std::memory_order_acquire)) { error = Error(std::errc::operation_canceled); }
   if (!error) { error = source.CheckCurrent(); }
@@ -3919,7 +3985,8 @@ std::error_code ContentMutationOwner::RecoverLocked() {
 std::error_code ContentMutationOwner::Recover() {
   if (xe::global_critical_region::is_held_by_current_thread()) { return Error(std::errc::operation_not_permitted); }
   std::lock_guard operation(operation_mutex_);
-  if (initial_create_live_.load(std::memory_order_acquire)) {
+  if (initial_create_live_.load(std::memory_order_acquire) ||
+      transfer_callback_live_) {
     return Error(std::errc::device_or_resource_busy);
   }
   Active active(active_);
@@ -3945,6 +4012,9 @@ std::error_code ContentMutationOwner::ResumeMoveRetirements(
   std::vector<std::pair<std::string, StreamPublicationKey>> matching;
   {
     std::lock_guard lock(operation_mutex_);
+    if (transfer_callback_live_) {
+      return Error(std::errc::device_or_resource_busy);
+    }
     for (const auto& [nonce, key] : deferred_moves_) {
       if (key.identity == destination.wire_identity_) {
         matching.emplace_back(nonce, key);
@@ -3965,6 +4035,9 @@ std::error_code ContentMutationOwner::ResumeMoveRetirements(
       continue;
     }
     std::lock_guard lock(operation_mutex_);
+    if (transfer_callback_live_) {
+      return Error(std::errc::device_or_resource_busy);
+    }
     if (const auto found = deferred_moves_.find(nonce);
         found == deferred_moves_.end() || found->second != key) {
       continue;

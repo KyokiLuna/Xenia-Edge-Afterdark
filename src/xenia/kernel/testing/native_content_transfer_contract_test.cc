@@ -4,12 +4,17 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <vector>
 
 #include "third_party/catch/include/catch.hpp"
 #include "xenia/base/byte_order.h"
+#include "xenia/base/content_mutation_wire.h"
+#include "xenia/cpu/raw_module.h"
+#include "xenia/cpu/testing/util.h"
 #include "xenia/vfs/devices/stfs_xbox.h"
 
 namespace xe::kernel::test {
@@ -54,6 +59,7 @@ NativeXmsgProvenance::DispatchFact Dispatch(const Packet& packet) {
   fact.delivery = NativeXmsgProvenance::Delivery::kQueuedTask;
   fact.app = 0xFE;
   fact.message = 0x2000C;
+  fact.original_argument = 0x2004200;
   fact.original_argument_bytes = fact.copied_argument_bytes = 0x228;
   xe::be<uint32_t> overlap;
   std::memcpy(&overlap, packet.data() + 0x210, sizeof(overlap));
@@ -200,39 +206,45 @@ TEST_CASE("Native transfer Task wire validates the actual copied argument",
           "[native_content_transfer]") {
   const auto packet = TransferPacket();
   const auto fact = Dispatch(packet);
-  REQUIRE(ParseObservedNativeContentTransfer(fact, packet, Kind::kMove));
-  CHECK_FALSE(ParseObservedNativeContentTransfer(fact, packet, Kind::kCopy));
+  const auto parse = [&](const auto& dispatch, const Packet& current,
+                         Kind kind = Kind::kMove) {
+    return ParseObservedNativeContentTransfer(dispatch, fact.copied_argument,
+                                              current, packet, kind);
+  };
+  REQUIRE(parse(fact, packet));
+  CHECK_FALSE(parse(fact, packet, Kind::kCopy));
+  CHECK_FALSE(ParseObservedNativeContentTransfer(fact, fact.original_argument,
+                                                 packet, packet, Kind::kMove));
 
   auto changed = packet;
   for (const size_t offset : {0x31, 0x210, 0x21C, 0x220}) {
     changed[offset] ^= 1;
-    CHECK_FALSE(ParseObservedNativeContentTransfer(fact, changed, Kind::kMove));
+    CHECK_FALSE(parse(fact, changed));
     changed[offset] ^= 1;
   }
   auto mismatch = fact;
   mismatch.provider_argument = fact.copied_argument;
-  CHECK_FALSE(
-      ParseObservedNativeContentTransfer(mismatch, packet, Kind::kMove));
+  CHECK_FALSE(parse(mismatch, packet));
   mismatch = fact;
   mismatch.native_overlap += 4;
-  CHECK_FALSE(
-      ParseObservedNativeContentTransfer(mismatch, packet, Kind::kMove));
+  CHECK_FALSE(parse(mismatch, packet));
   mismatch = fact;
   mismatch.original_overlap = mismatch.native_overlap = 0x20050E0;
-  CHECK_FALSE(
-      ParseObservedNativeContentTransfer(mismatch, packet, Kind::kMove));
+  CHECK_FALSE(parse(mismatch, packet));
   mismatch = fact;
   mismatch.task.reset();
-  CHECK_FALSE(
-      ParseObservedNativeContentTransfer(mismatch, packet, Kind::kMove));
+  CHECK_FALSE(parse(mismatch, packet));
   mismatch = fact;
   mismatch.delivery = NativeXmsgProvenance::Delivery::kDirectInProcess;
-  CHECK_FALSE(
-      ParseObservedNativeContentTransfer(mismatch, packet, Kind::kMove));
+  CHECK_FALSE(parse(mismatch, packet));
   mismatch = fact;
   mismatch.message = 0x2000D;
-  CHECK_FALSE(
-      ParseObservedNativeContentTransfer(mismatch, packet, Kind::kMove));
+  CHECK_FALSE(parse(mismatch, packet));
+  mismatch = fact;
+  changed[0x200] ^= 1;
+  mismatch.copied_bytes = std::make_shared<const std::vector<uint8_t>>(
+      changed.begin(), changed.end());
+  CHECK_FALSE(parse(mismatch, changed));
 }
 
 TEST_CASE("Synchronous native transfer retains the distinct Start overlap",
@@ -241,9 +253,155 @@ TEST_CASE("Synchronous native transfer retains the distinct Start overlap",
   PutWire<uint32_t>(packet.data() + 0x210, 0);
   auto fact = Dispatch(packet);
   fact.delivery = NativeXmsgProvenance::Delivery::kInlineTask;
-  REQUIRE(ParseObservedNativeContentTransfer(fact, packet, Kind::kMove));
+  REQUIRE(ParseObservedNativeContentTransfer(fact, fact.copied_argument, packet,
+                                              packet, Kind::kMove));
   fact.native_overlap = 0;
-  CHECK_FALSE(ParseObservedNativeContentTransfer(fact, packet, Kind::kMove));
+  CHECK_FALSE(ParseObservedNativeContentTransfer(fact, fact.copied_argument,
+                                                 packet, packet, Kind::kMove));
+}
+
+TEST_CASE("Direct SYSTEM transfer retains the original Request argument",
+          "[native_content_transfer]") {
+  auto packet = TransferPacket();
+  PutWire<uint32_t>(packet.data() + 0x210, 0);
+  auto fact = Dispatch(packet);
+  fact.delivery = NativeXmsgProvenance::Delivery::kDirectInProcess;
+  fact.task.reset();
+  fact.envelope = fact.copied_argument = fact.native_overlap = 0;
+  fact.copied_bytes.reset();
+  fact.provider_message = fact.message;
+  fact.provider_argument = fact.original_argument;
+  const auto parse = [&](const auto& dispatch, uint32_t worker,
+                         const Packet& current) {
+    return ParseObservedNativeContentTransfer(dispatch, worker, current,
+                                              packet, Kind::kMove);
+  };
+  REQUIRE(parse(fact, fact.original_argument, packet));
+  CHECK_FALSE(parse(fact, fact.original_argument + 4, packet));
+  auto changed = packet;
+  changed[0x31] ^= 1;
+  CHECK_FALSE(parse(fact, fact.original_argument, changed));
+  auto mismatch = fact;
+  mismatch.task.emplace();
+  CHECK_FALSE(parse(mismatch, fact.original_argument, packet));
+  mismatch = fact;
+  mismatch.original_overlap = 0x20040E0;
+  CHECK_FALSE(parse(mismatch, fact.original_argument, packet));
+  mismatch = fact;
+  mismatch.provider_message = 0x80000007;
+  CHECK_FALSE(parse(mismatch, fact.original_argument, packet));
+}
+
+TEST_CASE("Native transfer passes file counters, live handles and callback context",
+          "[native_content_transfer]") {
+  using Arg = xe::cpu::GuestCallArgument;
+  using Reason = NativeContentTransferProgressReason;
+  using Decision = NativeContentTransferProgressDecision;
+  const auto request = DecodeNativeContentTransfer(TransferPacket());
+  REQUIRE(request);
+  NativeContentTransferFileProgress progress{
+      0x203040506ULL, 0, Reason::kStreamSwitch, 0xF0000020, 0xF0000024};
+  auto args = PackNativeContentTransferProgress(*request, progress);
+  REQUIRE(args);
+  CHECK((*args)[1].bits == 0);
+  CHECK((*args)[5].bits == 1);
+  progress.bytes_transferred = 0x102030405ULL;
+  progress.reason = Reason::kChunkFinished;
+  args = PackNativeContentTransferProgress(*request, progress);
+  REQUIRE(args);
+  const std::array<uint64_t, 9> expected{
+      0x203040506ULL, 0x102030405ULL, 0x203040506ULL, 0x102030405ULL,
+      1, 0, 0xF0000020, 0xF0000024, 0x2004000};
+  for (size_t i = 0; i < expected.size(); ++i) {
+    CHECK((*args)[i].kind == (i < 4 ? Arg::Kind::kUInt64Register
+                                   : Arg::Kind::kUInt32));
+    CHECK((*args)[i].bits == expected[i]);
+  }
+  progress.source_handle = 0;
+  CHECK_FALSE(PackNativeContentTransferProgress(*request, progress));
+  progress.source_handle = 0xF0000020;
+  progress.bytes_transferred = progress.file_bytes + 1;
+  CHECK_FALSE(PackNativeContentTransferProgress(*request, progress));
+  progress.bytes_transferred = 1;
+  progress.reason = Reason::kStreamSwitch;
+  CHECK_FALSE(PackNativeContentTransferProgress(*request, progress));
+  progress.file_bytes = progress.bytes_transferred = 0;
+  CHECK(PackNativeContentTransferProgress(*request, progress));
+  CHECK(DecodeNativeContentTransferProgressResult(0) == Decision::kContinue);
+  CHECK(DecodeNativeContentTransferProgressResult(3) == Decision::kQuietCurrentFile);
+  CHECK(DecodeNativeContentTransferProgressResult(1) == Decision::kAbort);
+  CHECK(DecodeNativeContentTransferProgressResult(2) == Decision::kAbort);
+  CHECK(DecodeNativeContentTransferProgressResult(0xFFFFFFFF) == Decision::kAbort);
+}
+
+TEST_CASE("The stock Dashboard transfer callback consumes the native PPC frame",
+          "[.native_transfer_stock]") {
+  const auto* path = std::getenv("XENIA_TEST_NATIVE_TRANSFER_DASH");
+  REQUIRE(path);
+  constexpr uint32_t callback = 0x922FDB00;
+  constexpr uint32_t image_base = 0x92000000;
+  constexpr uint32_t code_page = callback & ~0xFFFu;
+  std::array<uint8_t, 0x40> code{};
+  std::ifstream image(path, std::ios::binary);
+  REQUIRE(image.seekg(callback - image_base));
+  REQUIRE(image.read(reinterpret_cast<char*>(code.data()), code.size()));
+  const std::array<uint8_t, 32> expected_digest{
+      0xF5, 0x3D, 0x09, 0x24, 0x02, 0xA1, 0x67, 0x5E,
+      0xD1, 0xE8, 0x04, 0x32, 0x3F, 0xE9, 0x21, 0xA1,
+      0xD4, 0xAD, 0x2C, 0x78, 0x40, 0x03, 0x5D, 0xF0,
+      0x7E, 0x24, 0x59, 0x62, 0x2F, 0x14, 0xC9, 0x98};
+  std::error_code error;
+  REQUIRE(filesystem::content_mutation_wire::Digest(code, error) == expected_digest);
+  REQUIRE_FALSE(error);
+
+  Memory memory;
+  REQUIRE(memory.Initialize());
+  cpu::Processor processor(&memory, nullptr);
+  REQUIRE(processor.Setup(cpu::testing::CreateBackend()));
+  REQUIRE(memory.LookupHeap(code_page)->AllocFixed(
+      code_page, 0x1000, 0x1000,
+      kMemoryAllocationReserve | kMemoryAllocationCommit,
+      kMemoryProtectRead | kMemoryProtectWrite));
+  std::memcpy(memory.TranslateVirtual(callback), code.data(), code.size());
+  auto module = std::make_unique<cpu::RawModule>(&processor);
+  module->SetAddressRange(callback, uint32_t(code.size()));
+  REQUIRE(processor.AddModule(std::move(module)));
+  constexpr uint32_t stack_size = 64 * 1024;
+  const auto stack = memory.SystemHeapAlloc(stack_size);
+  const auto progress_object = memory.SystemHeapAlloc(0x200);
+  REQUIRE(stack);
+  REQUIRE(progress_object);
+  cpu::ThreadState thread(&processor, 0x100, stack + stack_size);
+  auto* object = memory.TranslateVirtual<uint8_t*>(progress_object);
+  std::memset(object, 0, 0x200);
+  xe::store_and_swap<uint64_t>(object + 0x38, 0x1000000000ULL);
+  xe::store_and_swap<uint64_t>(object + 0x40, 0x20);
+  auto request = DecodeNativeContentTransfer(TransferPacket());
+  REQUIRE(request);
+  request->progress_context = progress_object;
+  REQUIRE(request->progress_callback == callback);
+  const auto invoke = [&](NativeContentTransferProgressReason reason,
+                          uint64_t bytes) {
+    const auto args = PackNativeContentTransferProgress(
+        *request, {0x200000100, bytes, reason, 0xF0000020, 0xF0000024});
+    REQUIRE(args);
+    const auto result =
+        cpu::ExecuteGuestCall(&processor, &thread, callback, *args);
+    REQUIRE(result.executed);
+    return DecodeNativeContentTransferProgressResult(uint32_t(result.value));
+  };
+  using Reason = NativeContentTransferProgressReason;
+  using Decision = NativeContentTransferProgressDecision;
+  CHECK(invoke(Reason::kStreamSwitch, 0) == Decision::kContinue);
+  CHECK(xe::load_and_swap<uint64_t>(object + 0x40) == 0);
+  CHECK(xe::load_and_swap<uint64_t>(object + 0x38) == 0x1000000000ULL);
+  CHECK(invoke(Reason::kChunkFinished, 0x100000000) == Decision::kContinue);
+  CHECK(xe::load_and_swap<uint64_t>(object + 0x40) == 0x100000000ULL);
+  CHECK(xe::load_and_swap<uint64_t>(object + 0x38) == 0x1100000000ULL);
+  object[0x11D] = 1;
+  CHECK(invoke(Reason::kChunkFinished, 0x100000100) == Decision::kAbort);
+  CHECK(xe::load_and_swap<uint64_t>(object + 0x40) == 0x100000100ULL);
+  CHECK(xe::load_and_swap<uint64_t>(object + 0x38) == 0x1100000100ULL);
 }
 
 }  // namespace xe::kernel::test

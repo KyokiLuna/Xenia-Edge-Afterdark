@@ -6,6 +6,10 @@
 #include <utility>
 
 #include "xenia/base/mutex.h"
+#include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/native_content_transfer_progress.h"
+#include "xenia/kernel/xthread.h"
+#include "xenia/vfs/virtual_file_system.h"
 
 namespace xe::kernel {
 namespace {
@@ -28,18 +32,17 @@ NativeContentTransferStorage::NativeContentTransferStorage(
     std::weak_ptr<NativeContentStorageDriver> driver,
     Processing source_receipt, Processing destination_receipt,
     xam::ContentSourceState source, xam::ContentSourceState destination,
-    xam::ContentCatalogLocation location, NativeContentTransferKind kind,
-    bool changes_owner, bool requires_source_preparation, uint32_t forwarded_word)
+    xam::ContentCatalogLocation location, NativeContentTransferRequest request,
+    bool changes_owner, bool requires_source_preparation)
     : driver_(std::move(driver)),
       source_receipt_(std::move(source_receipt)),
       destination_receipt_(std::move(destination_receipt)),
       source_(std::move(source)),
       destination_(std::move(destination)),
       location_(std::move(location)),
-      kind_(kind),
+      request_(std::move(request)),
       changes_owner_(changes_owner),
-      requires_source_preparation_(requires_source_preparation),
-      forwarded_word_(forwarded_word) {}
+      requires_source_preparation_(requires_source_preparation) {}
 
 std::unique_ptr<NativeContentTransferStorage> NativeContentTransferStorage::Capture(
     const std::shared_ptr<NativeContentStorageDriver>& driver,
@@ -106,9 +109,8 @@ std::unique_ptr<NativeContentTransferStorage> NativeContentTransferStorage::Capt
                              target->xuid != location.descriptor.xuid;
   return std::unique_ptr<NativeContentTransferStorage>(new NativeContentTransferStorage(
       driver, std::move(*source_receipt), std::move(*destination_receipt),
-      std::move(*source), std::move(*destination), std::move(location), request.kind,
-      changes_owner, target->requires_native_source_preparation,
-      request.forwarded_word));
+      std::move(*source), std::move(*destination), std::move(location), request,
+      changes_owner, target->requires_native_source_preparation));
 } catch (const std::bad_alloc&) {
   status = X_ERROR_NOT_ENOUGH_MEMORY;
   return {};
@@ -116,9 +118,10 @@ std::unique_ptr<NativeContentTransferStorage> NativeContentTransferStorage::Capt
 
 X_RESULT NativeContentTransferStorage::Execute(
     xam::ContentManager& content, const std::atomic<bool>* canceled,
-    std::atomic<uint64_t>* progress) const {
+    std::atomic<uint64_t>* progress,
+    filesystem::ContentPackageTransferObserver* observer) const {
   if (global_critical_region::is_held_by_current_thread()) { return X_ERROR_BUSY; }
-  if (changes_owner_ || requires_source_preparation_ || forwarded_word_) {
+  if (changes_owner_ || requires_source_preparation_ || request_.forwarded_word) {
     return X_ERROR_NOT_SUPPORTED;
   }
   const auto driver = driver_.lock();
@@ -127,10 +130,35 @@ X_RESULT NativeContentTransferStorage::Execute(
       !content.sources().CaptureStorageVolume(source_)) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
-  if (kind_ == NativeContentTransferKind::kMove) {
-    return content.MoveManagedContent(location_, destination_, canceled, progress);
+  if (request_.kind == NativeContentTransferKind::kMove) {
+    return content.MoveManagedContent(location_, destination_, canceled, progress,
+                                      observer);
   }
-  return content.CopyManagedContent(location_, destination_, canceled, progress);
+  return content.CopyManagedContent(location_, destination_, canceled, progress,
+                                    observer);
+}
+
+X_RESULT NativeContentTransferStorage::ExecuteNative(
+    XThread& thread, const std::atomic<bool>* canceled) const {
+  if (!XThread::IsInThread(&thread) ||
+      global_critical_region::is_held_by_current_thread()) {
+    return X_ERROR_BUSY;
+  }
+  auto& kernel = *thread.kernel_state();
+  if (!request_.progress_callback) { return Execute(*kernel.content_manager(), canceled); }
+  auto source = kernel.file_system()->AcquirePathDevice(source_.source.guest_root);
+  auto destination =
+      kernel.file_system()->AcquirePathDevice(destination_.source.guest_root);
+  if (!source || !destination) { return X_ERROR_DEVICE_NOT_CONNECTED; }
+  X_RESULT status;
+  const auto progress = NativeContentTransferProgress::Create(
+      thread, request_, std::move(source), std::move(destination), status);
+  if (!progress) { return status; }
+  const auto result = Execute(*kernel.content_manager(), canceled, nullptr, progress.get());
+  if (result == X_ERROR_CANCELLED && progress->status() != X_ERROR_SUCCESS) {
+    return progress->status();
+  }
+  return result;
 }
 
 }  // namespace xe::kernel

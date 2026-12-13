@@ -11,6 +11,8 @@
 
 namespace xe::kernel {
 
+class XThread;
+
 // The native Task owner supplies an authenticated request and the effective
 // package attributes from its original worker. This object holds only the
 // resulting device/catalog selection. It cannot create a Task or complete one.
@@ -28,25 +30,27 @@ class NativeContentTransferStorage final {
   // guest progress and the original native completion after this returns.
   X_RESULT Execute(xam::ContentManager&,
       const std::atomic<bool>* canceled = nullptr,
-      std::atomic<uint64_t>* progress = nullptr) const;
+      std::atomic<uint64_t>* progress = nullptr,
+      filesystem::ContentPackageTransferObserver* observer = nullptr) const;
+  // Called by the authenticated original XMsg worker. Its progress callbacks
+  // run on that same thread and the native provider owns final completion.
+  X_RESULT ExecuteNative(XThread&, const std::atomic<bool>* canceled = nullptr) const;
 
  private:
   using Processing = NativeContentStorageDriver::ContentProcessingReceipt;
   NativeContentTransferStorage(std::weak_ptr<NativeContentStorageDriver>,
       Processing source_receipt, Processing destination_receipt,
       xam::ContentSourceState source, xam::ContentSourceState destination,
-      xam::ContentCatalogLocation, NativeContentTransferKind,
-      bool changes_owner, bool requires_source_preparation,
-      uint32_t forwarded_word);
+      xam::ContentCatalogLocation, NativeContentTransferRequest,
+      bool changes_owner, bool requires_source_preparation);
 
   std::weak_ptr<NativeContentStorageDriver> driver_;
   Processing source_receipt_, destination_receipt_;
   xam::ContentSourceState source_, destination_;
   xam::ContentCatalogLocation location_;
-  NativeContentTransferKind kind_;
+  NativeContentTransferRequest request_;
   bool changes_owner_;
   bool requires_source_preparation_;
-  uint32_t forwarded_word_;
 };
 
 }  // namespace xe::kernel

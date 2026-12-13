@@ -122,35 +122,101 @@ std::optional<NativeContentTransferRequest> DecodeNativeContentTransfer(
   return result;
 }
 
+std::optional<std::array<cpu::GuestCallArgument, 9>>
+PackNativeContentTransferProgress(
+    const NativeContentTransferRequest& request,
+    const NativeContentTransferFileProgress& progress) noexcept {
+  using Reason = NativeContentTransferProgressReason;
+  if (!request.progress_callback || !progress.source_handle ||
+      !progress.destination_handle ||
+      progress.bytes_transferred > progress.file_bytes ||
+      (progress.reason == Reason::kStreamSwitch && progress.bytes_transferred) ||
+      (progress.reason == Reason::kChunkFinished && !progress.bytes_transferred) ||
+      (progress.reason != Reason::kStreamSwitch &&
+       progress.reason != Reason::kChunkFinished)) {
+    return std::nullopt;
+  }
+  using Arg = cpu::GuestCallArgument;
+  // Stock 8171BBE8 / 8171BCC8. The worker copies a single stream at a
+  // time and passes the same 64-bit length and offset in both counter pairs.
+  return std::array{
+      Arg::UInt64Register(progress.file_bytes),
+      Arg::UInt64Register(progress.bytes_transferred),
+      Arg::UInt64Register(progress.file_bytes),
+      Arg::UInt64Register(progress.bytes_transferred),
+      Arg::UInt32(1),
+      Arg::UInt32(uint32_t(progress.reason)),
+      Arg::UInt32(progress.source_handle),
+      Arg::UInt32(progress.destination_handle),
+      Arg::UInt32(request.progress_context),
+  };
+}
+
+NativeContentTransferProgressDecision DecodeNativeContentTransferProgressResult(
+    uint32_t result) noexcept {
+  using Decision = NativeContentTransferProgressDecision;
+  switch (result) {
+    case 0: return Decision::kContinue;
+    case 3: return Decision::kQuietCurrentFile;
+    default: return Decision::kAbort;
+  }
+}
+
 std::optional<NativeContentTransferRequest> ParseObservedNativeContentTransfer(
     const NativeXmsgProvenance::DispatchFact& dispatch,
-    std::span<const uint8_t> current_packet,
+    uint32_t worker_argument, std::span<const uint8_t> current_packet,
+    std::span<const uint8_t> producer_packet,
     NativeContentTransferKind expected_kind) noexcept {
   constexpr auto kPacketBytes = NativeContentTransferRequest::kPacketBytes;
   constexpr uint32_t kEnvelopeHeaderBytes = 0x1C;
   constexpr uint32_t kFeCallback = 0x816BD930;
   constexpr uint32_t kExecuteRequest = 0x80000007;
-  if ((dispatch.delivery != NativeXmsgProvenance::Delivery::kQueuedTask &&
-       dispatch.delivery != NativeXmsgProvenance::Delivery::kInlineTask) ||
-      dispatch.app != NativeContentTransferRequest::kApp ||
+  if (dispatch.app != NativeContentTransferRequest::kApp ||
       dispatch.message != NativeContentTransferRequest::kMessage ||
-      !dispatch.task || !dispatch.envelope || !dispatch.native_overlap ||
       dispatch.provider_callback != kFeCallback ||
-      dispatch.provider_message != kExecuteRequest ||
-      dispatch.provider_argument != dispatch.envelope ||
       dispatch.provider_argument2 ||
       dispatch.original_argument_bytes != kPacketBytes ||
       dispatch.copied_argument_bytes != kPacketBytes ||
-      dispatch.copied_argument !=
-          uint64_t(dispatch.envelope) + kEnvelopeHeaderBytes ||
-      uint64_t(dispatch.copied_argument) + kPacketBytes > (uint64_t{1} << 32) ||
-      (dispatch.original_overlap &&
-       dispatch.original_overlap != dispatch.native_overlap) ||
-      !dispatch.copied_bytes || dispatch.copied_bytes->size() != kPacketBytes ||
+      !dispatch.original_argument || (dispatch.original_argument & 3) ||
+      uint64_t(dispatch.original_argument) + kPacketBytes > (uint64_t{1} << 32) ||
       current_packet.size() != kPacketBytes ||
+      producer_packet.size() != kPacketBytes ||
       !std::equal(current_packet.begin(), current_packet.end(),
-                  dispatch.copied_bytes->begin())) {
+                  producer_packet.begin())) {
     return std::nullopt;
+  }
+  using Delivery = NativeXmsgProvenance::Delivery;
+  switch (dispatch.delivery) {
+    case Delivery::kDirectInProcess:
+      // Request uses direct dispatch for a SYSTEM caller with no overlap.
+      // FE receives the original argument and no Task envelope.
+      if (dispatch.task || dispatch.envelope || dispatch.original_overlap ||
+          dispatch.native_overlap || dispatch.copied_argument ||
+          dispatch.copied_bytes || dispatch.provider_message != dispatch.message ||
+          dispatch.provider_argument != dispatch.original_argument ||
+          worker_argument != dispatch.original_argument) {
+        return std::nullopt;
+      }
+      break;
+    case Delivery::kInlineTask:
+    case Delivery::kQueuedTask:
+      // XMsg's own copied bytes remain the authority even for inline Tasks
+      // and synchronous requests with a native temporary overlap.
+      if (!dispatch.task || !dispatch.envelope || !dispatch.native_overlap ||
+          dispatch.provider_message != kExecuteRequest ||
+          dispatch.provider_argument != dispatch.envelope ||
+          dispatch.copied_argument !=
+              uint64_t(dispatch.envelope) + kEnvelopeHeaderBytes ||
+          uint64_t(dispatch.copied_argument) + kPacketBytes > (uint64_t{1} << 32) ||
+          worker_argument != dispatch.copied_argument ||
+          (dispatch.original_overlap &&
+           dispatch.original_overlap != dispatch.native_overlap) ||
+          !dispatch.copied_bytes || dispatch.copied_bytes->size() != kPacketBytes ||
+          !std::equal(current_packet.begin(), current_packet.end(),
+                      dispatch.copied_bytes->begin())) {
+        return std::nullopt;
+      }
+      break;
   }
   auto request = DecodeNativeContentTransfer(current_packet);
   if (!request || request->kind != expected_kind ||

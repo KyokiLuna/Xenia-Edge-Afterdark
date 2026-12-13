@@ -109,6 +109,7 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
 
    private:
     friend class ContentMutationOwner;
+    friend class xe::vfs::StfsTransferSource;
     RawPackageInput() = default;
     std::shared_ptr<ContentMutationOwner> owner_;
     std::shared_ptr<const HostStorageRoot> admission_root_;
@@ -502,11 +503,13 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       // Private deny-only fault ceiling, applied after the genuine native
       // capacity observation. Never increases capacity or grants authority.
       std::optional<uint64_t> initial_space_ceiling = {});
-  class FolderTransferSource final : public ContentPackageStreamSource {
+  class FolderTransferSource final : public ContentPackageStreamSource,
+                                     public ContentPackageTransferReader {
    public:
     ~FolderTransferSource() override;
     std::span<const ContentPackageStreamMember> members() const override;
     FileIoResult Read(size_t member, uint64_t offset, std::span<uint8_t>) override;
+    FileHandle* BorrowTransferMember(size_t, std::error_code&) override;
     std::error_code CheckCurrent() const override;
     std::error_code CheckCompleteRead() override;
     std::span<const uint8_t> header() const;
@@ -602,7 +605,8 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       std::span<const uint8_t> header, ContentPackageStreamSource& source,
       std::shared_ptr<const HostStorageRoot> admission_root,
       const std::atomic<bool>* canceled = nullptr,
-      std::atomic<uint64_t>* progress = nullptr);
+      std::atomic<uint64_t>* progress = nullptr,
+      ContentPackageTransferObserver* observer = nullptr);
   // Only the native transfer owner constructs the format-verified raw byte
   // source. This is an absent-destination copy, with no retirement semantics.
   HeldStreamPublication CreatePackedStreamWithCustody(
@@ -610,7 +614,8 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       std::shared_ptr<const HostStorageRoot> admission_root,
       const std::atomic<bool>* canceled = nullptr,
       std::atomic<uint64_t>* progress = nullptr,
-      uint64_t stop_after_bytes = UINT64_MAX, unsigned stop_publication = 0);
+      uint64_t stop_after_bytes = UINT64_MAX, unsigned stop_publication = 0,
+      ContentPackageTransferObserver* observer = nullptr);
   std::unique_ptr<StreamPublicationCustody> ReobserveStreamPublication(
       const StreamPublicationKey&,
       std::shared_ptr<const HostStorageRoot> admission_root, std::error_code&);
@@ -630,7 +635,8 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       std::atomic<bool>* cancel_after_authentication = nullptr,
       unsigned preparation_boundary = 0,
       StreamPublicationCustody* custody = nullptr, bool packed = false,
-      unsigned stop_publication = 0);
+      unsigned stop_publication = 0,
+      ContentPackageTransferObserver* observer = nullptr);
   std::error_code RollbackStream(const content_mutation_wire::Record&,
       std::span<const uint8_t>, const std::shared_ptr<HostStorageRoot>&,
       const std::shared_ptr<HostStorageRoot>&);
@@ -757,6 +763,9 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
   std::atomic<bool> initial_create_live_{false};
   std::map<std::string, StreamPublicationKey> deferred_moves_;
   std::atomic<bool> pending_move_{false};
+  // Guarded by operation_mutex_. Recovery cannot consume the durable pending
+  // stream while its original caller is using the two borrowed Files.
+  bool transfer_callback_live_ = false;
 };
 }  // namespace xe::filesystem
 #endif

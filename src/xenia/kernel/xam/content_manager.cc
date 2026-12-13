@@ -5194,23 +5194,26 @@ X_RESULT ContentManager::DescribeContentLocation(
 X_RESULT ContentManager::CopyManagedContent(
     const ContentCatalogLocation& location,
     const ContentSourceState& selected_destination,
-    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress) {
+    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress,
+    filesystem::ContentPackageTransferObserver* observer) {
   return TransferManagedContent(location, selected_destination, false, canceled,
-                                progress);
+                                progress, observer);
 }
 
 X_RESULT ContentManager::MoveManagedContent(
     const ContentCatalogLocation& location,
     const ContentSourceState& selected_destination,
-    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress) {
+    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress,
+    filesystem::ContentPackageTransferObserver* observer) {
   return TransferManagedContent(location, selected_destination, true, canceled,
-                                progress);
+                                progress, observer);
 }
 
 X_RESULT ContentManager::TransferManagedContent(
     const ContentCatalogLocation& location,
     const ContentSourceState& selected_destination, bool move,
-    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress) try {
+    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress,
+    filesystem::ContentPackageTransferObserver* observer) try {
   if (global_critical_region::is_held_by_current_thread()) { return X_ERROR_BUSY; }
   if (canceled && canceled->load(std::memory_order_acquire)) {
     return X_ERROR_CANCELLED;
@@ -5260,7 +5263,7 @@ X_RESULT ContentManager::TransferManagedContent(
     if (!absent) { return ContentMutationError(error); }
     result = destination_owner->CreateStreamWithCustody(
         relative, std::move(absent), input->header(), *input,
-        selected_destination.storage, canceled, progress);
+        selected_destination.storage, canceled, progress, observer);
     if (move && result.receipt.complete) {
       if (!result.custody) { return X_ERROR_FUNCTION_FAILED; }
       // Once destination publication is durable, the source retirement owns
@@ -5275,7 +5278,7 @@ X_RESULT ContentManager::TransferManagedContent(
         *source_owner, source->storage, relative, error);
     if (!input) { return ContentMutationError(error); }
     result = input->CopyTo(*destination_owner, selected_destination.storage,
-                           canceled, progress);
+                           canceled, progress, observer);
   }
   if (result.receipt.complete) { return X_ERROR_SUCCESS; }
   return ContentMutationError(result.receipt.error ? result.receipt.error :

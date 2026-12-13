@@ -66,10 +66,11 @@ class ContentMutationOwnerTestAccess final {
       std::shared_ptr<const HostStorageSnapshotToken> expected,
       std::span<const uint8_t> header, ContentPackageStreamSource& source,
       std::shared_ptr<const HostStorageRoot> admission,
-      const std::atomic<bool>* canceled = nullptr) {
+      const std::atomic<bool>* canceled = nullptr,
+      ContentPackageTransferObserver* observer = nullptr) {
     return owner.CreateStreamWithCustody(package, std::move(expected), header,
                                          source, std::move(admission),
-                                         canceled);
+                                         canceled, nullptr, observer);
   }
   static auto CreatePackedStream(
       ContentMutationOwner& owner, const std::filesystem::path& package,
@@ -3692,6 +3693,99 @@ TEST_CASE("A retained folder transfer publishes both members and exact Header",
 
   source.reset();
   CHECK(source_owner->idle());
+}
+
+TEST_CASE("Managed transfer progress borrows the actual files through cancel",
+          "[base][storage][content_mutation][transfer_progress]") {
+  using Access = ContentMutationOwnerTestAccess;
+  using Decision = ContentPackageTransferObserver::Decision;
+  constexpr uint64_t chunk = 64u << 10;
+  const bool abort = GENERATE(false, true);
+  VolumeScratch origin, target;
+  auto source_volume = origin.Open();
+  auto target_volume = target.Open(false, {}, "progress-destination", 4);
+  const auto& source_owner = source_volume->mutations();
+  const auto& target_owner = target_volume->mutations();
+  auto members = InitialMembers();
+  members.front().bytes.resize(2 * chunk + 7, 0x74);
+  const std::array<uint8_t, 3> header{1, 0, 0xF0};
+  std::error_code error;
+  auto source_absent = source_owner->CaptureMetadata(
+      ContentMutationOwner::Kind::kCreate, kInitialPackage, kInitialHeader, error);
+  REQUIRE(source_absent);
+  REQUIRE(source_owner->CreateInitial(kInitialPackage, source_absent,
+                                      header, members).complete);
+  auto source = Access::BeginFolderTransfer(*source_owner, kInitialPackage,
+      kInitialHeader, source_volume->content(), error, true);
+  REQUIRE(source);
+  auto target_absent = target_owner->CaptureMetadata(
+      ContentMutationOwner::Kind::kCreate, kInitialPackage, kInitialHeader, error);
+  REQUIRE(target_absent);
+
+  class Observer final : public ContentPackageTransferObserver {
+   public:
+    explicit Observer(ContentMutationOwner& owner, bool abort)
+        : owner(owner), abort(abort) {}
+    Decision Report(const ContentPackageTransferEvent& event) noexcept override {
+      recovery_refused &= owner.Recover() == std::errc::device_or_resource_busy;
+      std::error_code error;
+      const auto input = event.source.QueryInfo(error);
+      if (error || !input) { return Decision::kAbort; }
+      const auto output = event.destination.QueryInfo(error);
+      if (error || !output || count == events.size()) { return Decision::kAbort; }
+      live_files &= input->size == event.file_bytes &&
+                    output->size == event.bytes_transferred;
+      events[count++] = {event.file_bytes, event.bytes_transferred,
+                         input->file_id, output->file_id};
+      if (count == 2) {
+        return abort ? Decision::kAbort : Decision::kQuietCurrentFile;
+      }
+      return Decision::kContinue;
+    }
+    void CloseFile() noexcept override { ++closed; }
+    ContentMutationOwner& owner;
+    const bool abort;
+    size_t count = 0, closed = 0;
+    bool live_files = true, recovery_refused = true;
+    std::array<std::array<uint64_t, 4>, 8> events{};
+  } observer(*target_owner, abort);
+
+  const auto result = Access::CreateStreamWithCustody(*target_owner,
+      kInitialPackage, target_absent, source->header(), *source,
+      target_volume->content(), nullptr, &observer);
+  REQUIRE(observer.count >= 2);
+  CHECK(observer.events[0][0] == members.front().bytes.size());
+  CHECK(observer.events[0][1] == 0);
+  CHECK(observer.events[1][1] == chunk);
+  CHECK(observer.events[0][2] == observer.events[1][2]);
+  CHECK(observer.events[0][3] == observer.events[1][3]);
+  CHECK(observer.live_files);
+  CHECK(observer.recovery_refused);
+  if (abort) {
+    CHECK(result.receipt.error == std::errc::operation_canceled);
+    CHECK_FALSE(result.receipt.prepared_durable);
+    CHECK_FALSE(result.custody);
+    CHECK(observer.count == 2);
+    CHECK(observer.closed == 1);
+    CHECK_FALSE(std::filesystem::exists(target.path / kInitialPackage));
+    CHECK_FALSE(std::filesystem::exists(target.path / kInitialHeader));
+    Access::RequireStreamRollbackDone(*target_owner, result.receipt.nonce);
+    source.reset();
+    std::vector<uint8_t> preserved;
+    REQUIRE_FALSE(source_volume->content()->ReadFile(
+        kInitialPackage / members.front().relative, members.front().bytes.size(),
+        preserved));
+    CHECK(preserved == members.front().bytes);
+    REQUIRE_FALSE(target_owner->Recover());
+    return;
+  }
+  REQUIRE(result.receipt.complete);
+  REQUIRE(observer.count == 5);
+  CHECK(observer.closed == 3);
+  CHECK(observer.events[2][0] == 0);
+  CHECK(observer.events[2][1] == 0);
+  CHECK(observer.events[3][1] == 0);
+  CHECK(observer.events[4][1] == members[2].bytes.size());
 }
 
 TEST_CASE("Interrupted folder Move recovers only against its own durable copy",

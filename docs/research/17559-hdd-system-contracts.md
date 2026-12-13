@@ -5415,3 +5415,104 @@ Stock Dashboard dispatch through FE/`2000C` still needs the original
 Task, callbacks, and completion wired to that adapter. Packed STFS Move,
 SVOD companion transfers, owner changes and move-only preparation
 remain open. A completed STFS Copy keeps the original package unchanged.
+
+### Copy and Move request delivery and progress
+
+The Dashboard always passes the overlap embedded at offset `0xE0` in
+its progress object. The same object is the callback context and the
+options word is zero at both mapped Dashboard call sites. XAM's shared
+`816EEA78` producer also permits callers without an overlap. In the
+original SYSTEM synchronous route, `816A3128` passes the original
+argument to FE in process. In the queued or inline Task route the FE
+provider unwraps the original message and passes the copied argument.
+The new parser verifies the worker argument and compares its bytes
+with the producer snapshot on each route. Task delivery additionally
+checks the native copy snapshot and that a supplied overlap is still
+the same original overlap.
+
+The original file worker calls the progress function at `8171BBE8`
+before the first byte of each file and at `8171BCC8` after writing a
+chunk. It sends the file size and offset twice as full 64-bit register
+arguments, stream number 1, reason 1 or 0, both live guest file handles,
+and the original context in the ninth argument at stack offset `0x54`.
+Return 3 stops callbacks for the current file. The next file enters a
+fresh worker with the original callback. Other nonzero returns stop
+the copy through the native failure path. At `81687F50` the original
+dispatcher publishes the worker result to its overlap and preserves
+the extended HRESULT. A direct request returns the worker HRESULT
+from its provider without overlap publication.
+
+The isolated Linux Release executed the exact 64-byte Dashboard progress
+function from the pinned installed image through Xenia's checked PPC
+call boundary. The callback reset the file counter, accumulated
+increments above 4 GiB, and returned abort when the original cancellation
+byte was set. Nine additional direct cases passed the request parser,
+callback argument packing and managed storage regression checks. See
+`r27-native-transfer-dispatch-contract/focused/result.json` for the
+build, log and fixture hashes and the sibling `dashboard-contract.txt`
+and `xam-contract.txt` for the original call windows. The replay covers
+the callback body only. The complete native producer/Task attachment,
+live transfer handle lifetime, and stock Storage UI completion remain
+open.
+
+### Progress and cancellation at managed file I/O
+
+The shared transfer worker now supplies per-file progress for managed
+folder Copy and Move and for single-file STFS Copy. It borrows the
+source file used by the transfer reader and the checked destination
+staging file. It reports stream start with both files open, then a
+64 KiB cadence matching the stock worker, with a shorter final chunk
+when needed. Quiet suppresses notifications for the current file.
+Transfers without a progress observer keep the existing bulk I/O path.
+
+The worker releases its operation mutex during each progress dispatch
+while retaining both file and namespace claims. Recovery refuses to
+consume the pending stream during that interval. Callback borrows close
+before the worker discards private writes or publishes the destination.
+The folder tests exercised quiet across multiple members, an empty
+file, a reentrant recovery attempt and cancellation after a real write.
+Cancellation discarded the staged destination and preserved the
+original payload. Guest Task attachment and guest handle exposure
+remain open.
+
+The supplied Crash Course STFS test aborted after the first successful
+64 KiB write. It observed both live files, a single close notification
+and an absent USB package after cancellation. A retry on the same
+device succeeded. After restart, both the HDD original and USB
+destination matched the supplied bytes. The R28 base, kernel, VFS
+and supplied-package runs passed 30 cases in total. See
+`r28-managed-transfer-progress/focused/result.json` for exact executable,
+fixture and log hashes.
+
+### Guest file handles at the Dashboard callback
+
+The native storage adapter can now invoke the pinned Dashboard callback
+on its calling guest thread. It retains an executable-module lease and
+checks the original progress object and embedded overlap before using
+the 17559 callback ABI. The transfer's original file and staging file
+back two temporary guest XFile handles for the lifetime of each file's
+progress stream.
+
+The wrapper revokes the backing at file close. It releases the original
+handles only if those table slots still refer to the same objects.
+A duplicated handle retains the closed wrapper, so it cannot reach
+the source or staging file during retirement or rollback. File metadata
+comes from the live backing while the borrow is active.
+
+The R29 Linux kernel replay invoked the original Dashboard function
+through the real JIT during an otherwise normal managed HDD-to-USB
+Move. The replay observed the source length and the staging file's zero
+initial length through their guest objects. After the first 64 KiB
+write the callback returned abort. Both original handles closed, a
+duplicated handle lost access to the backing, the source remained
+available, and the same Move succeeded on retry with a matching
+payload. The full focused set passed 11 cases.
+
+The first replay used the catalog fixture's Null CPU backend. After
+enabling execution, the replay also exposed that a handle opened from a
+retained descriptor may carry an empty host pathname. The wrapper now
+uses the managed package coordinate for its guest file name.
+See `r29-native-transfer-guest-files-r7/focused-recheck/result.json`
+for executable, fixture and log hashes. This replay enters the
+managed worker directly. Stock Storage UI admission through the
+original FE/`2000C` Task and final dashboard completion remain open.

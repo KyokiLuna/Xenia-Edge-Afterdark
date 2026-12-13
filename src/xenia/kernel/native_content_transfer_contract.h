@@ -7,6 +7,8 @@
 #include <optional>
 #include <span>
 
+#include "xenia/cpu/guest_call_abi.h"
+
 namespace xe::kernel {
 
 enum class NativeContentTransferKind { kCopy, kMove };
@@ -57,6 +59,34 @@ std::optional<NativeContentTransferKind> NativeDashContentTransferAtLink(
 // complete guest source row is retained. No guest address is dereferenced.
 std::optional<NativeContentTransferRequest> DecodeNativeContentTransfer(
     std::span<const uint8_t> packet) noexcept;
+
+enum class NativeContentTransferProgressReason : uint32_t {
+  kChunkFinished = 0,
+  kStreamSwitch = 1,
+};
+
+// One real file copy, including the original pair of live guest file handles.
+// The native worker starts a fresh stream for every file, including empty files.
+struct NativeContentTransferFileProgress {
+  uint64_t file_bytes;
+  uint64_t bytes_transferred;
+  NativeContentTransferProgressReason reason;
+  uint32_t source_handle;
+  uint32_t destination_handle;
+};
+
+std::optional<std::array<cpu::GuestCallArgument, 9>>
+PackNativeContentTransferProgress(const NativeContentTransferRequest&,
+                                  const NativeContentTransferFileProgress&) noexcept;
+
+enum class NativeContentTransferProgressDecision {
+  kContinue,
+  kQuietCurrentFile,
+  kAbort,
+};
+
+NativeContentTransferProgressDecision DecodeNativeContentTransferProgressResult(
+    uint32_t result) noexcept;
 
 }  // namespace xe::kernel
 

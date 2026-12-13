@@ -44,7 +44,8 @@ class TransferHeaderBacking final : public XContentReadBacking {
 
 // Match the destination owner's one private staged primary, while borrowing the
 // same authenticated source read for the full synchronous transaction.
-class PackedTransferInput final : public filesystem::ContentPackageStreamSource {
+class PackedTransferInput final : public filesystem::ContentPackageStreamSource,
+                                  public filesystem::ContentPackageTransferReader {
  public:
   explicit PackedTransferInput(const StfsTransferSource& source)
       : source_(source), row_{filesystem::content_mutation_wire::kPackedStageMember,
@@ -60,6 +61,14 @@ class PackedTransferInput final : public filesystem::ContentPackageStreamSource 
     return source_.Read(offset, output);
   }
   std::error_code CheckCurrent() const override { return source_.CheckCurrent(); }
+  filesystem::FileHandle* BorrowTransferMember(
+      size_t member, std::error_code& error) override {
+    if (member) {
+      error = std::make_error_code(std::errc::invalid_argument);
+      return nullptr;
+    }
+    return source_.BorrowPrimaryForProgress(error);
+  }
 
  private:
   const StfsTransferSource& source_;
@@ -154,7 +163,8 @@ uint64_t StfsTransferSource::size() const { return input_->size(); }
 StfsTransferSource::CopyPublication StfsTransferSource::CopyTo(
     filesystem::ContentMutationOwner& destination,
     std::shared_ptr<const filesystem::HostStorageRoot> selected_destination,
-    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress) const {
+    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress,
+    filesystem::ContentPackageTransferObserver* observer) const {
   if (destination.wire_identity_ == source_identity()) {
     CopyPublication refused;
     refused.receipt.error = std::make_error_code(std::errc::file_exists);
@@ -162,11 +172,18 @@ StfsTransferSource::CopyPublication StfsTransferSource::CopyTo(
   }
   PackedTransferInput input(*this);
   return destination.CreatePackedStreamWithCustody(
-      package(), input, std::move(selected_destination), canceled, progress);
+      package(), input, std::move(selected_destination), canceled, progress,
+      UINT64_MAX, 0, observer);
 }
 
 std::error_code StfsTransferSource::CheckCurrent() const {
   return input_->CheckCurrent();
+}
+
+filesystem::FileHandle* StfsTransferSource::BorrowPrimaryForProgress(
+    std::error_code& error) const {
+  error = input_->CheckCurrent();
+  return error ? nullptr : input_->file_.get();
 }
 
 filesystem::FileIoResult StfsTransferSource::Read(

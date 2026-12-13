@@ -67,6 +67,33 @@ class ContentPackageStreamSource {
   // A producer may defer its whole-source proof to this boundary.
   virtual std::error_code CheckCompleteRead() { return CheckCurrent(); }
 };
+// Optional for managed transfers. A returned pointer borrows the same live
+// file used by Read until the next member is opened or reading ends.
+class ContentPackageTransferReader {
+ public:
+  virtual ~ContentPackageTransferReader() = default;
+  virtual FileHandle* BorrowTransferMember(size_t, std::error_code&) = 0;
+};
+
+struct ContentPackageTransferEvent {
+  size_t member;
+  uint64_t file_bytes;
+  uint64_t bytes_transferred;  // Zero at the initial stream switch.
+  const std::filesystem::path& content_path;
+  FileHandle& source;
+  FileHandle& destination;
+};
+
+class ContentPackageTransferObserver {
+ public:
+  enum class Decision { kContinue, kQuietCurrentFile, kAbort };
+  virtual ~ContentPackageTransferObserver() = default;
+  // The stream retains its journal and file reservations but releases its
+  // operation mutex for this call. The observer must end all borrowed access
+  // at CloseFile, before either file can close or the destination can publish.
+  virtual Decision Report(const ContentPackageTransferEvent&) noexcept = 0;
+  virtual void CloseFile() noexcept = 0;
+};
 // Authenticated prepared-tree data. Native IDs/stamps come from actual staged
 // files; digests bind complete regular bytes, directories have a zero digest.
 struct ContentPackageInitialEntry {

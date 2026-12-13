@@ -7,13 +7,14 @@
 
 namespace xe::kernel {
 
-// Parser for the observed Task route only. The owning family must obtain the
-// fact through CurrentDispatch, read current_packet at that same provider cut,
-// and bind expected_kind to its authenticated public invocation. This check
-// returns detached values, never a current Task or permission to mutate files.
+// The owning family captures producer_packet before RequestEx and obtains the
+// fact and worker packet at the same CurrentDispatch cut. Both Task and direct
+// delivery must retain the same producer request. These detached values do not
+// grant permission to read guest pointers or mutate content.
 std::optional<NativeContentTransferRequest> ParseObservedNativeContentTransfer(
     const NativeXmsgProvenance::DispatchFact& dispatch,
-    std::span<const uint8_t> current_packet,
+    uint32_t worker_argument, std::span<const uint8_t> current_packet,
+    std::span<const uint8_t> producer_packet,
     NativeContentTransferKind expected_kind) noexcept;
 
 }  // namespace xe::kernel

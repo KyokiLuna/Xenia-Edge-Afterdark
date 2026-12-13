@@ -30,8 +30,10 @@ class StfsTransferSource final {
       filesystem::ContentMutationOwner& destination,
       std::shared_ptr<const filesystem::HostStorageRoot> selected_destination,
       const std::atomic<bool>* canceled = nullptr,
-      std::atomic<uint64_t>* progress = nullptr) const;
+      std::atomic<uint64_t>* progress = nullptr,
+      filesystem::ContentPackageTransferObserver* observer = nullptr) const;
   std::error_code CheckCurrent() const;
+  filesystem::FileHandle* BorrowPrimaryForProgress(std::error_code&) const;
   filesystem::FileIoResult Read(uint64_t offset,
                                 std::span<uint8_t> output) const;
 

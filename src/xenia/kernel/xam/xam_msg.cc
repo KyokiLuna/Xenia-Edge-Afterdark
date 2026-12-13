@@ -15,6 +15,7 @@
 #include "xenia/kernel/native_avatar_service.h"
 #include "xenia/kernel/native_media_service.h"
 #include "xenia/kernel/native_managed_format_frontdoor.h"
+#include "xenia/kernel/native_system_ui_service.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/guest_io_buffer.h"
 #include "xenia/kernel/util/shim_utils.h"
@@ -56,6 +57,17 @@ DECLARE_XAM_EXPORT2(XamUnregisterSysApp, kNone, kImplemented, kSketchy);
 
 dword_result_t XMsgInProcessCall_entry(dword_t app, dword_t message,
                                        dword_t arg1, dword_t arg2) {
+  if (app == 0xFC && message == 0x58072 && !arg2) {
+    const auto workspace = NativeSystemUiService::TryInvokePublicOnOriginalCaller(
+        kernel_state(), NativeSystemUiPublicCall::kSizeRequestWorkspace,
+        std::array<uint32_t, 2>{0, arg1});
+    if (workspace.handled()) {
+      using Disposition = NativeSystemUiPublicCallResult::Disposition;
+      return workspace.disposition == Disposition::kReturned
+                 ? workspace.value
+                 : X_E_FAIL;
+    }
+  }
   if(const auto media=NativeMediaService::TryMessageOnOriginalCaller(kernel_state(),0x1F4,
       std::array<uint32_t,4>{app,message,arg1,arg2}))return *media;
   auto result = kernel_state()->app_manager()->DispatchMessageSync(app, message,

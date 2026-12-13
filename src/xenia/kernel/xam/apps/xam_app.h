@@ -36,6 +36,7 @@ static_assert_size(X_NUI_TITLE_INITIALIZE_DATA, 0x18);
 
 class XamApp : public App {
  public:
+  static constexpr uint32_t kSetStorageDeviceName = 0x0002000D;
   explicit XamApp(KernelState* kernel_state);
 
   X_HRESULT DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,

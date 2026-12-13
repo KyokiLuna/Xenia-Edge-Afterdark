@@ -1,8 +1,10 @@
 /** Xenia : Xbox 360 Emulator Research Project; BSD license, see LICENSE. */
 #ifndef XENIA_BASE_CONTENT_PACKAGE_MUTATION_WIRE_H_
 #define XENIA_BASE_CONTENT_PACKAGE_MUTATION_WIRE_H_
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <system_error>
@@ -18,6 +20,17 @@ inline constexpr uint32_t kMaximumPathBytes = 4096;
 inline constexpr uint32_t kMaximumDepth = 64;
 using Identity = content_mutation_wire::Identity;
 enum class Kind : uint32_t { kDelete = 1, kTruncate = 2 };
+// A paired retirement names a completed stream at the same package
+// coordinate on a different registered managed volume.
+struct MoveDestination {
+  Identity identity;
+  std::string nonce;
+  std::array<uint8_t, 32> done_digest{};
+  // Aligned with the original tree. Directory changes during quarantine
+  // are expected, so only regular-file change times are recorded.
+  std::vector<ContentPackageChangeTime> source_change_times;
+  bool operator==(const MoveDestination&) const = default;
+};
 // Data only. Neither a valid checksum nor caller-filled identities/tree entries
 // grant live source, namespace, stage, retirement, or publication authority.
 struct Record {
@@ -33,6 +46,7 @@ struct Record {
   std::filesystem::path preserved_leaf;  // Empty, or actual-case __thumbnail.png.
   uint64_t replacement_directory = 0;  // Only packed-file truncate.
   std::vector<ContentPackageTreeEntry> before;  // Root first, then parents first.
+  std::optional<MoveDestination> move_destination;
   bool operator==(const Record&) const = default;
 };
 // POSIX native bytes are preserved without locale conversion. Wide native-path

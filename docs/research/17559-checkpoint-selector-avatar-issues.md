@@ -18,8 +18,9 @@ enabled. The real public call was user 0, content type 1, flags 0, and a full
 returned that error before reaching its existing automatic-device policy.
 
 Evidence is retained locally under
-`evidence/hdd-gate/root-v59-bo1-selector-actual-user-trace-v1/`: the exact log
-has SHA-256
+`evidence/hdd-gate/root-v59-bo1-selector-actual-user-trace-v1/`.
+The log is stored as `xenia.log.gz` with a lossless retention receipt.
+The decompressed log has SHA-256
 `0fcb326384d13a5e45b748b6d761b316d3b910390fd667f9b7613c06cc4dd25d`;
 lines 71387 and 71390 contain the request and native admission result.
 

@@ -16,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 #include "xenia/kernel/xam/xam_content_device.h"
@@ -29,7 +30,11 @@ class ManagedDeviceIdentity;
 class ManagedVolumeAuthority;
 class ManagedVolumeFormatHandoff;
 }  // namespace xe::filesystem
-namespace xe::vfs { class VirtualFileSystem; struct FileOpenContext; }
+namespace xe::vfs {
+class HostPathDevice;
+class VirtualFileSystem;
+struct FileOpenContext;
+}
 namespace xe::kernel {
 class NativeContentStorageSource;
 class NativeMediaService;
@@ -274,6 +279,9 @@ class ContentSourceRegistry {
   std::vector<ContentSourceState> Sources(uint32_t device_id) const;
   std::optional<ContentSourceState> Source(const std::string& id) const;
   std::optional<ContentSourceState> WritableSource(uint32_t device_id) const;
+  static constexpr size_t kMaximumManagedVolumeLabel = 26;
+  std::optional<std::u16string> CachedManagedVolumeLabel(
+      const std::shared_ptr<const filesystem::ConsoleStorageVolume>&) const;
   // Exact captured cached generation only; no observation or numeric-ID lookup.
   std::shared_ptr<const filesystem::ConsoleStorageVolume> CaptureStorageVolume(
       const ContentSourceState&) const;
@@ -349,6 +357,11 @@ class ContentSourceRegistry {
       bool for_write) const;
 
  private:
+  friend class ContentManager;
+  // The ContentManager holds the source's registration admission through the
+  // storage write, VFS entry update, and label publication.
+  std::error_code RenameManagedVolume(const ContentSourceState&,
+      std::u16string_view, const std::shared_ptr<vfs::HostPathDevice>&);
   friend class xe::kernel::NativeMediaService;
   // Nonwaiting admission for the exact issued selected proof. A native caller
   // that has separately proved its file path and actual open can also bind

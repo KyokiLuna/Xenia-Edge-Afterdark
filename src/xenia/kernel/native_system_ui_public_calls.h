@@ -17,6 +17,7 @@
 #include "xenia/base/native_ui_backend_route.h"
 namespace xe::kernel {
 enum class NativeSystemUiPublicCall : uint16_t {
+  kSizeRequestWorkspace = 0x1F4,
   kManagedFormatStart = 0x1FC,
   kManagedFormatCancel = 0x1F8,
   kInputGetCapabilities = 0x190,
@@ -79,6 +80,7 @@ enum class NativeSystemPublicFamily {
   kProfileSync,
   kPackageManager,
   kImageCodec,
+  kRequestWorkspace,
 };
 enum NativeSystemPublicPrerequisite : uint32_t {
   kOwnedSystemRuntime = 1u << 0,
@@ -110,6 +112,8 @@ struct NativeSystemUiPublicCallProfile {
   // Service uses this after a real successful native return for the existing
   // TITLE/host-modal handoff; it grants no user, audience or native success.
   std::optional<size_t> keystroke_output_argument = std::nullopt;
+  // A message-specific body can live behind the authenticated public export.
+  uint32_t ExportAddress() const;
 };
 // Exact supplied17559 native entry/prototype. No arbitrary function identity,
 // address, host pointer or caller/process substitution is accepted.
@@ -121,6 +125,11 @@ std::span<const NativeSystemUiPublicCallProfile> NativeSystemUiPublicProfiles();
 bool NativeSystemPublicFamilyRouteEnabled(NativeSystemPublicFamily);
 bool NativeSystemUiPublicArgumentsValid(NativeSystemUiPublicCall,
                                         std::span<const uint64_t>);
+// Upper bound on the variable stack used by the stock request-sizing body.
+// Each present descriptor excludes its NUL. Fixed call frames are separate.
+std::optional<uint64_t> NativeRequestWorkspaceVariableStackBytes(
+    std::optional<std::string_view> request,
+    std::optional<std::string_view> response);
 std::optional<uint32_t> NativePngEncodeInputBytes(uint32_t width,
                                                  uint32_t height,
                                                  uint32_t stride);

@@ -36,7 +36,7 @@
 
 
 namespace xe::kernel::test {
-#if XE_PLATFORM_LINUX
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
 namespace {
 using filesystem::HostStorageRoot;
 constexpr ConsoleSettingKey kRetail{3, 0xC};
@@ -72,6 +72,7 @@ std::vector<uint8_t> Read(const std::filesystem::path &path) {
   return {std::istreambuf_iterator<char>(file),
           std::istreambuf_iterator<char>()};
 }
+#if XE_PLATFORM_LINUX
 void Write(const std::filesystem::path &path, std::string_view bytes) {
   std::ofstream file(path, std::ios::binary);
   REQUIRE(file.is_open());
@@ -79,7 +80,73 @@ void Write(const std::filesystem::path &path, std::string_view bytes) {
   file.close();
   REQUIRE_FALSE(file.fail());
 }
+#endif
 } // namespace
+
+TEST_CASE("Native console authority reopens preferences and the signing identity",
+          "[console_owner][native_storage]") {
+  ConsoleScratch scratch;
+  auto parent = scratch.Root();
+  auto owner = ConsoleDataOwner::Open(parent);
+  REQUIRE_FALSE(owner->error());
+  REQUIRE_FALSE(owner->signing_error());
+  REQUIRE(owner->private_root());
+  REQUIRE(owner->settings());
+  REQUIRE(owner->signing_identity());
+  const auto certificate = owner->signing_identity()->certificate();
+  const auto saved = owner->settings()->WriteU32(kRetail, 0xABCDEF01);
+  REQUIRE_FALSE(saved.error);
+  REQUIRE(saved.durable);
+  const auto settings_bytes = Read(scratch.Private() / "xconfig.bin");
+
+  std::error_code error;
+  const auto alias = scratch.path / "alternate-console-path";
+  std::filesystem::create_directory_symlink(scratch.Private(), alias, error);
+  REQUIRE_FALSE(error);
+  auto duplicate = HostStorageRoot::Open(alias, true, error, 0);
+  REQUIRE_FALSE(error);
+  REQUIRE(duplicate);
+  REQUIRE_FALSE(duplicate->GuestView(error));
+  REQUIRE(error == std::errc::permission_denied);
+
+  duplicate.reset();
+  owner.reset();
+  parent.reset();
+  owner = ConsoleDataOwner::Open(scratch.Root());
+  REQUIRE_FALSE(owner->error());
+  REQUIRE_FALSE(owner->signing_error());
+  REQUIRE(owner->settings());
+  REQUIRE(owner->signing_identity());
+  uint32_t flags = 0;
+  REQUIRE_FALSE(owner->settings()->ReadU32(kRetail, 0, flags));
+  CHECK(flags == 0xABCDEF01);
+  CHECK(owner->signing_identity()->certificate() == certificate);
+  CHECK((Read(scratch.Private() / "xconfig.bin") == settings_bytes));
+}
+
+#if XE_PLATFORM_MAC
+TEST_CASE("Darwin console startup requires a native volume before writing the owner",
+          "[console_owner][darwin][native_storage]") {
+  ConsoleScratch scratch;
+  std::error_code error;
+  auto query_only = filesystem::HostStorageSpace::ForPath(
+      scratch.path, 0, error, [](const auto&, auto&) {
+        return std::filesystem::space_info{4096, 4096, 4096};
+      });
+  REQUIRE_FALSE(error);
+  REQUIRE(query_only);
+  auto root = HostStorageRoot::Open(scratch.path, false, error, 0, query_only);
+  REQUIRE_FALSE(error);
+  REQUIRE(root);
+  const auto owner = ConsoleDataOwner::Open(root);
+  CHECK(owner->error() == std::errc::operation_not_supported);
+  CHECK_FALSE(owner->private_root());
+  CHECK_FALSE(std::filesystem::exists(scratch.Private()));
+}
+#endif
+#endif
+
+#if XE_PLATFORM_LINUX
 TEST_CASE("Console owner persists settings through VFS clear and reopen",
           "[console_owner][persistence]") {
   ConsoleScratch scratch;
@@ -1646,7 +1713,7 @@ TEST_CASE("A live canonical epoch refuses a foreign admission and real changed H
   }
 }
 
-#else
+#elif !XE_PLATFORM_MAC
 TEST_CASE("Console owner records unsupported protection without creating data",
           "[console_owner]") {
   auto owner = ConsoleDataOwner::Open({});

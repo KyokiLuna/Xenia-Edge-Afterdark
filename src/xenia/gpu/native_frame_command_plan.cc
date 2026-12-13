@@ -159,6 +159,7 @@ NativeFrameCommandPlan::Result NativeFrameCommandPlan::AnalyzeWithInput(
   std::vector<Selection> draws;
   uint32_t shaders = 0;
   std::vector<NativeOverlayProgram::Transaction> overlay_transactions;
+  std::optional<uint32_t> inline_overlay_disable;
   for (uint32_t offset = 0; offset < words.size();) {
     if (plan->packets_.size() >= limits.max_packets) {
       return fail(Error::kLimitExceeded, offset);
@@ -179,14 +180,16 @@ NativeFrameCommandPlan::Result NativeFrameCommandPlan::AnalyzeWithInput(
       }
       const uint32_t first = header & 0x7FFF;
       if (first == XE_GPU_REG_D1OVL_UPDATE) {
-        // The genuine native helpers emit one of two complete transactions,
-        // after the final resolve/cache flush. Their display-only writes do
-        // not enter render state, the title RF, arbitrary MMIO or ownership.
+        // The native helpers emit complete display transactions. A frame can
+        // disable the previous plane before resolving its own drawing.
+        // Display writes never enter the title render register file.
         const bool control_candidate = draws.empty() && !shaders &&
                                        !plan->final_copy_ &&
                                        !plan->cache_flush_;
-        if ((!control_candidate &&
-             (!plan->final_copy_ || !plan->cache_flush_)) ||
+        const bool terminal = plan->final_copy_ && plan->cache_flush_;
+        const bool drawing = !draws.empty() && !plan->final_copy_ &&
+                             !plan->cache_flush_;
+        if ((!control_candidate && !terminal && !drawing) ||
             count != 1 || words[offset + 1] != 0x10000 ||
             overlay_transactions.size() >=
                 NativeOverlayProgram::kMaxTransactions) {
@@ -246,6 +249,14 @@ NativeFrameCommandPlan::Result NativeFrameCommandPlan::AnalyzeWithInput(
             words[cursor + 1] != 0) {
           return fail(Error::kInvalidOverlayControl, cursor,
                       XE_GPU_REG_D1OVL_UPDATE);
+        }
+        if (drawing) {
+          if (inline_overlay_disable || transaction.writes.size() != 4 ||
+              transaction.writes.back().field != Field::kEnable ||
+              transaction.writes.back().value != 0) {
+            return fail(Error::kInvalidOverlayControl, offset, first);
+          }
+          inline_overlay_disable = offset;
         }
         transaction.unlock_packet_dword_offset = cursor;
         packets.push_back({PacketKind::kNativeOverlayControl, cursor, 2});
@@ -427,6 +438,10 @@ NativeFrameCommandPlan::Result NativeFrameCommandPlan::AnalyzeWithInput(
     }
     plan->packets_.push_back({kind, offset, size});
     offset += size;
+  }
+  if (inline_overlay_disable && (!plan->final_copy_ || !plan->cache_flush_)) {
+    return fail(Error::kInvalidOverlayControl, *inline_overlay_disable,
+                XE_GPU_REG_D1OVL_UPDATE);
   }
   if (draws.empty()) {
     // A no-image native teardown record is a complete, independently typed

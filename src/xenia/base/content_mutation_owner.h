@@ -5,6 +5,7 @@
 #ifndef XENIA_BASE_CONTENT_MUTATION_OWNER_H_
 #define XENIA_BASE_CONTENT_MUTATION_OWNER_H_
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <map>
 #include <mutex>
@@ -15,6 +16,9 @@
 #include "xenia/base/managed_device_identity.h"
 #include "xenia/base/retained_file_metadata.h"
 #include "xenia/base/snapshot_publisher.h"
+namespace xe::vfs {
+class StfsTransferSource;
+}
 namespace xe::kernel { class NativeProfileSavePublication; }
 namespace xe::kernel::xam { class ContentManager; class ProfilePackageDeletion; class NativeFolderContent; class NativeFolderContentTestAccess; class FreshProfileConEpoch; class FreshProfileConEpochTestAccess; }
 namespace xe::filesystem {
@@ -37,10 +41,18 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
     bool prepared_durable = false, metadata_published = false;
     bool directory_published = false, observed = false, durable = false;
     bool complete = false, stream_admitted_durable = false;
+    bool packed_file_published = false;
     SnapshotPublicationReceipt metadata;
     bool aborted_before_publication = false;
     std::vector<std::filesystem::path> preserved_artifacts;
   };
+  // Portable fallback for an already admitted Cache leaf. The callback owns
+  // the stream only; the volume owns custody, publication, and rollback.
+  HostStorageRoot::ReplaceResult PublishNamedCacheImport(
+      const HostStorageRoot& cache, const std::filesystem::path& leaf,
+      const FileHandle& input, const RetainedFileMetadata& metadata,
+      const std::function<std::error_code(FileHandle&)>& write,
+      const std::atomic<bool>* canceled, bool& recovery_pending);
   const std::error_code& error() const { return error_; }
   // Cached only: safe for registry/catalog admission. Not an observing proof.
   bool ready() const {
@@ -49,6 +61,9 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
   }
   bool idle() const {
     return ready() && active_.load(std::memory_order_acquire) == 0;
+  }
+  bool has_pending_move() const {
+    return pending_move_.load(std::memory_order_acquire);
   }
   struct PackageReceipt {
     std::error_code error;
@@ -76,6 +91,32 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       std::shared_ptr<const HostStorageSnapshotToken> exact_header,
       const std::atomic<bool>* canceled = nullptr);
 
+  // One owner-issued regular primary input with exact namespace and FD custody.
+  // This is raw byte access only. A format owner validates the retained bytes
+  // before a paired operation can identify the source as a particular format.
+  class RawPackageInput final {
+   public:
+    ~RawPackageInput();
+    RawPackageInput(const RawPackageInput&) = delete;
+    uint64_t size() const;
+    const content_mutation_wire::Identity& source_identity() const;
+    const std::filesystem::path& package() const;
+    uint64_t primary_file() const;
+    // Recheck at actual transfer admission and before complete preparation.
+    // Reads themselves use the one retained policy handle, never a pathname.
+    std::error_code CheckCurrent() const;
+    FileIoResult Read(uint64_t offset, std::span<uint8_t> output) const;
+
+   private:
+    friend class ContentMutationOwner;
+    RawPackageInput() = default;
+    std::shared_ptr<ContentMutationOwner> owner_;
+    std::shared_ptr<const HostStorageRoot> admission_root_;
+    std::shared_ptr<HostStorageRoot> package_view_, companion_view_;
+    std::unique_ptr<HostStorageContentTree> tree_;
+    std::unique_ptr<FileHandle> file_;
+    RetainedFileMetadata before_;
+  };
   bool Visible(const std::filesystem::path& package) const;
   std::unique_ptr<HostStorageContentTree> CapturePackage(
       const std::filesystem::path&, std::error_code&,
@@ -415,6 +456,7 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
   friend class xe::kernel::xam::FreshProfileConEpoch;
   friend class SnapshotPublicationSet;
   friend class xe::kernel::xam::ContentManager;
+  friend class xe::vfs::StfsTransferSource;
   friend class xe::kernel::xam::ProfilePackageDeletion;
   friend class xe::kernel::xam::NativeFolderContent;
   friend class ProfilePublicationIntentTestAccess;
@@ -460,6 +502,31 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       // Private deny-only fault ceiling, applied after the genuine native
       // capacity observation. Never increases capacity or grants authority.
       std::optional<uint64_t> initial_space_ceiling = {});
+  class FolderTransferSource final : public ContentPackageStreamSource {
+   public:
+    ~FolderTransferSource() override;
+    std::span<const ContentPackageStreamMember> members() const override;
+    FileIoResult Read(size_t member, uint64_t offset, std::span<uint8_t>) override;
+    std::error_code CheckCurrent() const override;
+    std::error_code CheckCompleteRead() override;
+    std::span<const uint8_t> header() const;
+
+   private:
+    friend class ContentMutationOwner;
+    FolderTransferSource() = default;
+    std::shared_ptr<ContentMutationOwner> owner_;
+    std::shared_ptr<const uint8_t> transfer_;
+    std::unique_ptr<HostStorageContentTree> tree_;
+    std::shared_ptr<HostStorageRoot> package_view_, header_view_;
+    std::shared_ptr<const HostStorageSnapshotToken> header_;
+    std::vector<ContentPackageStreamMember> members_;
+    size_t open_member_ = SIZE_MAX;
+    std::unique_ptr<FileHandle> file_;
+  };
+  std::unique_ptr<FolderTransferSource> BeginFolderTransfer(
+      const std::filesystem::path& package, const std::filesystem::path& header,
+      std::shared_ptr<const HostStorageRoot> admission, std::error_code&,
+      bool reserve_retirement = false);
   // Value key retained by the paired operation. Only the actual destination
   // owner can join it to current physical publication custody.
   struct StreamPublicationKey {
@@ -494,6 +561,7 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
     StreamPublicationCustody() = default;
     StreamPublicationKey key_;
     std::shared_ptr<ContentMutationOwner> owner_;
+    std::weak_ptr<const uint8_t> transfer_;
     std::shared_ptr<const HostStorageRoot> admission_root_;
     std::shared_ptr<HostStorageRoot> package_view_, header_view_;
     struct InitialPublication {
@@ -503,11 +571,22 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       std::vector<ContentPackageTreeEntry> members;
     };
     std::optional<InitialPublication> initial_;
+    // The native stamps were collected during the existing byte proof.
+    // Revalidate them before deleting the source without rehashing the copy.
+    struct MovePublication {
+      InitialPublication published;
+      std::vector<ContentPackageChangeTime> change_times;
+    };
+    std::optional<MovePublication> move_;
+    std::error_code CheckRetirementPeer(const StreamPublicationKey&) const;
   };
   struct HeldStreamPublication {
     Receipt receipt;
     std::unique_ptr<StreamPublicationCustody> custody;
   };
+  PackageReceipt RetireTransferredFolder(FolderTransferSource& source,
+      const StreamPublicationCustody& destination, const std::atomic<bool>* canceled,
+      bool stop_after_prepared = false, bool stop_after_retire = false);
   std::error_code PrepareInitialHeaderLocked(InitialCreateStage::Data&,
       std::span<const uint8_t> header, const std::atomic<bool>* canceled);
   Receipt CommitInitial(InitialCreateStage&, std::span<const uint8_t>,
@@ -524,8 +603,19 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       std::shared_ptr<const HostStorageRoot> admission_root,
       const std::atomic<bool>* canceled = nullptr,
       std::atomic<uint64_t>* progress = nullptr);
+  // Only the native transfer owner constructs the format-verified raw byte
+  // source. This is an absent-destination copy, with no retirement semantics.
+  HeldStreamPublication CreatePackedStreamWithCustody(
+      const std::filesystem::path& package, ContentPackageStreamSource&,
+      std::shared_ptr<const HostStorageRoot> admission_root,
+      const std::atomic<bool>* canceled = nullptr,
+      std::atomic<uint64_t>* progress = nullptr,
+      uint64_t stop_after_bytes = UINT64_MAX, unsigned stop_publication = 0);
   std::unique_ptr<StreamPublicationCustody> ReobserveStreamPublication(
       const StreamPublicationKey&,
+      std::shared_ptr<const HostStorageRoot> admission_root, std::error_code&);
+  std::unique_ptr<RawPackageInput> CaptureRawPackageInput(
+      const std::filesystem::path& package,
       std::shared_ptr<const HostStorageRoot> admission_root, std::error_code&);
   std::error_code CheckStreamAdmissionRoot(const HostStorageRoot&) const;
   void HoldStreamPublication(StreamPublicationCustody&,
@@ -539,7 +629,8 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       std::optional<uint64_t> space_ceiling = {},
       std::atomic<bool>* cancel_after_authentication = nullptr,
       unsigned preparation_boundary = 0,
-      StreamPublicationCustody* custody = nullptr);
+      StreamPublicationCustody* custody = nullptr, bool packed = false,
+      unsigned stop_publication = 0);
   std::error_code RollbackStream(const content_mutation_wire::Record&,
       std::span<const uint8_t>, const std::shared_ptr<HostStorageRoot>&,
       const std::shared_ptr<HostStorageRoot>&);
@@ -557,7 +648,9 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       bool stop_after_prepared, bool stop_after_retire = false,
       content_package_mutation_wire::Kind kind = content_package_mutation_wire::Kind::kDelete,
       PackageBoundary boundary = PackageBoundary::kNone, bool retain_outcome = true,
-      PackageReceipt* retained_progress = nullptr);
+      PackageReceipt* retained_progress = nullptr,
+      const StreamPublicationCustody* move_destination = nullptr,
+      FolderTransferSource* move_source = nullptr);
   PackageReceipt ObservePackageDeletion(const PackageReceipt&);
   // Metadata-only terminal evidence for the SAME retired operation. This is
   // neither current path absence nor permission to touch a replacement source.
@@ -568,11 +661,18 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       std::span<const uint8_t>, std::shared_ptr<HostStorageRoot> package_reserved,
       std::shared_ptr<HostStorageRoot> header_reserved, bool recovering,
       bool stop_after_retire = false, PackageBoundary boundary = PackageBoundary::kNone,
-      std::shared_ptr<PackageDeletionRecord> retained_delete = {});
+      std::shared_ptr<PackageDeletionRecord> retained_delete = {},
+      const StreamPublicationCustody* move_destination = nullptr);
   std::error_code RecoverPackageIntent(
       const content_package_mutation_wire::Record&, std::span<const uint8_t>,
       const std::set<std::filesystem::path>& present,
-      std::map<std::filesystem::path, uint64_t>& known_directories);
+      std::map<std::filesystem::path, uint64_t>& known_directories,
+      const StreamPublicationCustody* move_destination = nullptr);
+  // The registry supplies actual configured peers after local replay. A
+  // serialized identity alone cannot authorize opening another volume.
+  std::error_code ResumeMoveRetirements(ContentMutationOwner& destination,
+      const std::shared_ptr<const HostStorageRoot>& destination_root);
+  void ForgetMoveRetirement(const std::string& nonce);
   std::error_code AppendRecord(const std::filesystem::path&, std::span<const uint8_t>);
   // Actual Header and package permits obtained from the same managed epoch.
   // Namespace admission does not depend on the final Header bytes and grants
@@ -608,6 +708,7 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
       const std::set<std::filesystem::path>&,
       std::map<std::filesystem::path, uint64_t>&);
   std::error_code RecoverLocked();
+  std::vector<uint8_t> CacheImportMarker(uint64_t file) const;
   Receipt Advance(const content_mutation_wire::Record&,
                   std::span<const uint8_t> encoded,
                   std::shared_ptr<HostStorageRoot> reserved,
@@ -654,6 +755,8 @@ class ContentMutationOwner final : public std::enable_shared_from_this<ContentMu
   std::error_code error_;
   std::vector<std::filesystem::path> preserved_artifacts_;
   std::atomic<bool> initial_create_live_{false};
+  std::map<std::string, StreamPublicationKey> deferred_moves_;
+  std::atomic<bool> pending_move_{false};
 };
 }  // namespace xe::filesystem
 #endif

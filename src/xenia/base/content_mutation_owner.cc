@@ -58,13 +58,19 @@ std::filesystem::path StreamJournal(std::string_view nonce) {
   return "content-" + std::string(nonce) + ".stream";
 }
 bool SameStreamAuthority(const wire::Record& admitted, const wire::Record& complete) {
-  if (!admitted.streamed || !admitted.stream_pending || !complete.streamed || complete.stream_pending ||
-      admitted.identity != complete.identity || admitted.nonce != complete.nonce ||
-      admitted.package != complete.package || admitted.target != complete.target ||
+  if (!admitted.streamed || !admitted.stream_pending || !complete.streamed ||
+      complete.stream_pending || admitted.identity != complete.identity ||
+      admitted.kind != complete.kind || admitted.nonce != complete.nonce ||
+      admitted.package != complete.package ||
+      admitted.target != complete.target ||
       admitted.preparation_digest != complete.preparation_digest ||
-      admitted.stage != complete.stage || admitted.stage_file != complete.stage_file ||
-      admitted.directory_stage != complete.directory_stage || admitted.intended != complete.intended ||
-      admitted.initial_tree.size() != complete.initial_tree.size()) { return false; }
+      admitted.stage != complete.stage ||
+      admitted.stage_file != complete.stage_file ||
+      admitted.directory_stage != complete.directory_stage ||
+      admitted.intended != complete.intended ||
+      admitted.initial_tree.size() != complete.initial_tree.size()) {
+    return false;
+  }
   std::map<std::filesystem::path, const ContentPackageInitialEntry*> rows;
   for (const auto& row : admitted.initial_tree) { rows.emplace(row.entry.relative, &row); }
   for (const auto& row : complete.initial_tree) {
@@ -286,6 +292,167 @@ std::unique_ptr<HostStorageContentTree> ContentMutationOwner::CapturePackage(
   if (captured) { captured->BindIdentity(identity_, source_lease_, std::move(admission_root)); }
   return captured;
 }
+ContentMutationOwner::RawPackageInput::~RawPackageInput() {
+  if (!owner_) {
+    return;
+  }
+  file_.reset();
+  tree_.reset();
+  companion_view_->ReleaseContentNamespace();
+  package_view_->ReleaseContentNamespace();
+  owner_->active_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+uint64_t ContentMutationOwner::RawPackageInput::size() const {
+  return before_.size;
+}
+
+const wire::Identity& ContentMutationOwner::RawPackageInput::source_identity()
+    const {
+  return owner_->wire_identity_;
+}
+
+const std::filesystem::path& ContentMutationOwner::RawPackageInput::package()
+    const {
+  return tree_->relative();
+}
+
+uint64_t ContentMutationOwner::RawPackageInput::primary_file() const {
+  return tree_->top_info().file_id;
+}
+
+std::error_code ContentMutationOwner::RawPackageInput::CheckCurrent() const {
+  if (global_critical_region::is_held_by_current_thread()) {
+    return Error(std::errc::operation_not_permitted);
+  }
+  if (!owner_->ready() || admission_root_->retiring()) {
+    return Error(std::errc::no_such_device);
+  }
+  auto error = owner_->CheckCurrent();
+  if (!error) {
+    error =
+        package_view_->CheckReservedRawPackage(package(), tree_->top_info());
+  }
+  if (error) {
+    return error;
+  }
+  const auto current = QueryRetainedFileMetadata(*file_, error);
+  if (!current || current->size != before_.size ||
+      current->write_timestamp != before_.write_timestamp ||
+      current->change_timestamp != before_.change_timestamp) {
+    return error ? error : Error(std::errc::state_not_recoverable);
+  }
+  return admission_root_->retiring() ? Error(std::errc::no_such_device)
+                                     : std::error_code{};
+}
+
+FileIoResult ContentMutationOwner::RawPackageInput::Read(
+    uint64_t offset, std::span<uint8_t> output) const {
+  if (global_critical_region::is_held_by_current_thread()) {
+    return {Error(std::errc::operation_not_permitted), 0};
+  }
+  if (offset > before_.size || output.size() > before_.size - offset) {
+    return {Error(std::errc::invalid_argument), 0};
+  }
+  if (admission_root_->retiring() || !owner_->ready()) {
+    return {Error(std::errc::no_such_device), 0};
+  }
+  if (output.empty()) {
+    return {};
+  }
+  auto result = file_->ReadResult(size_t(offset), output);
+  if (!result.error && result.bytes != output.size()) {
+    result.error = Error(std::errc::io_error);
+  }
+  if (!result.error && admission_root_->retiring()) {
+    result.error = Error(std::errc::no_such_device);
+  }
+  return result;
+}
+
+std::unique_ptr<ContentMutationOwner::RawPackageInput>
+ContentMutationOwner::CaptureRawPackageInput(
+    const std::filesystem::path& package,
+    std::shared_ptr<const HostStorageRoot> admission_root,
+    std::error_code& error) {
+  error.clear();
+  if (global_critical_region::is_held_by_current_thread()) {
+    error = Error(std::errc::operation_not_permitted);
+    return {};
+  }
+  if (!admission_root) {
+    error = Error(std::errc::invalid_argument);
+    return {};
+  }
+  std::lock_guard operation(operation_mutex_);
+  if (!idle()) {
+    error = Error(std::errc::device_or_resource_busy);
+    return {};
+  }
+  Active active(active_);
+  if ((error = CheckStreamAdmissionRoot(*admission_root))) {
+    return {};
+  }
+  auto tree = CapturePackage(package, error, admission_root);
+  if (!tree) {
+    return {};
+  }
+  const auto& expected = tree->top_info();
+  if (!expected.regular || expected.directory || expected.links != 1) {
+    error = Error(std::errc::operation_not_supported);
+    return {};
+  }
+  if (expected.size > std::min<uint64_t>(wire::kMaximumStreamBytes, SIZE_MAX)) {
+    error = Error(std::errc::file_too_large);
+    return {};
+  }
+  auto captured = std::unique_ptr<RawPackageInput>(new RawPackageInput);
+  captured->package_view_ =
+      content_->ReserveContentNamespace(package, expected, true, error);
+  if (!captured->package_view_) {
+    return {};
+  }
+  auto companion = package;
+  companion += ".data";
+  captured->companion_view_ = captured->package_view_->ReserveContentNamespace(
+      companion, {}, true, error, true);
+  if (!captured->companion_view_) {
+    if (error == std::errc::file_exists) {
+      error = Error(std::errc::operation_not_supported);
+    }
+    return {};
+  }
+  captured->file_ = captured->package_view_->OpenFile(
+      package, FileAccess::kFileReadData, error);
+  const auto info =
+      captured->file_ ? captured->file_->QueryInfo(error) : std::nullopt;
+  if (!info || !info->regular || info->links != 1 ||
+      info->file_id != expected.file_id ||
+      info->filesystem_id != expected.filesystem_id ||
+      info->size != expected.size) {
+    if (!error) {
+      error = Error(std::errc::state_not_recoverable);
+    }
+    return {};
+  }
+  const auto before = QueryRetainedFileMetadata(*captured->file_, error);
+  if (!before || before->size != expected.size) {
+    if (!error) {
+      error = Error(std::errc::state_not_recoverable);
+    }
+    return {};
+  }
+  captured->before_ = *before;
+  captured->tree_ = std::move(tree);
+  captured->admission_root_ = std::move(admission_root);
+  captured->owner_ = shared_from_this();
+  active_.fetch_add(1, std::memory_order_acq_rel);
+  if ((error = captured->CheckCurrent())) {
+    return {};
+  }
+  return captured;
+}
+
 std::shared_ptr<const HostStorageSnapshotToken> ContentMutationOwner::CaptureMetadata(
     Kind kind, const std::filesystem::path& package,
     const std::filesystem::path& exact, std::error_code& error,
@@ -2276,6 +2443,117 @@ ContentMutationOwner::Receipt ContentMutationOwner::CommitInitial(
   return receipt;
 }
 
+ContentMutationOwner::FolderTransferSource::~FolderTransferSource() {
+  file_.reset();
+  header_.reset();
+  tree_.reset();
+  if (header_view_) { header_view_->ReleaseContentNamespace(); }
+  if (package_view_) { package_view_->ReleaseContentNamespace(); }
+  if (owner_) { owner_->active_.fetch_sub(1, std::memory_order_acq_rel); }
+}
+
+std::span<const ContentPackageStreamMember>
+ContentMutationOwner::FolderTransferSource::members() const {
+  return members_;
+}
+
+std::span<const uint8_t> ContentMutationOwner::FolderTransferSource::header() const {
+  return header_->bytes();
+}
+
+std::error_code ContentMutationOwner::FolderTransferSource::CheckCurrent() const {
+  return owner_->ready() ? package_view_->CheckTransferSourceAdmission(*tree_)
+                         : Error(std::errc::no_such_device);
+}
+
+FileIoResult ContentMutationOwner::FolderTransferSource::Read(
+    size_t member, uint64_t offset, std::span<uint8_t> buffer) {
+  auto error = CheckCurrent();
+  if (error) { return {error, 0}; }
+  if (member >= members_.size() || members_[member].directory ||
+      offset > SIZE_MAX || offset > members_[member].size ||
+      buffer.size() > members_[member].size - offset) {
+    return {Error(std::errc::invalid_argument), 0};
+  }
+  if (!file_ || open_member_ != member) {
+    file_.reset();
+    // The root of a folder is already implicit in the stream destination.
+    file_ = package_view_->OpenTransferSourceFile(*tree_, member + 1, error);
+    if (!file_) { return {error, 0}; }
+    open_member_ = member;
+  }
+  return file_->ReadResult(size_t(offset), buffer);
+}
+
+std::error_code ContentMutationOwner::FolderTransferSource::CheckCompleteRead() {
+  file_.reset();
+  auto error = CheckCurrent();
+  if (!error) { error = package_view_->CheckTransferSource(*tree_); }
+  if (error) { return error; }
+  auto valid = header_view_->ValidateSnapshotBatch({header_}, error);
+  return valid ? std::error_code{} : (error ? error : Error(std::errc::state_not_recoverable));
+}
+
+std::unique_ptr<ContentMutationOwner::FolderTransferSource>
+ContentMutationOwner::BeginFolderTransfer(
+    const std::filesystem::path& package, const std::filesystem::path& header,
+    std::shared_ptr<const HostStorageRoot> admission, std::error_code& error,
+    bool reserve_retirement) try {
+  if (!admission || global_critical_region::is_held_by_current_thread()) {
+    error = Error(std::errc::operation_not_permitted);
+    return {};
+  }
+  std::lock_guard lock(operation_mutex_);
+  if (!idle()) {
+    error = Error(std::errc::device_or_resource_busy);
+    return {};
+  }
+  error = CheckStreamAdmissionRoot(*admission);
+  if (error) { return {}; }
+  auto tree = CapturePackage(package, error, std::move(admission));
+  if (!tree) { return {}; }
+  if (!tree->top_info().directory) {
+    error = Error(std::errc::operation_not_supported);
+    return {};
+  }
+  auto before = CaptureMetadata(Kind::kHeader, package, header, error,
+                                HeaderParents::kExistingOnly);
+  if (!before) { return {}; }
+  auto source = std::unique_ptr<FolderTransferSource>(new FolderTransferSource);
+  if (reserve_retirement) {
+    source->transfer_ = std::make_shared<const uint8_t>();
+  }
+  source->tree_ = std::move(tree);
+  for (const auto& entry : std::span(source->tree_->entries()).subspan(1)) {
+    source->members_.push_back({entry.relative, entry.directory ? 0 : entry.bytes, entry.directory});
+  }
+  error = wire::ValidateStreamMembers(source->members_);
+  if (error) { return {}; }
+  source->package_view_ = content_->ReserveContentNamespace(
+      package, source->tree_->top_info(), true, error);
+  if (!source->package_view_) { return {}; }
+  source->header_view_ = source->package_view_->ReserveContentNamespace(
+      header, before->info(), false, error, true);
+  if (!source->header_view_) { return {}; }
+  source->header_ = source->header_view_->CaptureSnapshot(
+      header, wire::kMaximumMetadataBytes, error, true);
+  if (!source->header_) { return {}; }
+  if (!source->header_->exists() || source->header_->info().file_id != before->info().file_id ||
+      !Equal(source->header_->bytes(), before->bytes())) {
+    error = Error(std::errc::state_not_recoverable);
+    return {};
+  }
+  source->owner_ = shared_from_this();
+  active_.fetch_add(1, std::memory_order_acq_rel);
+  // The per-file open verifies each captured member before reading. Do the
+  // whole-tree and Header comparison once, at the publication boundary.
+  error = source->CheckCurrent();
+  return error ? nullptr : std::move(source);
+} catch (const std::bad_alloc&) {
+  error = Error(std::errc::not_enough_memory);
+  return {};
+}
+
 ContentMutationOwner::Receipt ContentMutationOwner::CreateStream(
     const std::filesystem::path& package,
     std::shared_ptr<const HostStorageSnapshotToken> expected,
@@ -2304,6 +2582,29 @@ std::error_code ContentMutationOwner::StreamPublicationCustody::CheckCurrent(
     return Error(std::errc::no_such_device);
   }
   return owner_->CheckCurrent();
+}
+
+std::error_code ContentMutationOwner::StreamPublicationCustody::CheckRetirementPeer(
+    const StreamPublicationKey& expected) const {
+  auto error = CheckCurrent(expected);
+  if (error) { return error; }
+  if (!move_) { return Error(std::errc::permission_denied); }
+  const auto& published = move_->published;
+  const auto tree = package_view_->CaptureContentTree(expected.package, error);
+  if (!tree) { return error; }
+  if (tree->top_info().file_id != published.package_file ||
+      tree->entries() != published.members ||
+      tree->FileChangeTimes() != move_->change_times) {
+    return Error(std::errc::state_not_recoverable);
+  }
+  const auto header = header_view_->CaptureSnapshot(
+      published.header, wire::kMaximumMetadataBytes, error, true);
+  if (!header) { return error; }
+  if (!header->exists() || header->info().file_id != published.header_file ||
+      !Equal(header->bytes(), published.header_bytes)) {
+    return Error(std::errc::state_not_recoverable);
+  }
+  return CheckCurrent(expected);
 }
 
 std::optional<ContentMutationOwner::StreamPublicationCustody::InitialLayout>
@@ -2412,6 +2713,12 @@ ContentMutationOwner::CreateStreamWithCustody(
   auto custody =
       std::unique_ptr<StreamPublicationCustody>(new StreamPublicationCustody);
   custody->admission_root_ = std::move(admission_root);
+  if (const auto* folder = dynamic_cast<const FolderTransferSource*>(&source)) {
+    if (folder->transfer_) {
+      custody->transfer_ = folder->transfer_;
+      custody->move_.emplace();
+    }
+  }
   result.receipt = StreamInternal(package, std::move(header_before), header,
                                   source, canceled, progress, UINT64_MAX, {},
                                   nullptr, 0, custody.get());
@@ -2470,7 +2777,8 @@ ContentMutationOwner::ReobserveStreamPublication(
       !wire::Decode(intent->bytes(), record, error) ||
       !wire::CheckDone(done->bytes(), intent->bytes(), error) ||
       record.identity != key.identity || record.package != key.package ||
-      record.nonce != key.nonce || record.kind != Kind::kCreate ||
+      record.nonce != key.nonce ||
+      (record.kind != Kind::kCreate && record.kind != Kind::kCreatePacked) ||
       !record.streamed || record.stream_pending ||
       record.initial_tree.empty()) {
     if (!error) {
@@ -2494,12 +2802,53 @@ ContentMutationOwner::ReobserveStreamPublication(
       std::unique_ptr<StreamPublicationCustody>(new StreamPublicationCustody);
   custody->admission_root_ = std::move(admission_root);
   custody->key_ = key;
-  const FileHandleInfo directory{
-      0, 1, true, false, root.filesystem, record.directory_stage};
-  auto package =
-      content_->ReserveContentNamespace(record.package, directory, true, error);
+  const bool packed = record.kind == Kind::kCreatePacked;
+  const auto& primary = record.initial_tree.back().entry;
+  const FileHandleInfo expected_package{
+      packed ? primary.bytes : 0,
+      1,
+      !packed,
+      packed,
+      root.filesystem,
+      packed ? primary.file : record.directory_stage};
+  auto package = content_->ReserveContentNamespace(
+      record.package, expected_package, true, error);
   if (!package) {
     return {};
+  }
+  if (packed) {
+    auto secondary =
+        package->ReserveContentNamespace(record.target, {}, true, error, true);
+    auto staged = secondary
+                      ? staging_->Subroot("package-" + record.nonce + ".tmp",
+                                          false, error)
+                      : nullptr;
+    if (staged) {
+      bool published = false;
+      const auto observed =
+          package->CommitPackedContent(*secondary, *staged, record.package,
+                                       record.initial_tree, false, published);
+      error = observed.error;
+      if (!error && (!observed.durable || !observed.matched || published)) {
+        error = Error(std::errc::state_not_recoverable);
+      }
+    }
+    if (!error &&
+        (!secondary || !staged || custody->admission_root_->retiring())) {
+      error = Error(std::errc::no_such_device);
+    }
+    if (!error) {
+      error = CheckCurrent();
+    }
+    if (error) {
+      if (secondary) {
+        secondary->ReleaseContentNamespace();
+      }
+      package->ReleaseContentNamespace();
+      return {};
+    }
+    HoldStreamPublication(*custody, std::move(package), std::move(secondary));
+    return custody;
   }
   const FileHandleInfo expected_header{
       record.intended.size(), 1, false, true, root.filesystem,
@@ -2522,10 +2871,18 @@ ContentMutationOwner::ReobserveStreamPublication(
     }
   }
   if (!error && header) {
+    auto& proof = custody->move_.emplace();
     const auto observed = package->ObserveInitialContentDirectory(
-        record.package, record.directory_stage, record.initial_tree);
+        record.package, record.directory_stage, record.initial_tree,
+        &proof.change_times);
     if (observed.error || !observed.matched || !observed.durable) {
       error = observed.error ? observed.error : Error(std::errc::io_error);
+    } else {
+      proof.published = {record.target, record.directory_stage,
+                         record.stage_file, std::move(record.intended), {}};
+      for (auto& member : record.initial_tree) {
+        proof.published.members.push_back(std::move(member.entry));
+      }
     }
   }
   if (!error && (!header || custody->admission_root_->retiring())) {
@@ -2545,6 +2902,29 @@ ContentMutationOwner::ReobserveStreamPublication(
   return custody;
 }
 
+ContentMutationOwner::HeldStreamPublication
+ContentMutationOwner::CreatePackedStreamWithCustody(
+    const std::filesystem::path& package, ContentPackageStreamSource& source,
+    std::shared_ptr<const HostStorageRoot> admission_root,
+    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress,
+    uint64_t stop_after_bytes, unsigned stop_publication) {
+  HeldStreamPublication result;
+  if (!admission_root) {
+    result.receipt.error = Error(std::errc::invalid_argument);
+    return result;
+  }
+  auto custody =
+      std::unique_ptr<StreamPublicationCustody>(new StreamPublicationCustody);
+  custody->admission_root_ = std::move(admission_root);
+  result.receipt = StreamInternal(package, {}, {}, source, canceled, progress,
+                                  stop_after_bytes, {}, nullptr, 0,
+                                  custody.get(), true, stop_publication);
+  if (result.receipt.complete) {
+    result.custody = std::move(custody);
+  }
+  return result;
+}
+
 ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
     const std::filesystem::path& package,
     std::shared_ptr<const HostStorageSnapshotToken> expected,
@@ -2552,7 +2932,8 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
     const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress,
     uint64_t stop_after_bytes, std::optional<uint64_t> space_ceiling,
     std::atomic<bool>* cancel_after_authentication,
-    unsigned preparation_boundary, StreamPublicationCustody* custody) {
+    unsigned preparation_boundary, StreamPublicationCustody* custody,
+    bool packed, unsigned stop_publication) {
   Receipt receipt;
   if (xe::global_critical_region::is_held_by_current_thread()) {
     receipt.error = Error(std::errc::operation_not_permitted); return receipt;
@@ -2567,18 +2948,35 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
     error = CheckStreamAdmissionRoot(*custody->admission_root_);
   }
   wire::Record record;
-  record.identity = wire_identity_; record.kind = Kind::kCreate;
+  record.identity = wire_identity_;
+  record.kind = packed ? Kind::kCreatePacked : Kind::kCreate;
   record.package = package; record.streamed = record.stream_pending = true;
-  if (expected) { record.target = expected->relative(); }
-  if (!error && (!expected || expected->root().get() != content_.get() ||
-      wire::Target(record).empty() || header.empty() || header.size() > wire::kMaximumMetadataBytes)) {
+  if (packed) {
+    record.target = package;
+    record.target += ".data";
+  } else if (expected) {
+    record.target = expected->relative();
+  }
+  if (!error &&
+      (wire::Target(record).empty() ||
+       (!packed &&
+        (!expected || expected->root().get() != content_.get() ||
+         header.empty() || header.size() > wire::kMaximumMetadataBytes)))) {
     error = Error(std::errc::invalid_argument);
   }
-  if (!error && expected->exists()) { error = Error(std::errc::file_exists); }
+  if (!error && expected && expected->exists()) {
+    error = Error(std::errc::file_exists);
+  }
   if (!error && canceled && canceled->load(std::memory_order_acquire)) { error = Error(std::errc::operation_canceled); }
   if (error) { return receipt; }
   // A bounded metadata snapshot, never a detached aggregate payload.
   const auto supplied = source.members();
+  if (packed && (supplied.size() != 1 || supplied.front().directory ||
+                 supplied.front().relative != wire::kPackedStageMember ||
+                 !supplied.front().size)) {
+    error = Error(std::errc::invalid_argument);
+    return receipt;
+  }
   if (supplied.size() >= package_wire::kMaximumEntries) {
     error = Error(std::errc::value_too_large); return receipt;
   }
@@ -2599,8 +2997,20 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
     error = Error(std::errc::no_space_on_device);
   }
   if (error) { return receipt; }
-  auto scope = ReserveMutationNamespace(record, *expected, error);
-  if (!scope) { return receipt; }
+  std::optional<MutationNamespace> scope;
+  if (packed) {
+    error = EnsureParents(package.parent_path(), *content_);
+    if (error) { return receipt; }
+    scope.emplace();
+    scope->metadata = content_->ReserveContentNamespace(
+        record.target, {}, true, error, /*ascii_folded_leaf=*/true);
+    if (!scope->metadata) { return receipt; }
+    scope->package = content_->ReserveContentNamespace(package, {}, true, error);
+    if (!scope->package) { scope->Release(); return receipt; }
+  } else {
+    scope = ReserveMutationNamespace(record, *expected, error);
+    if (!scope) { return receipt; }
+  }
   const auto& reserved = scope->metadata;
   const auto& package_reserved = scope->package;
   const auto& current = scope->before;
@@ -2611,9 +3021,22 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
   receipt.nonce = record.nonce;
   const auto leaf = "package-" + record.nonce + ".tmp";
   std::vector<uint8_t> preparation;
-  error = BeginPreparation(record, *scope, header, preparation);
-  if (error) { return receipt; }
+  if (packed) {
+    error = content_->CheckContentPreparationPeer(*staging_);
+    if (error) { scope->Release(); return receipt; }
+    // Without a Header stage, keep both real permits for recovery until the
+    // packed stream record can authenticate the private payload.
+    RetainMutationNamespace(record, *scope);
+  } else {
+    error = BeginPreparation(record, *scope, header, preparation);
+    if (error) { return receipt; }
+  }
   auto abort_preparation = [&](unsigned boundary = 0) {
+    if (packed) {
+      // Until a complete Stream record exists, recovery preserves opaque
+      // private setup. There is no owned Header stage or public payload.
+      return;
+    }
     wire::Preparation plan;
     std::error_code parse;
     if (!wire::DecodePreparation(preparation,plan,parse)) { error = parse; RetainMutationNamespace(record, *scope); return; }
@@ -2656,14 +3079,25 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
   // observed data intact to preservation; a stream record is still required
   // before any input payload write or authenticated cleanup.
   if (error || !staged) { staged.reset(); abort_preparation(); return receipt; }
-  auto prepared = SnapshotPublisher::PrepareInternal(*recovery_, current, header, nullptr, record.nonce, {});
-  if (prepared->receipt().error) {
-    error = prepared->receipt().error; prepared.reset(); staged.reset();
-    abort_preparation(); return receipt;
+  std::unique_ptr<PreparedSnapshotPublication> prepared;
+  if (!packed) {
+    prepared = SnapshotPublisher::PrepareInternal(*recovery_, current, header,
+                                                  nullptr, record.nonce, {});
+    if (prepared->receipt().error) {
+      error = prepared->receipt().error;
+      prepared.reset();
+      staged.reset();
+      abort_preparation();
+      return receipt;
+    }
+    if (preparation_boundary == 6) {
+      error = Error(std::errc::operation_canceled);
+      return receipt;
+    }
+    record.intended.assign(header.begin(), header.end());
+    record.stage = prepared->receipt().stage;
+    record.stage_file = prepared->stage_info().file_id;
   }
-  if (preparation_boundary == 6) { error = Error(std::errc::operation_canceled); return receipt; }
-  record.intended.assign(header.begin(), header.end());
-  record.stage = prepared->receipt().stage; record.stage_file = prepared->stage_info().file_id;
   const auto admission = wire::Encode(record, error);
   if (!error) {
     error = AppendRecord(StreamJournal(record.nonce), admission);
@@ -2687,8 +3121,14 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
     }
     for (uint64_t offset = 0; offset != member.size && !error;) {
       if (canceled && canceled->load(std::memory_order_acquire)) { error = Error(std::errc::operation_canceled); break; }
-      error = source.CheckCurrent();
-      if (error) { break; }
+      // A retained packed reader checks its actual root on each read. Its
+      // complete source-coordinate check runs at admission and before intent.
+      if (!packed) {
+        error = source.CheckCurrent();
+        if (error) {
+          break;
+        }
+      }
       const auto count = size_t(std::min<uint64_t>(buffer.size(), member.size - offset));
       auto part = std::span(buffer).first(count);
       const auto read = source.Read(index, offset, part);
@@ -2715,8 +3155,17 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
     return receipt;
   }
   auto complete = record; complete.stream_pending = false;
-  complete.initial_tree = staging_->CaptureInitialContentTree(leaf, error);
+  auto* move = custody && custody->move_ ? &*custody->move_ : nullptr;
+  complete.initial_tree = staging_->CaptureInitialContentTree(
+      leaf, error, move ? &move->change_times : nullptr);
   if (!error && !SameStreamAuthority(record, complete)) { error = Error(std::errc::state_not_recoverable); }
+  if (!error && move) {
+    move->published = {complete.target, complete.directory_stage,
+                       complete.stage_file, complete.intended, {}};
+    for (const auto& member : complete.initial_tree) {
+      move->published.members.push_back(member.entry);
+    }
+  }
   // Private deny-only seam: the complete native tree authentication above ran
   // normally. Tests can only raise cancellation in its completion window.
   if (cancel_after_authentication) { cancel_after_authentication->store(true, std::memory_order_release); }
@@ -2725,7 +3174,11 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
   // preparation; cancellation must roll back, and source withdrawal must
   // prevent publication.
   if (!error && canceled && canceled->load(std::memory_order_acquire)) { error = Error(std::errc::operation_canceled); }
-  if (!error) { error = source.CheckCurrent(); }
+  bool source_refused = false;
+  if (!error) {
+    error = source.CheckCompleteRead();
+    source_refused = bool(error);
+  }
   if (!error && canceled && canceled->load(std::memory_order_acquire)) { error = Error(std::errc::operation_canceled); }
   const bool destination_withdrawn =
       !error && custody && custody->admission_root_->retiring();
@@ -2734,9 +3187,9 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
   }
   if (error) {
     const auto original = error; prepared.reset(); staged.reset();
-    // Authentication conflicts remain a preserved third state. Cancellation
-    // or confirmed withdrawal can discard only the authenticated private stage.
-    if (original == std::errc::operation_canceled || destination_withdrawn) {
+    // A canceled or refused transfer can discard only its authenticated
+    // private stage. Destination authentication conflicts remain preserved.
+    if (original == std::errc::operation_canceled || destination_withdrawn || source_refused) {
       const auto rollback = RollbackStream(record, admission, reserved, package_reserved);
       if (rollback) { error = rollback; RetainMutationNamespace(record, *scope); }
       else { error = original; blocked_.store(false, std::memory_order_release); }
@@ -2753,7 +3206,7 @@ ContentMutationOwner::Receipt ContentMutationOwner::StreamInternal(
   // Durable complete-tree intent is now the normal publication obligation.
   // Cancellation after this point cannot discard an already prepared commit.
   auto result = Advance(complete, encoded, reserved, package_reserved,
-                        std::move(prepared), false, 0, custody);
+                        std::move(prepared), false, stop_publication, custody);
   result.stream_admitted_durable = true;
   if (result.complete) { blocked_.store(false, std::memory_order_release); }
   return result;
@@ -2765,11 +3218,17 @@ std::error_code ContentMutationOwner::RollbackStream(const wire::Record& record,
     return Error(std::errc::state_not_recoverable);
   }
   std::error_code error;
-  const auto current = reserved->CaptureSnapshot(record.target, wire::kMaximumMetadataBytes, error, true);
+  const auto current = reserved->CaptureSnapshot(
+      record.target,
+      record.kind == Kind::kCreatePacked ? 0 : wire::kMaximumMetadataBytes,
+      error, true);
   if (!current || current->exists()) { return error ? error : Error(std::errc::state_not_recoverable); }
   error = staging_->DiscardStreamContentDirectory("package-" + record.nonce + ".tmp",
                                                  record.directory_stage, record.initial_tree);
-  if (!error) { error = reserved->DiscardStreamHeaderStage(record.stage, record.stage_file, record.intended); }
+  if (!error && record.kind != Kind::kCreatePacked) {
+    error = reserved->DiscardStreamHeaderStage(record.stage, record.stage_file,
+                                               record.intended);
+  }
   if (!error) {
     const auto done = wire::Done(encoded, error);
     if (!error) {
@@ -2980,81 +3439,120 @@ ContentMutationOwner::Receipt ContentMutationOwner::Advance(
   receipt.nonce = record.nonce; receipt.prepared_durable = true;
   receipt.observed = recovery;
   auto& error = receipt.error;
-  if (!record.initial_tree.empty()) {
-    auto final=package_reserved->Subroot(record.package,false,error);
-    HostStorageDurableObservation observed;
-    if (final) {
-      observed=package_reserved->ObserveInitialContentDirectory(
-          record.package,record.directory_stage,record.initial_tree);
-    } else if (error==std::errc::no_such_file_or_directory) {
-      error.clear();
-      observed=staging_->ObserveInitialContentDirectory(
-          "package-"+record.nonce+".tmp",record.directory_stage,record.initial_tree);
+  if (record.kind == Kind::kCreatePacked) {
+    auto staged =
+        staging_->Subroot("package-" + record.nonce + ".tmp", false, error);
+    if (staged && stop_boundary == 2) {
+      error = Error(std::errc::operation_canceled);
     }
-    if (!error) { error=observed.error; }
-    if (!error && (!observed.matched || !observed.durable)) { error=Error(std::errc::io_error); }
-  }
-  // The exact retained backup remains part of the completed transaction even
-  // when the target already contains the intended inode after a restart.
-  if (!error && record.before_exists) {
-    const auto backup = recovery_->root()->CaptureSnapshot(
-        record.recovery, wire::kMaximumMetadataBytes, error);
-    if (!error && (!backup || !backup->exists() ||
-        backup->info().file_id != record.recovery_file ||
-        !Equal(backup->bytes(), record.before))) {
-      error = Error(std::errc::state_not_recoverable);
+    if (staged && !error) {
+      const auto result = package_reserved->CommitPackedContent(
+          *reserved, *staged, record.package, record.initial_tree, true,
+          receipt.packed_file_published);
+      error = result.error;
+      receipt.durable = result.durable;
     }
-  }
-  auto current = error ? nullptr : reserved->CaptureSnapshot(record.target, wire::kMaximumMetadataBytes, error, true);
-  const bool after = current && current->exists() &&
-      current->info().file_id == record.stage_file && Equal(current->bytes(), record.intended);
-  if (!error && after) {
-    const auto observed = reserved->ObserveIntentSnapshot(*current);
-    error = observed.error; receipt.durable = observed.durable;
-  } else if (!error && current && current->exists() == record.before_exists &&
-      (!record.before_exists || (current->info().file_id == record.before_file &&
-                                Equal(current->bytes(), record.before)))) {
-    if (!prepared) {
-      prepared = std::make_unique<PreparedSnapshotPublication>();
-      prepared->receipt_.expected = current;
-      prepared->receipt_.stage = record.stage;
-      prepared->receipt_.recovery = record.recovery;
-      prepared->intended_ = record.intended;
-      prepared->stage_ = reserved->RecoverContentSnapshotStage(
-          record.stage, record.stage_file, record.intended, error);
-      if (!error && record.before_exists) {
-        prepared->recovery_ = recovery_->root()->CaptureSnapshot(
-            record.recovery, wire::kMaximumMetadataBytes, error);
-        if (!error && (!prepared->recovery_->exists() ||
-            prepared->recovery_->info().file_id != record.recovery_file ||
-            !Equal(prepared->recovery_->bytes(), record.before))) {
-          error = Error(std::errc::state_not_recoverable);
-        }
+  } else {
+    if (!record.initial_tree.empty()) {
+      auto final = package_reserved->Subroot(record.package, false, error);
+      HostStorageDurableObservation observed;
+      if (final) {
+        observed = package_reserved->ObserveInitialContentDirectory(
+            record.package, record.directory_stage, record.initial_tree);
+      } else if (error == std::errc::no_such_file_or_directory) {
+        error.clear();
+        observed = staging_->ObserveInitialContentDirectory(
+            "package-" + record.nonce + ".tmp", record.directory_stage,
+            record.initial_tree);
+      }
+      if (!error) {
+        error = observed.error;
+      }
+      if (!error && (!observed.matched || !observed.durable)) {
+        error = Error(std::errc::io_error);
       }
     }
-    if (!error) {
-      receipt.metadata = SnapshotPublisher::Commit(*prepared);
-      error = receipt.metadata.error;
-      receipt.metadata_published = receipt.metadata.published;
-      receipt.durable = receipt.metadata.durable;
+    // The exact retained backup remains part of the completed transaction even
+    // when the target already contains the intended inode after a restart.
+    if (!error && record.before_exists) {
+      const auto backup = recovery_->root()->CaptureSnapshot(
+          record.recovery, wire::kMaximumMetadataBytes, error);
+      if (!error && (!backup || !backup->exists() ||
+                     backup->info().file_id != record.recovery_file ||
+                     !Equal(backup->bytes(), record.before))) {
+        error = Error(std::errc::state_not_recoverable);
+      }
     }
-  } else if (!error) { error = Error(std::errc::state_not_recoverable); }
-  if (!error && stop_boundary==2) { error=Error(std::errc::operation_canceled); }
-  if (!error && record.kind == Kind::kCreate) {
-    auto final = package_reserved->Subroot(record.package, false, error);
-    if (final) {
-      const auto observed = record.initial_tree.empty()
-          ? package_reserved->ObserveContentDirectory(record.package,record.directory_stage)
-          : package_reserved->ObserveInitialContentDirectory(record.package,record.directory_stage,record.initial_tree);
-      error = observed.error; receipt.durable = receipt.durable && observed.durable;
-    } else if (error == std::errc::no_such_file_or_directory) {
-      auto staged = staging_->Subroot("package-" + record.nonce + ".tmp", false, error);
-      if (staged) {
-        error = record.initial_tree.empty()
-            ? package_reserved->PublishContentDirectory(*staged,record.directory_stage,
-                record.package,receipt.directory_published)
-            : package_reserved->PublishInitialContentDirectory(*staged,record.directory_stage,
-                record.package,receipt.directory_published,record.initial_tree);
+    auto current =
+        error ? nullptr
+              : reserved->CaptureSnapshot(
+                    record.target, wire::kMaximumMetadataBytes, error, true);
+    const bool after = current && current->exists() &&
+                       current->info().file_id == record.stage_file &&
+                       Equal(current->bytes(), record.intended);
+    if (!error && after) {
+      const auto observed = reserved->ObserveIntentSnapshot(*current);
+      error = observed.error;
+      receipt.durable = observed.durable;
+    } else if (!error && current && current->exists() == record.before_exists &&
+               (!record.before_exists ||
+                (current->info().file_id == record.before_file &&
+                 Equal(current->bytes(), record.before)))) {
+      if (!prepared) {
+        prepared = std::make_unique<PreparedSnapshotPublication>();
+        prepared->receipt_.expected = current;
+        prepared->receipt_.stage = record.stage;
+        prepared->receipt_.recovery = record.recovery;
+        prepared->intended_ = record.intended;
+        prepared->stage_ = reserved->RecoverContentSnapshotStage(
+            record.stage, record.stage_file, record.intended, error);
+        if (!error && record.before_exists) {
+          prepared->recovery_ = recovery_->root()->CaptureSnapshot(
+              record.recovery, wire::kMaximumMetadataBytes, error);
+          if (!error &&
+              (!prepared->recovery_->exists() ||
+               prepared->recovery_->info().file_id != record.recovery_file ||
+               !Equal(prepared->recovery_->bytes(), record.before))) {
+            error = Error(std::errc::state_not_recoverable);
+          }
+        }
+      }
+      if (!error) {
+        receipt.metadata = SnapshotPublisher::Commit(*prepared);
+        error = receipt.metadata.error;
+        receipt.metadata_published = receipt.metadata.published;
+        receipt.durable = receipt.metadata.durable;
+      }
+    } else if (!error) {
+      error = Error(std::errc::state_not_recoverable);
+    }
+    if (!error && stop_boundary == 2) {
+      error = Error(std::errc::operation_canceled);
+    }
+    if (!error && record.kind == Kind::kCreate) {
+      auto final = package_reserved->Subroot(record.package, false, error);
+      if (final) {
+        const auto observed =
+            record.initial_tree.empty()
+                ? package_reserved->ObserveContentDirectory(
+                      record.package, record.directory_stage)
+                : package_reserved->ObserveInitialContentDirectory(
+                      record.package, record.directory_stage,
+                      record.initial_tree);
+        error = observed.error;
+        receipt.durable = receipt.durable && observed.durable;
+      } else if (error == std::errc::no_such_file_or_directory) {
+        auto staged =
+            staging_->Subroot("package-" + record.nonce + ".tmp", false, error);
+        if (staged) {
+          error = record.initial_tree.empty()
+                      ? package_reserved->PublishContentDirectory(
+                            *staged, record.directory_stage, record.package,
+                            receipt.directory_published)
+                      : package_reserved->PublishInitialContentDirectory(
+                            *staged, record.directory_stage, record.package,
+                            receipt.directory_published, record.initial_tree);
+        }
       }
     }
   }
@@ -3088,6 +3586,75 @@ ContentMutationOwner::Receipt ContentMutationOwner::Advance(
   }
   return receipt;
 }
+std::vector<uint8_t> ContentMutationOwner::CacheImportMarker(uint64_t file) const {
+  std::vector<uint8_t> marker{'X', 'C', 'M', 'C', 'A', 'C', 'H', '1'};
+  marker.insert(marker.end(), wire_identity_.uuid.begin(), wire_identity_.uuid.end());
+  Number(marker, wire_identity_.epoch);
+  Number(marker, wire_identity_.content_directory);
+  Number(marker, wire_identity_.device);
+  Number(marker, file);
+  return marker;
+}
+
+HostStorageRoot::ReplaceResult ContentMutationOwner::PublishNamedCacheImport(
+    const HostStorageRoot& cache, const std::filesystem::path& leaf,
+    const FileHandle& input, const RetainedFileMetadata& metadata,
+    const std::function<std::error_code(FileHandle&)>& write,
+    const std::atomic<bool>* canceled, bool& recovery_pending) {
+  HostStorageRoot::ReplaceResult result;
+  recovery_pending = false;
+  if (global_critical_region::is_held_by_current_thread()) {
+    result.error = Error(std::errc::operation_not_permitted);
+    return result;
+  }
+  std::unique_lock operation(operation_mutex_, std::try_to_lock);
+  if (!operation.owns_lock() || !idle()) {
+    result.error = Error(std::errc::device_or_resource_busy);
+    return result;
+  }
+  Active active(active_);
+  result.error = CheckCurrent();
+  if (!result.error) { result.error = staging_->CheckContentPreparationPeer(cache); }
+  if (result.error) { return result; }
+  if (leaf.empty() || leaf.has_parent_path() || leaf == "." || leaf == ".." ||
+      !write) {
+    result.error = Error(std::errc::invalid_argument);
+    return result;
+  }
+  const auto name = "cache-import-" + Nonce() + ".stage";
+  auto stage = staging_->OpenFile(name, FileAccess::kFileWriteData,
+                                  result.error, true);
+  if (!stage) { return result; }
+  const auto info = stage->QueryInfo(result.error);
+  if (info) {
+    result.error = staging_->MarkCacheImportStage(*stage, CacheImportMarker(info->file_id));
+  } else if (!result.error) {
+    result.error = Error(std::errc::io_error);
+  }
+  if (!result.error) { result.error = write(*stage); }
+  if (!result.error) { result.error = stage->FlushResult(); }
+  if (!result.error) { result.error = CheckRetainedFileContents(input, metadata); }
+  if (!result.error && canceled && canceled->load(std::memory_order_acquire)) {
+    result.error = Error(std::errc::operation_canceled);
+  }
+  if (!result.error) {
+    result.error = staging_->RenameTo(cache, name, leaf, false,
+        stage->storage_lease(), nullptr,
+        HostStorageRoot::RenameDestinationPolicy::kGuestAsciiFolded);
+  }
+  if (result.error) {
+    const auto removed = staging_->RemoveRetainedFile(name, stage->storage_lease());
+    recovery_pending = bool(removed ? removed : staging_->FlushDirectory());
+    return result;
+  }
+  result.published = true;
+  result.error = cache.FlushDirectory();
+  if (!result.error) { result.error = staging_->FlushDirectory(); }
+  result.durable = !result.error;
+  recovery_pending = !result.durable;
+  return result;
+}
+
 std::error_code ContentMutationOwner::RecoverLocked() {
   auto error = CheckCurrent();
   if (error) { return error; }
@@ -3130,7 +3697,11 @@ std::error_code ContentMutationOwner::RecoverLocked() {
         old != pending_reservations_.end() && old->second.nonce == record.nonce) { reserved = old->second.view; }
     if (const auto old = pending_reservations_.find(record.package);
         old != pending_reservations_.end() && old->second.nonce == record.nonce) { package_reserved = old->second.view; }
-    if (!reserved) { reserved = content_->ReserveContentNamespace(record.target, {}, false, error); }
+    if (!reserved) {
+      const bool packed = record.kind == Kind::kCreatePacked;
+      reserved = content_->ReserveContentNamespace(record.target, {}, packed,
+                                                   error, packed);
+    }
     if (!reserved) { return error; }
     if (!package_reserved) { package_reserved = content_->ReserveContentNamespace(record.package, {}, true, error); }
     if (!package_reserved) { pending_reservations_[record.target] = {record.nonce, reserved}; return error; }
@@ -3182,7 +3753,7 @@ std::error_code ContentMutationOwner::RecoverLocked() {
         return error ? error : Error(std::errc::state_not_recoverable);
       }
     }
-    if (record.kind == Kind::kCreate) {
+    if (record.kind == Kind::kCreate || record.kind == Kind::kCreatePacked) {
       known_directories.emplace("package-" + record.nonce + ".tmp", record.directory_stage);
     }
     const auto done_name = Journal(record.nonce, true);
@@ -3212,6 +3783,40 @@ std::error_code ContentMutationOwner::RecoverLocked() {
     if (const auto old = pending_reservations_.find(record.target);
         old != pending_reservations_.end() && old->second.nonce == record.nonce) {
       reserved = old->second.view;
+    }
+    if (record.kind == Kind::kCreatePacked) {
+      if (!reserved) {
+        reserved = content_->ReserveContentNamespace(record.target, {}, true,
+                                                     error, true);
+        if (!reserved) {
+          return error;
+        }
+      }
+      if (!package_reserved) {
+        auto current = content_->CaptureContentTree(record.package, error);
+        std::optional<FileHandleInfo> info;
+        if (current && !error && current->top_info().regular) {
+          info = current->top_info();
+        } else if (error == std::errc::no_such_file_or_directory) {
+          error.clear();
+        } else if (!error) {
+          error = Error(std::errc::state_not_recoverable);
+        }
+        if (!error) {
+          package_reserved = content_->ReserveContentNamespace(
+              record.package, info, true, error);
+        }
+        if (!package_reserved) {
+          pending_reservations_[record.target] = {record.nonce, reserved};
+          return error;
+        }
+      }
+      const auto result = Advance(record, intent->bytes(), std::move(reserved),
+                                  std::move(package_reserved), {}, true);
+      if (result.error) {
+        return result.error;
+      }
+      continue;
     }
     if (record.kind != Kind::kCreate && !package_reserved) {
       package_reserved = content_->ReserveContentIo(record.package, error);
@@ -3255,6 +3860,11 @@ std::error_code ContentMutationOwner::RecoverLocked() {
   const auto staged = staging_->ListContentStageDirectories(error);
   if (error) { return error; }
   for (const auto& [leaf, directory] : staged) {
+    if (HostStorageRoot::IsCacheImportStage(leaf.string())) {
+      error = staging_->RecoverCacheImportStage(leaf, directory, CacheImportMarker(directory));
+      if (error) { return error; }
+      continue;
+    }
     const auto found = known_directories.find(leaf);
     if (found == known_directories.end() || found->second != directory) {
       // Legacy private setup has no payload ownership proof. Record an exact
@@ -3299,7 +3909,9 @@ std::error_code ContentMutationOwner::RecoverLocked() {
     pending.view->ReleaseContentNamespace();
     entry = pending_reservations_.erase(entry);
   }
-  if (!pending_reservations_.empty()) {
+  if (std::ranges::any_of(pending_reservations_, [&](const auto& row) {
+        return !deferred_moves_.contains(row.second.nonce);
+      })) {
     return Error(std::errc::state_not_recoverable);
   }
   return {};
@@ -3316,6 +3928,75 @@ std::error_code ContentMutationOwner::Recover() {
   blocked_.store(bool(error), std::memory_order_release);
   return error;
 }
+
+void ContentMutationOwner::ForgetMoveRetirement(const std::string& nonce) {
+  if (deferred_moves_.erase(nonce)) {
+    pending_move_.store(!deferred_moves_.empty(), std::memory_order_release);
+  }
+}
+
+std::error_code ContentMutationOwner::ResumeMoveRetirements(
+    ContentMutationOwner& destination,
+    const std::shared_ptr<const HostStorageRoot>& destination_root) try {
+  if (global_critical_region::is_held_by_current_thread() ||
+      &destination == this || !destination_root) {
+    return Error(std::errc::invalid_argument);
+  }
+  std::vector<std::pair<std::string, StreamPublicationKey>> matching;
+  {
+    std::lock_guard lock(operation_mutex_);
+    for (const auto& [nonce, key] : deferred_moves_) {
+      if (key.identity == destination.wire_identity_) {
+        matching.emplace_back(nonce, key);
+      }
+    }
+  }
+  std::error_code first_error;
+  for (const auto& [nonce, key] : matching) {
+    std::error_code error;
+    // The destination may independently be a source for another Move.
+    // Reacquire its durable custody without holding the source mutex.
+    const auto peer = destination.ReobserveStreamPublication(
+        key, destination_root, error);
+    if (!peer) {
+      if (!first_error) {
+        first_error = error ? error : Error(std::errc::state_not_recoverable);
+      }
+      continue;
+    }
+    std::lock_guard lock(operation_mutex_);
+    if (const auto found = deferred_moves_.find(nonce);
+        found == deferred_moves_.end() || found->second != key) {
+      continue;
+    }
+    Active active(active_);
+    error = CheckCurrent();
+    if (error) { return error; }
+    const auto intent = records_->CaptureSnapshot(
+        Journal(nonce), package_wire::kMaximumRecordBytes, error);
+    package_wire::Record record;
+    if (!intent || !intent->exists() ||
+        !package_wire::Decode(intent->bytes(), record, error) ||
+        record.nonce != nonce || record.identity != wire_identity_ ||
+        record.package != key.package || !record.move_destination ||
+        record.move_destination->identity != key.identity ||
+        record.move_destination->nonce != key.nonce ||
+        record.move_destination->done_digest != key.done_digest) {
+      return error ? error : Error(std::errc::state_not_recoverable);
+    }
+    const auto names = records_->ListContentMutationFiles(error);
+    if (error) { return error; }
+    const std::set<std::filesystem::path> present(names.begin(), names.end());
+    std::map<std::filesystem::path, uint64_t> known_directories;
+    error = RecoverPackageIntent(record, intent->bytes(), present,
+                                 known_directories, peer.get());
+    if (error && !first_error) { first_error = error; }
+  }
+  return first_error;
+} catch (const std::bad_alloc&) {
+  return Error(std::errc::not_enough_memory);
+}
+
 ContentMutationOwner::FlushReservation::~FlushReservation() {
   view_->ReleaseContentNamespace();
   owner_->active_.fetch_sub(1, std::memory_order_acq_rel);
@@ -3372,6 +4053,21 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::Delete(
     const std::atomic<bool>* canceled) {
   return DeleteInternal(std::move(expected), std::move(header), canceled, false);
 }
+ContentMutationOwner::PackageReceipt ContentMutationOwner::RetireTransferredFolder(
+    FolderTransferSource& source, const StreamPublicationCustody& destination,
+    const std::atomic<bool>* canceled, bool stop_after_prepared,
+    bool stop_after_retire) {
+  PackageReceipt receipt;
+  if (source.owner_.get() != this || !source.tree_ || !source.transfer_ ||
+      destination.transfer_.lock() != source.transfer_) {
+    receipt.error = Error(std::errc::permission_denied);
+    return receipt;
+  }
+  if ((receipt.error = source.CheckCompleteRead())) { return receipt; }
+  return DeleteRetainedInternal(source.tree_, source.header_, canceled,
+      stop_after_prepared, stop_after_retire, package_wire::Kind::kDelete,
+      PackageBoundary::kNone, false, nullptr, &destination, &source);
+}
 ContentMutationOwner::PackageReceipt ContentMutationOwner::Truncate(
     std::unique_ptr<HostStorageContentTree> expected,
     std::shared_ptr<const HostStorageSnapshotToken> header,
@@ -3392,7 +4088,9 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::DeleteRetainedInterna
     std::shared_ptr<const HostStorageSnapshotToken> header,
     const std::atomic<bool>* canceled, bool stop_after_prepared,
     bool stop_after_retire, package_wire::Kind kind, PackageBoundary boundary, bool retain_outcome,
-    PackageReceipt* retained_progress) {
+    PackageReceipt* retained_progress,
+    const StreamPublicationCustody* move_destination,
+    FolderTransferSource* move_source) {
   PackageReceipt receipt;
   if (xe::global_critical_region::is_held_by_current_thread()) {
     receipt.error = Error(std::errc::operation_not_permitted); return receipt;
@@ -3400,7 +4098,9 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::DeleteRetainedInterna
   std::lock_guard lock(operation_mutex_); Active active(active_);
   auto& error = receipt.error;
   error = CheckCurrent();
-  if (!error && (!ready() || active_.load(std::memory_order_acquire) != 1)) {
+  const uint64_t expected_active = move_source ? 2 : 1;
+  if (!error && (!ready() ||
+                 active_.load(std::memory_order_acquire) != expected_active)) {
     error = Error(std::errc::device_or_resource_busy);
   }
   package_wire::Record record;
@@ -3409,12 +4109,27 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::DeleteRetainedInterna
     error = Error(std::errc::operation_not_supported);
   }
   if (!error && (!expected || expected->identity().get() != identity_.get() ||
-      !header || header->root().get() != content_.get())) {
+      !header || header->root().get() !=
+                     (move_source ? move_source->header_view_.get()
+                                  : content_.get()))) {
     error = Error(std::errc::permission_denied);
   }
   if (!error && expected->admission_retired()) { error = Error(std::errc::no_such_device); }
   if (error) { return receipt; }
   record.package = expected->relative(); record.before = expected->entries();
+  if (move_destination) {
+    const auto& peer = move_destination->key();
+    if (kind != package_wire::Kind::kDelete || peer.package != record.package ||
+        peer.identity.uuid == wire_identity_.uuid ||
+        peer.identity.source == wire_identity_.source ||
+        peer.identity.device == wire_identity_.device) {
+      error = Error(std::errc::invalid_argument);
+      return receipt;
+    }
+    if ((error = move_destination->CheckCurrent(peer))) { return receipt; }
+    record.move_destination = {peer.identity, peer.nonce, peer.done_digest,
+                               expected->FileChangeTimes()};
+  }
   if (kind == package_wire::Kind::kTruncate) {
     if (record.before.empty() || !record.before.front().directory) {
       error = Error(std::errc::operation_not_supported); return receipt;
@@ -3447,14 +4162,17 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::DeleteRetainedInterna
     error = Error(std::errc::no_space_on_device);
   }
   if (error) { return receipt; }
-  auto package_view = content_->ReserveContentNamespace(
-      record.package, expected->top_info(), true, error);
+  auto package_view = move_source ? move_source->package_view_
+      : content_->ReserveContentNamespace(
+            record.package, expected->top_info(), true, error);
   if (!package_view) { return receipt; }
   std::optional<FileHandleInfo> header_info;
   if (header->exists()) { header_info = header->info(); }
-  auto header_view = package_view->ReserveContentNamespace(
-      record.header_target, header_info, false, error);
+  auto header_view = move_source ? move_source->header_view_
+      : package_view->ReserveContentNamespace(record.header_target, header_info,
+                                             false, error);
   auto release = [&] {
+    if (move_source) { return; }
     if (header_view) { header_view->ReleaseContentNamespace(); }
     package_view->ReleaseContentNamespace();
   };
@@ -3470,7 +4188,9 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::DeleteRetainedInterna
   // A consumed opaque proof pins real native descriptors/source lease, but
   // cannot leave those unlinked files allocated after completed retirement.
   auto fresh = package_view->CaptureContentTree(record.package, error);
-  if (!fresh || fresh->entries() != record.before) {
+  if (!fresh || fresh->entries() != record.before ||
+      (record.move_destination &&
+       fresh->FileChangeTimes() != record.move_destination->source_change_times)) {
     if (!error) { error = Error(std::errc::state_not_recoverable); }
     release(); return receipt;
   }
@@ -3492,7 +4212,7 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::DeleteRetainedInterna
   const auto operation_leaf = "package-" + record.nonce + ".tmp";
   // Publishing the progress holder may allocate; do it before private setup.
   if (retained_progress) { *retained_progress = receipt; }
-  if (receipt.deletion_) {
+  if (receipt.deletion_ || move_source) {
     // Until real Done, only the pending rows own namespace release duty.
     // A dropped caller proof must not withdraw a partial operation's claims.
     // Allocate both existing pending-row slots before the first setup IO.
@@ -3530,6 +4250,12 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::DeleteRetainedInterna
   // the progress holder binds their record, including exceptional tails.
   error = staging_->Create(operation_leaf, true);
   const bool created = !error;
+  if (created && move_source) {
+    // The retirement owner now holds the same two namespace reservations.
+    // Strong references to a view alone do not transfer its release duty.
+    move_source->header_view_.reset();
+    move_source->package_view_.reset();
+  }
   auto operation = !error ? staging_->Subroot(operation_leaf, false, error) : nullptr;
   if (operation) {
     record.op_directory = operation->IntentRootIdentity(error).directory;
@@ -3577,7 +4303,8 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::DeleteRetainedInterna
   // Prepared is irrevocable. Cancellation now joins actual retirement; it
   // cannot manufacture rollback while files may already be quarantined.
   auto advanced = AdvancePackage(record, encoded, std::move(package_view),
-                       std::move(header_view), false, stop_after_retire, boundary, receipt.deletion_);
+      std::move(header_view), false, stop_after_retire, boundary,
+      receipt.deletion_, move_destination);
   advanced.deletion_ = std::move(receipt.deletion_);
   return advanced;
 }
@@ -3586,7 +4313,8 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::AdvancePackage(
     std::shared_ptr<HostStorageRoot> package_view,
     std::shared_ptr<HostStorageRoot> header_view, bool recovering,
     bool stop_after_retire, PackageBoundary boundary,
-    std::shared_ptr<PackageDeletionRecord> retained_delete) {
+    std::shared_ptr<PackageDeletionRecord> retained_delete,
+    const StreamPublicationCustody* move_destination) {
   PackageReceipt receipt;
   receipt.nonce = record.nonce; receipt.prepared_durable = true;
   receipt.deletion_ = retained_delete;
@@ -3601,6 +4329,13 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::AdvancePackage(
   if (!error && retire->exists() &&
       !package_wire::CheckRetire(retire->bytes(), encoded, error)) {
     if (!error) { error = Error(std::errc::bad_message); }
+  }
+  if (!error && !retire->exists() && record.move_destination) {
+    const auto& peer = *record.move_destination;
+    const StreamPublicationKey key{peer.identity, record.package, peer.nonce,
+                                   peer.done_digest};
+    error = move_destination ? move_destination->CheckRetirementPeer(key)
+                             : Error(std::errc::operation_in_progress);
   }
   if (!error && !retire->exists()) {
     error = record.kind == package_wire::Kind::kDelete
@@ -3713,6 +4448,7 @@ ContentMutationOwner::PackageReceipt ContentMutationOwner::AdvancePackage(
     }
     pending_reservations_.erase(record.package);
     pending_reservations_.erase(record.header_target);
+    ForgetMoveRetirement(record.nonce);
   } else {
     blocked_.store(true, std::memory_order_release);
     pending_reservations_[record.package] = {record.nonce, std::move(package_view), retained_delete};
@@ -3826,7 +4562,8 @@ bool ContentMutationOwner::IsSealedPackageDeletion(const PackageReceipt& origina
 std::error_code ContentMutationOwner::RecoverPackageIntent(
     const package_wire::Record& record, std::span<const uint8_t> encoded,
     const std::set<std::filesystem::path>& present,
-    std::map<std::filesystem::path, uint64_t>& known_directories) {
+    std::map<std::filesystem::path, uint64_t>& known_directories,
+    const StreamPublicationCustody* move_destination) {
   if (record.identity.uuid != wire_identity_.uuid ||
       record.identity.source != wire_identity_.source ||
       record.identity.device != wire_identity_.device ||
@@ -3881,6 +4618,7 @@ std::error_code ContentMutationOwner::RecoverPackageIntent(
         pending_reservations_.erase(pending);
       }
     }
+    ForgetMoveRetirement(record.nonce);
     return {};
   }
   if (record.identity.epoch != wire_identity_.epoch) { return Error(std::errc::state_not_recoverable); }
@@ -3911,8 +4649,22 @@ std::error_code ContentMutationOwner::RecoverPackageIntent(
       pending_reservations_[record.package] = {record.nonce, package_view}; return error;
     }
   }
+  if (record.move_destination && !present.contains(retire_name) &&
+      !move_destination) {
+    const auto& peer = *record.move_destination;
+    const StreamPublicationKey key{peer.identity, record.package, peer.nonce,
+                                   peer.done_digest};
+    const auto [where, inserted] = deferred_moves_.try_emplace(record.nonce, key);
+    if (!inserted && where->second != key) {
+      return Error(std::errc::state_not_recoverable);
+    }
+    pending_reservations_[record.package] = {record.nonce, std::move(package_view)};
+    pending_reservations_[record.header_target] = {record.nonce, std::move(header_view)};
+    pending_move_.store(true, std::memory_order_release);
+    return {};
+  }
   return AdvancePackage(record, encoded, std::move(package_view), std::move(header_view), true,
-      false, PackageBoundary::kNone, std::move(retained_delete)).error;
+      false, PackageBoundary::kNone, std::move(retained_delete), move_destination).error;
 }
 
 }  // namespace xe::filesystem

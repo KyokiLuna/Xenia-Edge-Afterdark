@@ -41,6 +41,10 @@ constexpr uint32_t kBroadcast = 0x816A93C8;
 constexpr uint32_t kBroadcastBytes = 276;
 constexpr uint32_t kFinalUnlockReturn = 0x816A94D0;
 constexpr uint32_t kNativeListenerLock = 0x81A82204;
+constexpr bool IsXmpNotification(XNotificationID id) {
+  return (id & kXNotificationAreaMask) ==
+         (kXNotificationXmpStateChanged & kXNotificationAreaMask);
+}
 constexpr std::array<uint8_t, 32> kBroadcastSha256 = {
     0x4C, 0x14, 0x76, 0x77, 0xA4, 0x9B, 0x31, 0x06, 0x69, 0xBA, 0x49,
     0xF3, 0xF2, 0xA5, 0x43, 0x22, 0x71, 0xA0, 0x07, 0x80, 0x67, 0xA5,
@@ -212,13 +216,18 @@ NativeSystemUiNotifications::Create(Config config) {
   state->kernel = kernel;
   state->module_lease = std::move(lease);
   state->status.accepting = true;
-  // Native listeners already received this exact broadcast. Forward only to
-  // emulator TITLE listener objects. Only SYS_UI changes host UI ownership.
+  // Native listeners already received this broadcast. Forward it to the
+  // corresponding HLE listeners after the original dispatch unlocks.
   state->deliver = [kernel, observer = state->config.host_observer](
                        const Broadcast& event) {
     if (event.id == kXNotificationSystemSignInChanged) {
       kernel->xam_state()->profile_manager()->ObserveNativeTitleSignIn(
           event.roster, event.data, event.foreground_generation);
+      return;
+    }
+    if (IsXmpNotification(event.id)) {
+      kernel->BroadcastNativeXmpNotification(event.id, event.data,
+                                             event.foreground_generation);
       return;
     }
     kernel->BroadcastNativeTitleNotification(event.id, event.data,
@@ -469,10 +478,12 @@ NativeSystemUiNotifications::Observe(const cpu::ppc::PPCContext* context) {
   }
   // Native sign-in publishes the selected roster at the cache boundary before
   // stock XAM broadcasts 0xA. Preserve the DWORD supplied by that broadcast,
-  // including a zero mask, and leave unrelated events to native listeners.
+  // including a zero mask. The native XMP player also publishes here while
+  // Dashboard's XMP listener uses the emulator object table.
   const uint32_t data = uint32_t(context->r[29]);
   if (notification != kXNotificationSystemUI &&
-      notification != kXNotificationSystemSignInChanged) {
+      notification != kXNotificationSystemSignInChanged &&
+      !IsXmpNotification(notification)) {
     state_->TraceCount(7);
     return {};
   }
@@ -495,11 +506,11 @@ NativeSystemUiNotifications::Observe(const cpu::ppc::PPCContext* context) {
     visibility.root_generation_ = root->load_generation();
     visibility.foreground_generation_ = event.foreground_generation;
     visibility.visible_ = data != 0;
-  } else if (!roster || !event.foreground_generation ||
-             foreground.phase != TitleExecutionState::Phase::kRunning) {
-    // There is no HLE title listener cohort to receive a sign-in change.
-    return {};
-  } else {
+  } else if (notification == kXNotificationSystemSignInChanged) {
+    if (!roster || !event.foreground_generation ||
+        foreground.phase != TitleExecutionState::Phase::kRunning) {
+      return {};
+    }
     event.roster = std::move(roster);
   }
   return Reserve(std::move(event), std::move(lifetime));

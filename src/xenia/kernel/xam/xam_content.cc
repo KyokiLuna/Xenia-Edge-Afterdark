@@ -1544,10 +1544,8 @@ dword_result_t XamContentGetDeviceVolumePath_entry(dword_t device_id,
 }
 DECLARE_XAM_EXPORT1(XamContentGetDeviceVolumePath, kContent, kImplemented);
 
-// XamCache* keep files on the system cache partitions, each described by a
-// block the title owns. The id and key name the file for some cache types. No
-// cache partition is mounted here. A lookup finds nothing and a create has no
-// partition to make the file on.
+// 17559 XAM cache descriptor. The 0x1000 lookup returns a path and retains a
+// cache record for the caller, with an invalid file handle.
 struct X_XAM_CACHE_FILE {
   xe::be<uint32_t> flags;
   xe::be<uint32_t> type;
@@ -1563,31 +1561,100 @@ struct X_XAM_CACHE_FILE {
   uint8_t internal[0x114];
 };
 static_assert_size(X_XAM_CACHE_FILE, 0x248);
+static_assert(offsetof(X_XAM_CACHE_FILE, version) == 0x18);
+static_assert(offsetof(X_XAM_CACHE_FILE, path) == 0x28);
 
+constexpr uint32_t kTitleUpdateCacheType = 0x0B;
 constexpr uint32_t kCacheFileFlagCreate = 0x1;
-// A title's files are closed when it ends.
+constexpr uint32_t kCacheFileFlagPathOnly = 0x1000;
 constexpr uint32_t kCacheFileFlagTitle = 0x4000;
 
 dword_result_t XamCacheOpenFile_entry(pointer_t<X_XAM_CACHE_FILE> file) {
-  if (!file) {
+  auto* kernel = kernel_state();
+  auto* thread = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
+  const auto* kt = thread ? thread->guest_object<X_KTHREAD>() : nullptr;
+  if (!file || !kt || !kt->process.m_ptr ||
+      !util::GuestIoRangeValid(*kernel->memory(), file.guest_address(),
+                               sizeof(X_XAM_CACHE_FILE), true)) {
     return X_ERROR_INVALID_PARAMETER;
   }
-  file->flags = file->flags | kCacheFileFlagTitle;
-  const bool create = file->flags & kCacheFileFlagCreate;
-  if (!create) {
-    file->size = 0;
-    file->version = 0;
+  X_XAM_CACHE_FILE request{};
+  auto bytes = std::span(reinterpret_cast<uint8_t*>(&request), sizeof(request));
+  if (XFAILED(util::ReadGuestIoBuffer(*kernel->memory(), file.guest_address(), bytes))) {
+    return X_ERROR_INVALID_PARAMETER;
   }
-  file->path[0] = 0;
-  file->handle = 0xFFFFFFFF;
-  return create ? X_ERROR_INVALID_DRIVE : X_ERROR_FILE_NOT_FOUND;
+  const auto flags = uint32_t(request.flags);
+  const bool title_update = request.type == kTitleUpdateCacheType;
+  if (title_update && (flags & ~kCacheFileFlagTitle) != kCacheFileFlagPathOnly) {
+    return X_ERROR_NOT_SUPPORTED;
+  }
+  const uint32_t process = kt->process.m_ptr;
+  const bool title_owner = kt->process_type != X_PROCTYPE_SYSTEM;
+  const uint32_t address = file.guest_address();
+  auto* content = kernel->content_manager();
+  const bool create = flags & kCacheFileFlagCreate;
+  ContentManager::CachedTitleUpdate update{};
+  X_RESULT status = create ? X_ERROR_INVALID_DRIVE : X_ERROR_FILE_NOT_FOUND;
+  if (title_update) {
+    if (kernel->RunBlockingIo([&] {
+          status = content->OpenCachedTitleUpdate(process, address, request.id,
+                                                 request.key, update);
+        }, GuestScheduler::BlockingCallClass::kConcurrent) !=
+        HostCallOutcome::kReturned) {
+      return X_ERROR_CANCELLED;
+    }
+  }
+  // A second Open on a live descriptor must preserve its original result.
+  if (status == X_ERROR_ALREADY_EXISTS) { return status; }
+  if (title_owner) {
+    request.flags = flags | kCacheFileFlagTitle;
+  }
+  if (!create) {
+    request.version = update.revision;
+    request.size = update.size;
+  }
+  request.handle = UINT32_MAX;
+  string_util::copy_truncating(request.path, update.guest_path, sizeof(request.path));
+  constexpr uint32_t kOutputs = offsetof(X_XAM_CACHE_FILE, version);
+  constexpr size_t kOutputsLength = offsetof(X_XAM_CACHE_FILE, internal) - kOutputs;
+  const std::array writes{
+      util::GuestIoWrite{address, bytes.first(sizeof(request.flags))},
+      util::GuestIoWrite{address + kOutputs, bytes.subspan(kOutputs, kOutputsLength)},
+  };
+  if (XFAILED(util::WriteGuestIoBuffers(*kernel->memory(), writes))) {
+    if (!status) { content->CloseCachedTitleUpdate(process, address, false); }
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  return status;
 }
-DECLARE_XAM_EXPORT1(XamCacheOpenFile, kContent, kStub);
+DECLARE_XAM_EXPORT1(XamCacheOpenFile, kContent, kSketchy);
 
-// Returns TRUE once the files of cache_type, or of every type for 0, are
-// deleted. There are none here.
-dword_result_t XamCacheReset_entry(dword_t cache_type) { return 1; }
-DECLARE_XAM_EXPORT1(XamCacheReset, kContent, kStub);
+void XamCacheCloseFile_entry(pointer_t<X_XAM_CACHE_FILE> file, dword_t invalidate) {
+  auto* kernel = kernel_state();
+  auto* thread = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
+  const auto* kt = thread ? thread->guest_object<X_KTHREAD>() : nullptr;
+  if (!file || !kt || !kt->process.m_ptr) { return; }
+  const uint32_t process = kt->process.m_ptr;
+  const uint32_t address = file.guest_address();
+  const bool invalidate_record = invalidate != 0;
+  (void)kernel->RunBlockingIo([&] {
+    kernel->content_manager()->CloseCachedTitleUpdate(process, address,
+                                                     invalidate_record);
+  }, GuestScheduler::BlockingCallClass::kConcurrent);
+}
+DECLARE_XAM_EXPORT1(XamCacheCloseFile, kContent, kSketchy);
+
+dword_result_t XamCacheReset_entry(dword_t cache_type) {
+  if (cache_type != 0 && cache_type != kTitleUpdateCacheType) { return 0; }
+  const bool all_types = cache_type == 0;
+  auto* kernel = kernel_state();
+  bool complete = false;
+  const auto invoked = kernel->RunBlockingIo([&] {
+    complete = kernel->content_manager()->ResetCachedTitleUpdates(all_types);
+  }, GuestScheduler::BlockingCallClass::kConcurrent);
+  return invoked == HostCallOutcome::kReturned && complete ? 1 : 0;
+}
+DECLARE_XAM_EXPORT1(XamCacheReset, kContent, kSketchy);
 
 // XamXlfs* run the queue that uploads files to Xbox LIVE file storage. Xenia
 // has no upload queue. Starting one fails whether or not a profile is signed in

@@ -2513,9 +2513,16 @@ bool NativeSystemGraphicsTransport::SubmitPrepared() {
           if (state->request != request) {
             FailStop();
           }
-          TRACE_TRANSPORT(
-              state->context, "source_result",
-              {"source_serial", request->identity().source_serial},
+          static xe::NativeSystemUiTraceLimiter outcomes;
+          static xe::NativeSystemUiTraceLimiter failures;
+          using Status = gpu::NativeFrameExecutionResult::Status;
+          const bool failed = result.status != Status::kSubmitted &&
+                              result.status != Status::kBusy;
+          // Successful frames must not exhaust the sample for the first
+          // backend refusal after a foreground change.
+          TraceTransport(
+              failed ? failures : outcomes, state->context, "source_result",
+              {{"source_serial", request->identity().source_serial},
               {"backend_epoch", request->backend_epoch()},
               {"result_status", uint32_t(result.status)},
               {"failing_stage", uint32_t(result.failing_stage)},
@@ -2528,7 +2535,7 @@ bool NativeSystemGraphicsTransport::SubmitPrepared() {
               {"written_length", result.written_range.length},
               {"title_state_restored", result.title_state_restored},
               {"submission", result.completion.submission()},
-              {"completion_status", uint32_t(result.completion.status())});
+              {"completion_status", uint32_t(result.completion.status())}});
           state->result = std::move(result);
           state->result_returned = true;
           state->status.callback_pending = false;

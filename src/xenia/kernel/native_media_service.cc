@@ -172,6 +172,8 @@ struct NativeMediaService::State {
     std::shared_ptr<xam::SelectedMediaUse> source_use;
     std::shared_ptr<const Attachment> selected_attachment;
     std::optional<DashReadInitializer> dash_read_initializer;
+    uint32_t music_playlist = 0;
+    uint64_t music_generation = 0;
   };
 
   struct Attachment {
@@ -210,7 +212,8 @@ struct NativeMediaService::State {
     uint64_t serial=0;
     uint32_t message=0,original_payload=0,original_output=0,scratch=0;
     uint32_t stream=0,file_handle=0;
-    bool backend_returned=false,publication_ready=false,delivered=false;
+    std::optional<uint32_t> backend_result;
+    bool publication_ready=false,delivered=false;
     bool uncertain=false;
     std::array<uint32_t,5> words{};
     std::shared_ptr<const NativeServiceBackingLease> backing;
@@ -323,6 +326,11 @@ struct NativeMediaService::State {
   std::optional<bool> ObserveDashTitleReadSourceLookup(cpu::ppc::PPCContext&, bool returning);
   bool DashTitleReadBackendCodeCurrent(uint32_t message) const;
   bool DashTitleFaRouteCurrent(uint32_t message, uint32_t branch) const;
+  bool DashMusicControlCodeCurrent(const NativeMediaDashMusicControl::Site&) const;
+  bool DashMusicRouteCurrent(uint32_t message, uint32_t fa_slot,
+                             uint32_t state_slot, uint32_t provider) const;
+  std::optional<uint32_t> DashMusicManager() const;
+  bool RetireDashMusicOnBootstrap(XThread&);
   std::shared_ptr<ImportedCall> ImportedRowScope(const Frame&);
   bool ImportedRowMapping(const ImportedCall&, const Frame&, uint32_t slot,
                           uint32_t object, uint32_t output, uint32_t published) const;
@@ -332,6 +340,7 @@ struct NativeMediaService::State {
   bool DirectClaim(const cpu::ppc::PPCContext&,uint32_t);
   bool EnterDirect(cpu::ppc::PPCContext&,const Frame&,bool& claimed);
   bool AdmitDirect(const cpu::ppc::PPCContext&,const Frame&,bool& claimed);
+  void ObserveDirectBackendReturn(const cpu::ppc::PPCContext&);
   bool ReturnDirect(cpu::ppc::PPCContext&,const Frame&);
   bool DirectCodeCurrent() const {
     constexpr uint32_t code[]={0x816A2F88,0x81703738,0x818613D0,0x81861750,
@@ -360,7 +369,7 @@ struct NativeMediaService::State {
     for(auto i=direct_calls.rbegin();i!=direct_calls.rend();++i) {
       const auto& call=*i;
       if(call->message==kNativeMediaSourceStream && call->backend &&
-          !call->backend_returned && call->frame.thread==frame.thread &&
+          !call->backend_result && call->frame.thread==frame.thread &&
           call->frame.pcr==frame.pcr && call->frame.process==frame.process &&
           frame.sp<call->backend->sp)return call;
     }
@@ -392,6 +401,37 @@ struct NativeMediaService::State {
   // title module and cursor live across guest fiber switches and until the
   // actual caller and initialization scope have both returned.
   std::map<uint64_t, DashQueryInitialization> dash_initializations;
+  struct DashMusicBuffer {
+    uint32_t address = 0;
+    uint32_t bytes = 0;
+    std::shared_ptr<const NativeServiceBackingLease> backing;
+  };
+  struct DashMusicSession {
+    uint64_t module_generation = 0;
+    DashMusicBuffer playlist, rows, source;
+  };
+  DashMusicSession dash_music;
+  bool active_music_setup = false;
+  uint32_t active_music_controls = 0;
+  struct DashMusicProcessCall {
+    NativeXmsgProvenance::Capture capture;
+    std::shared_ptr<KernelState::UserModuleExecutionLease> title_code;
+    DashMusicBuffer playlist;
+  };
+  std::vector<std::shared_ptr<DashMusicProcessCall>> dash_music_process_calls;
+  struct ScopedDashMusicAccess {
+    State& state;
+    std::shared_ptr<Cursor> cursor;
+    uint32_t packet = 0;
+    bool counted = false;
+    ~ScopedDashMusicAccess() {
+      if (packet) state.kernel->memory()->SystemHeapFree(packet);
+      if (!counted) return;
+      std::lock_guard lock(state.mutex);
+      if (cursor) --cursor->active;
+      --state.active_music_controls;
+    }
+  };
   std::map<uint64_t,std::shared_ptr<Cursor>> cursors;
   std::optional<uint64_t> scheduled_cleanup;
 
@@ -685,8 +725,9 @@ void NativeMediaService::State::ReturnToken(const cpu::ppc::PPCContext& c,const 
 
 namespace {
 bool ReadWords(Memory& memory,uint32_t address,std::span<uint32_t> words) {
-  if(words.size()>8)return false;
-  std::array<uint8_t,32> raw{};
+  constexpr size_t kMaxWords = NativeMediaDashMusicSetup::kMaxPacketWords;
+  if(words.size()>kMaxWords)return false;
+  std::array<uint8_t,kMaxWords * 4> raw{};
   if(!internal::ReadNativeWaitSnapshot(memory,address,std::span(raw).first(words.size()*4)))return false;
   for(size_t n=0;n<words.size();++n)words[n]=xe::load_and_swap<uint32_t>(raw.data()+n*4);
   return true;
@@ -763,6 +804,7 @@ NativeMediaService::State::ReadQuery(uint32_t message,uint32_t payload) const {
   auto binding = NativeMediaQueryForMessage(message);
   if (!binding && NativeXmsgProvenance::kDashTitleReadOwnsRetirement) {
     binding = NativeMediaDashVideoQuery::ForMessage(message);
+    if (!binding) binding = NativeMediaDashMusicQuery::ForMessage(message);
   }
   if (!binding || !payload) return {};
   QueryRequest request{*binding,payload};
@@ -1471,37 +1513,67 @@ bool NativeMediaService::State::EnterDirect(cpu::ppc::PPCContext& c,const Frame&
   return true;
 }
 bool NativeMediaService::State::AdmitDirect(const cpu::ppc::PPCContext& c,const Frame& frame,bool& claimed) {
+  using Provider = NativeMediaSyncProvider;
   claimed=DirectClaim(c,frame.function);
   if(!claimed)return true;
   const auto manager=Word(*kernel->memory(),0x81AAD7A8);
-  if(!manager || *manager!=uint32_t(c.r[3]) || !DirectCodeCurrent())return false;
+  if(!manager || *manager!=uint32_t(c.r[3]) ||
+     !RootCurrent(Provider::kWrapper) || !DirectCodeCurrent())return false;
   std::lock_guard lock(mutex);
   for(auto i=direct_calls.rbegin();i!=direct_calls.rend();++i) {
     const auto& call=*i;
     if(call->message!=uint32_t(c.r[4]) || call->scratch!=uint32_t(c.r[5]) ||
         call->frame.thread!=frame.thread || call->frame.pcr!=frame.pcr ||
         call->frame.process!=frame.process)continue;
-    if(call->backend || retired || uncertain || ingress_closed || !call->backing->current())return false;
+    if(call->backend || retired || uncertain || ingress_closed || !call->backing->current() ||
+       !Provider::MatchesFrame(call->frame.sp, frame.sp, frame.lr,
+                               Pointer(c.r[6]).value_or(0),
+                               Pointer(c.r[7]).value_or(0)))return false;
     if(call->attachment && !call->attachment->processing.source->SourceCurrentCached())return false;
     call->backend=frame;return true;
   }
   return false; // Selected async/unobserved ingresses have no direct owner.
 }
+
+void NativeMediaService::State::ObserveDirectBackendReturn(
+    const cpu::ppc::PPCContext& c) {
+  using Provider = NativeMediaSyncProvider;
+  const auto frame = ActualFrame(*kernel, c, Provider::kBackend);
+  if (!frame || frame->lr != Provider::kBackendReturn ||
+      frame->sp > UINT32_MAX - Provider::kResultOffset) return;
+
+  std::shared_ptr<DirectCall> active;
+  {
+    std::lock_guard lock(mutex);
+    for (const auto& call : direct_calls) {
+      if (call->backend == frame && !call->backend_result) {
+        active = call;
+        break;
+      }
+    }
+  }
+  if (!active) return;
+  // At the synchronous caller's first instruction after the branch, the
+  // shared restore tail has completed and the private result is still live.
+  const auto result = Word(*active->memory, frame->sp + Provider::kResultOffset);
+  if (!result || result != Pointer(c.r[3])) return;
+
+  std::lock_guard lock(mutex);
+  active->backend_result = result;
+}
+
 bool NativeMediaService::State::ReturnDirect(cpu::ppc::PPCContext& c,const Frame& frame) {
   std::shared_ptr<DirectCall> call;
   {
     std::lock_guard lock(mutex);
     for(const auto& candidate:direct_calls) {
-      if(candidate->backend && *candidate->backend==frame) {
-        candidate->backend_returned=true;return true;
-      }
       if(candidate->frame==frame)call=candidate;
     }
   }
   if(!call)return false;
   bool healthy=true;
-  if(call->backend && !call->backend_returned)healthy=false;
-  if(call->message==kNativeMediaSourceStream && call->backend_returned) {
+  if(call->backend && (!call->backend_result || call->backend_result!=Pointer(c.r[3])))healthy=false;
+  if(call->message==kNativeMediaSourceStream && call->backend_result && healthy) {
     const auto output=Word(*call->memory,call->scratch+20);
     if(!output)healthy=false;
     else if(Succeeded(uint32_t(c.r[3]))) {
@@ -1547,9 +1619,13 @@ bool NativeMediaService::State::EnterFactory(cpu::ppc::PPCContext& c,const Frame
   }
   const auto* family = NativeMediaQueryForCreate(args);
   if (!family && NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
-      frame.process == X_PROCTYPE_TITLE && frame.lr == 0xBCBCBCBC &&
-      NativeMediaDashVideoQuery::MatchesCreate(args)) {
-    family = &NativeMediaDashVideoQuery::Family();
+      frame.process == X_PROCTYPE_TITLE && frame.lr == 0xBCBCBCBC) {
+    if (NativeMediaDashVideoQuery::MatchesCreate(args))
+      family = &NativeMediaDashVideoQuery::Family();
+    if (NativeMediaDashMusicQuery::MatchesSongCreate(args))
+      family = &NativeMediaDashMusicQuery::SongFamily();
+    if (NativeMediaDashMusicPlaylist::MatchesCreate(args))
+      family = &NativeMediaDashMusicPlaylist::Family();
   }
   if(!family || ingress_closed || uncertain || !FaCurrent() || !TypeCurrent() ||
      !util::GuestIoRangeValid(*kernel->memory(),args[7],4,true))return false;
@@ -1739,9 +1815,11 @@ bool NativeMediaService::State::Claimed(const cpu::ppc::PPCContext& c,uint32_t a
   if(address==0x816F0F78) {
     std::array<uint32_t,8> args{};
     for(size_t n=0;n<args.size();++n){const auto value=Pointer(c.r[n+3]);if(!value)return false;args[n]=*value;}
-    const bool video = NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
-                       NativeMediaDashVideoQuery::MatchesCreate(args);
-    return fe_observed.load() && (NativeMediaCreateArgumentsValid(args) || video);
+    const bool dash = NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
+        (NativeMediaDashVideoQuery::MatchesCreate(args) ||
+         NativeMediaDashMusicQuery::MatchesSongCreate(args) ||
+         NativeMediaDashMusicPlaylist::MatchesCreate(args));
+    return fe_observed.load() && (NativeMediaCreateArgumentsValid(args) || dash);
   }
   if(address==0x816F1040 || address==0x816F1070 || address==0x816F1200) {
     std::lock_guard lock(mutex);
@@ -1775,12 +1853,19 @@ bool NativeMediaService::State::AdmitBackend(const cpu::ppc::PPCContext& c,
   const auto request=ReadQuery(message,payload);
   if(!request)return true;
   using Video = NativeMediaDashVideoQuery;
+  using Music = NativeMediaDashMusicQuery;
   const bool video_route_current = request->binding.family != &Video::Family() ||
       (message == Video::kInit && DashTitleFaRouteCurrent(message, 0x1F8) &&
        RootCurrent(0x817003B0) && RootCurrent(0x81861630) &&
        RootCurrent(0x818633E0) && RootCurrent(0x81862B18)) ||
       (message == Video::kClose && DashTitleFaRouteCurrent(message, 0x224) &&
        RootCurrent(0x81861680) && RootCurrent(0x81863428) && RootCurrent(0x81862BB0));
+  const bool song_route_current = request->binding.family != &Music::SongFamily() ||
+      (message == Music::kSongInit && DashTitleFaRouteCurrent(message, 0x68) &&
+       RootCurrent(0x816FFCF8) && RootCurrent(0x81861570) &&
+       RootCurrent(0x81863330) && RootCurrent(0x81862B18)) ||
+      (message == Music::kSongClose && DashTitleFaRouteCurrent(message, 0x94) &&
+       RootCurrent(0x818615C0) && RootCurrent(0x81863378) && RootCurrent(0x81862BB0));
   const auto attachment=QueryAttachment(*request);
   const auto manager=Word(*kernel->memory(),0x81AAD7A8);
   const auto task = frame.process == X_PROCTYPE_SYSTEM ?
@@ -1793,7 +1878,7 @@ bool NativeMediaService::State::AdmitBackend(const cpu::ppc::PPCContext& c,
   claimed=attachment || (cursor && cursor->selected);
   if(!claimed)return true;
   if(!cursor || !cursor->selected || !request->binding.Matches(cursor->family) ||
-      !video_route_current || !manager || *manager!=uint32_t(c.r[3]) ||
+      !video_route_current || !song_route_current || !manager || *manager!=uint32_t(c.r[3]) ||
       (frame.process != X_PROCTYPE_SYSTEM && !title) || !original_manager) return false;
   // The FA dispatcher consumes one exact original1F4 receipt. In particular a
   // different callback family or rewritten payload cannot acquire the original
@@ -2177,13 +2262,7 @@ uint64_t NativeMediaService::GuardEntry(void* raw,uint64_t address) noexcept {
       return 1;
     }
     if(address==0x816F0F78) {
-      std::array<uint32_t,8> args{};bool valid=true;
-      for(size_t n=0;n<args.size();++n) {
-        const auto value=Pointer(c->r[n+3]);if(!value){valid=false;break;}args[n]=*value;
-      }
-      const bool video = valid && NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
-                         NativeMediaDashVideoQuery::MatchesCreate(args);
-      if (valid && (NativeMediaCreateArgumentsValid(args) || video) && s.fe_observed.load()) {
+      if (exact_claim) {
         // Every exact FA factory is provisional. No source, initialized query,
         // rows or activation are inferred from this real object allocation.
         claimed=true;admitted=s.EnterFactory(*c,*frame);
@@ -2225,7 +2304,8 @@ uint64_t NativeMediaService::GuardEntry(void* raw,uint64_t address) noexcept {
 }
 void NativeMediaService::ObserveReturn(void* raw,uint64_t address) noexcept {
   auto* c=static_cast<cpu::ppc::PPCContext*>(raw);
-  if(!c || !c->kernel_state || address==0x81862318)return;
+  if(!c || !c->kernel_state || address==0x81862318 ||
+     address==NativeMediaSyncProvider::kBackend)return;
   try {
     const auto owner=Lookup(c->kernel_state);if(!owner)return;
     auto& s=*owner->state_;
@@ -2262,12 +2342,14 @@ std::optional<uint32_t> NativeMediaService::TryEnumerationOnOriginalCaller(
   if(ordinal==0x24E) {
     if (!NativeMediaCreateArgumentsValid(args)) {
       if (!NativeXmsgProvenance::kDashTitleReadOwnsRetirement || args.size() != 8 ||
-          !NativeMediaDashVideoQuery::MatchesCreate(args.first<8>()) ||
+          !(NativeMediaDashVideoQuery::MatchesCreate(args.first<8>()) ||
+            NativeMediaDashMusicQuery::MatchesSongCreate(args.first<8>()) ||
+            NativeMediaDashMusicPlaylist::MatchesCreate(args.first<8>())) ||
           !XThread::IsInThread()) return {};
       auto* thread = XThread::GetCurrentThread();
       if (!thread || thread->kernel_state() != kernel || !thread->thread_state() ||
-          !NativeXmsgProvenance::MatchesDashVideoFactory(
-              thread->thread_state()->context(), args[7])) return {};
+          !NativeXmsgProvenance::MatchesDashQueryFactory(
+              thread->thread_state()->context(), args[7], args[2])) return {};
     }
     if(!owner || !owner->state_->FaCurrent())return kNotReady;
   } else {
@@ -2275,6 +2357,10 @@ std::optional<uint32_t> NativeMediaService::TryEnumerationOnOriginalCaller(
     std::lock_guard lock(owner->state_->mutex);
     const auto cursor=owner->state_->ByHandle(args[0]);
     if(!cursor)return {};
+    // This family only admits the exact stock synchronous reader. The
+    // general shim must not start a queued read with the same handle.
+    if (ordinal == 0x250 && &cursor->family == &NativeMediaDashMusicPlaylist::Family())
+      return kNotReady;
   }
   const auto& profile=NativeMediaOriginal(ordinal==0x24E?NativeMediaOriginalCall::kCreate:
       ordinal==0x24F?NativeMediaOriginalCall::kGetPrivate:NativeMediaOriginalCall::kEnumerate);
@@ -2530,6 +2616,18 @@ void NativeMediaService::State::ReturnImportedBackend(cpu::ppc::PPCContext& c,co
 }
 
 void NativeMediaService::ObserveImportedProviderReturn(void* raw,uint32_t cut) noexcept {
+  if (cut == NativeMediaSyncProvider::kBackendReturn) {
+    auto* context = static_cast<cpu::ppc::PPCContext*>(raw);
+    if (!context || !context->kernel_state) return;
+    const auto owner = Lookup(context->kernel_state);
+    if (!owner) return;
+    try {
+      owner->state_->ObserveDirectBackendReturn(*context);
+    } catch (...) {
+      owner->state_->uncertain = true;
+    }
+    return;
+  }
   if (NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
       cut == NativeMediaTitleReadProvider::kBackendReturn && ReturnDashTitleReadBackend(raw)) return;
   if(!NativeXmsgProvenance::HasActiveDashImport())return;
@@ -2642,12 +2740,16 @@ bool NativeMediaService::State::DashTitleReadBackendCodeCurrent(uint32_t message
     case NativeMediaDashVideoQuery::kRead:
       family_code = {0x81702520, 0x81861658, 0x81867C20, 0x81866C98};
       break;
+    case NativeMediaDashMusicQuery::kSongRead:
+      family_code = {0x81701E80, 0x81861598, 0x81867BE0, 0x81866B18};
+      break;
     default:
       return false;
   }
   for (const uint32_t address : family_code)
     if (!RootCurrent(address)) return false;
   if (message == NativeMediaDashVideoQuery::kRead && !RootCurrent(0x81862CC0)) return false;
+  if (message == NativeMediaDashMusicQuery::kSongRead && !RootCurrent(0x81862C20)) return false;
   if (!DashTitleFaRouteCurrent(message, family_branch)) return false;
   auto global = global_critical_region::AcquireDirect();
   return Word(*kernel->memory(), 0x815FC96C) == std::optional(Provider::kWrapper);
@@ -2666,6 +2768,60 @@ bool NativeMediaService::State::DashTitleFaRouteCurrent(uint32_t message,
   return internal::ReadNativeWaitSnapshot(memory, first_entry, first) && first[0] == 74 &&
          internal::ReadNativeWaitSnapshot(memory, second_entry, second) &&
          xe::load_and_swap<uint16_t>(second.data()) == branch;
+}
+
+bool NativeMediaService::State::DashMusicControlCodeCurrent(
+    const NativeMediaDashMusicControl::Site& site) const {
+  if (site.message == NativeMediaDashMusicControl::kSetVolume ||
+      site.message == NativeMediaDashMusicControl::kCurrentSong)
+    return DashMusicRouteCurrent(site.message, 61, 0, site.provider);
+  if (!FaCurrent() || !RootCurrent(0x81706478) || !RootCurrent(site.provider)) return false;
+  if (site.message == 0x70046) {
+    return DashTitleFaRouteCurrent(site.message, 0x2E0) && RootCurrent(0x81863080) &&
+           RootCurrent(0x81862318);
+  }
+  const uint32_t fa_entry = 0x815FC878 + site.message - 0x70008;
+  const uint32_t state_entry = 0x815FC7F8 + site.message - 0x70001;
+  if (!RootCurrent(0x81705168) || !RootData(fa_entry, 1) || !RootData(state_entry, 1))
+    return false;
+  auto read = global_critical_region::AcquireDirect();
+  std::array<uint8_t, 1> fa{}, control{};
+  auto& memory = *kernel->memory();
+  // FA slot 92 branches to the player-state dispatcher. Its second table
+  // selects the handler under the original player-state critical section.
+  return internal::ReadNativeWaitSnapshot(memory, fa_entry, fa) && fa[0] == 92 &&
+         internal::ReadNativeWaitSnapshot(memory, state_entry, control) &&
+         0x817051CC + uint32_t(control[0]) * 4 == site.state_branch;
+}
+
+bool NativeMediaService::State::DashMusicRouteCurrent(
+    uint32_t message, uint32_t fa_slot, uint32_t state_slot, uint32_t provider) const {
+  if (message < 0x70001 || message > 0x70057 ||
+      !FaCurrent() || !RootCurrent(0x81706478) || !RootCurrent(provider)) return false;
+  // Commands below 70008 take the original dispatcher default branch.
+  const bool first_table = message >= 0x70008;
+  if (!first_table && fa_slot != 92) return false;
+  const uint32_t fa_entry = first_table ? 0x815FC878 + message - 0x70008 : 0;
+  const uint32_t state_entry = 0x815FC7F8 + message - 0x70001;
+  if ((first_table && !RootData(fa_entry, 1)) ||
+      (fa_slot == 92 && (!RootCurrent(0x81705168) || !RootData(state_entry, 1))) ||
+      (fa_slot == 61 && !RootCurrent(0x81706090))) return false;
+  auto read = global_critical_region::AcquireDirect();
+  auto& memory = *kernel->memory();
+  std::array<uint8_t, 1> fa{}, control{};
+  return (!first_table || (internal::ReadNativeWaitSnapshot(memory, fa_entry, fa) && fa[0] == fa_slot)) &&
+         (fa_slot != 92 || (internal::ReadNativeWaitSnapshot(memory, state_entry, control) &&
+                            control[0] == state_slot));
+}
+
+std::optional<uint32_t> NativeMediaService::State::DashMusicManager() const {
+  using Setup = NativeMediaDashMusicSetup;
+  if (!RootData(Setup::kManagerCell, 4)) return {};
+  auto& memory = *kernel->memory();
+  const auto manager = Word(memory, Setup::kManagerCell);
+  if (!manager || !Setup::Fits(*manager, Setup::kPendingLoad + 4) ||
+      Word(memory, *manager) != 0x815FC954u) return {};
+  return manager;
 }
 
 std::optional<bool> NativeMediaService::State::AdmitDashTitleReadBackend(
@@ -2730,7 +2886,8 @@ std::optional<bool> NativeMediaService::State::ObserveDashTitleReadSourceLookup(
   if (!frame || frame->process != X_PROCTYPE_SYSTEM ||
       (frame->lr != Provider::SourceLookupReturn(kNativeMediaQueryRead) &&
        frame->lr != Provider::SourceLookupReturn(kNativeMediaPictureQueryRead) &&
-       frame->lr != Provider::SourceLookupReturn(NativeMediaDashVideoQuery::kRead))) return {};
+       frame->lr != Provider::SourceLookupReturn(NativeMediaDashVideoQuery::kRead) &&
+       frame->lr != Provider::SourceLookupReturn(NativeMediaDashMusicQuery::kSongRead))) return {};
   // An already bound native backend frame remains claimed if the common
   // dispatch proof disappears before the native source lookup.
   const auto claimed = [&] {
@@ -3083,9 +3240,8 @@ NativeMediaService::ReserveDashTitleRead(void* raw,
   auto& state = *owner->state_;
   auto& kernel = *state.kernel;
   using Video = NativeMediaDashVideoQuery;
-  const auto caller = origin.video_owner ? Video::kPublicRead.function
-                                         : NativeXmsgProvenance::kDashTitleReadCaller;
-  const auto frame = ActualFrame(kernel, context, caller);
+  using Music = NativeMediaDashMusicQuery;
+  const auto frame = ActualFrame(kernel, context, origin.frame.function);
   if (!frame || frame->process != X_PROCTYPE_TITLE || frame->thread != origin.frame.thread ||
       frame->pcr != origin.frame.pcr || frame->sp != origin.frame.sp ||
       frame->lr != origin.frame.lr || origin.browser > UINT32_MAX - 4 ||
@@ -3105,9 +3261,44 @@ NativeMediaService::ReserveDashTitleRead(void* raw,
   // host metadata and existing leases, without guest calls or writes.
   auto global = global_critical_region::AcquireDirect();
   auto& memory = *kernel.memory();
-  const auto handle_address = origin.record + (origin.video_owner ?
-      Video::kQueryHandle : NativeMediaDashReadRecord::kHandle);
-  if (origin.video_owner) {
+  using Setup = NativeMediaDashMusicSetup;
+  const bool music_playback = origin.music_phase == Music::Phase::kPlaybackSongs;
+  const auto handle_address = origin.record + (music_playback ? Music::kPlaybackHandle :
+      origin.music_phase ? Music::kHandle :
+      origin.video_owner ? Video::kQueryHandle : NativeMediaDashReadRecord::kHandle);
+  const auto owner_bytes = music_playback ? Music::kPlaybackOwnerBytes :
+      origin.music_phase ? Music::kOwnerBytes :
+      origin.video_owner ? Video::kOwnerBytes : NativeMediaDashReadRecord::kBytes;
+  if (music_playback) {
+    if (origin.browser != origin.record ||
+        !Music::MatchesPlaybackOwner(origin.record, origin.arguments[5]) ||
+        !util::GuestIoRangeValid(memory, origin.record, owner_bytes, false) ||
+        Word(memory, Setup::kRowsCell) != origin.arguments[2] ||
+        Word(memory, Setup::kRowsCapacityCell) != origin.arguments[3]) return {};
+  } else if (origin.music_phase) {
+    if (origin.browser != origin.record ||
+        !Music::MatchesOwner(origin.record, origin.arguments[5]) ||
+        !util::GuestIoRangeValid(memory, origin.record, owner_bytes, false)) return {};
+    const auto buffer = Word(memory, origin.record + Music::kBuffer);
+    const auto capacity = Word(memory, origin.record + Music::kCapacity);
+    const auto first_rows = Word(memory, origin.record + Music::kFirstRows);
+    const auto phase = *origin.music_phase;
+    const bool songs = phase == Music::Phase::kSongs;
+    uint32_t first_count = 0, folder_count = 0;
+    if (phase != Music::Phase::kFirstFolders) {
+      const auto count = Word(memory, origin.record + Music::kFirstCount);
+      const auto folders = Word(memory, origin.record + Music::kFolderCount);
+      const auto stored_phase = Word(memory, origin.record + Music::kPhase);
+      const auto rows_slot = songs ? Music::kSongRows : Music::kFolderRows;
+      if (!count || !folders || Music::ContinuationPhase(stored_phase.value_or(0)) != phase ||
+          Word(memory, origin.record + rows_slot) != origin.arguments[2]) return {};
+      first_count = *count;
+      if (songs) folder_count = *folders;
+    }
+    if (!buffer || !capacity || first_rows != buffer ||
+        !Music::MatchesWindow(phase, *buffer, *capacity, first_count, folder_count,
+                              origin.arguments[2], origin.arguments[3])) return {};
+  } else if (origin.video_owner) {
     if (!Video::MatchesOwner(origin.record, handle_address, origin.arguments[5]) ||
         origin.browser != origin.record ||
         !util::GuestIoRangeValid(memory, origin.record, Video::kOwnerBytes, false) ||
@@ -3131,8 +3322,7 @@ NativeMediaService::ReserveDashTitleRead(void* raw,
   const auto handle = Word(memory, handle_address);
   if (!handle || *handle != origin.arguments[0] ||
       util::GuestIoRangesOverlap(memory, origin.arguments[2], origin.arguments[3],
-                                 origin.record, origin.video_owner ? Video::kOwnerBytes :
-                                                                    NativeMediaDashReadRecord::kBytes)) return {};
+                                 origin.record, owner_bytes)) return {};
 
   std::lock_guard lock(state.mutex);
   const auto cursor = state.ByHandle(*handle);
@@ -3145,13 +3335,23 @@ NativeMediaService::ReserveDashTitleRead(void* raw,
       cursor->insertion->actual_handle_ != *handle ||
       !cursor->source_use || !cursor->source_use->current() ||
       cursor->family.row_bytes != origin.row_bytes || !cursor->dash_read_initializer) return {};
+  if (music_playback &&
+      (state.active_music_setup || state.dash_music.module_generation != origin.title.generation ||
+       state.dash_music.rows.address != origin.arguments[2] ||
+       state.dash_music.rows.bytes != origin.arguments[3] ||
+       !state.dash_music.rows.backing || !state.dash_music.rows.backing->current())) return {};
 
   const auto& init = *cursor->dash_read_initializer;
   if (init.foreground_generation != origin.foreground_generation ||
       init.module_generation != origin.title.generation ||
       init.frame.thread != frame->thread || init.frame.pcr != frame->pcr ||
       init.message != cursor->family.init) return {};
-  if (origin.video_owner) {
+  if (origin.music_phase) {
+    if (!Music::MatchesInitializer(*origin.music_phase, init.message,
+          init.frame.function, init.frame.sp, init.parent_lr, frame->sp)) return {};
+    if (Music::IsSongPhase(*origin.music_phase) &&
+        cursor->factory_arguments[5] != origin.arguments[3] / Music::kSongRowBytes) return {};
+  } else if (origin.video_owner) {
     const auto expected = origin.video_phase == Video::kFilePhase ? Video::kInit
                                                                    : kNativeMediaQueryInit;
     if (init.message != expected || !Video::MatchesInitializer(init.message,
@@ -3180,8 +3380,11 @@ NativeMediaService::ReserveDashTitleRead(void* raw,
     if (!earlier->OwnsClientDestination()) return false;
     const auto& other = earlier->request;
     const auto& old = earlier->origin;
-    if (!earlier->cancel_frame && origin.consumes_video_folder_result &&
-        old.video_owner && old.video_phase == Video::kFolderPhase &&
+    const bool predecessor = origin.music_phase
+        ? old.music_phase == (*origin.music_phase == Music::Phase::kSongs
+                                  ? Music::Phase::kMoreFolders : Music::Phase::kFirstFolders)
+        : old.video_owner && old.video_phase == Video::kFolderPhase;
+    if (!earlier->cancel_frame && origin.consumes_folder_result && predecessor &&
         origin.browser == old.browser && origin.title == old.title &&
         origin.foreground_generation == old.foreground_generation &&
         origin.frame.thread == old.frame.thread && origin.frame.pcr == old.frame.pcr &&
@@ -3220,7 +3423,7 @@ NativeMediaService::ReserveDashTitleReadCancel(void* raw,
   if (!owner) return {};
   auto& state = *owner->state_;
   auto& kernel = *state.kernel;
-  const auto frame = ActualFrame(kernel, context, NativeXmsgProvenance::kDashTitleCancelWrapper);
+  const auto frame = ActualFrame(kernel, context, cancel.frame.function);
   if (!frame || frame->process != X_PROCTYPE_TITLE || frame->thread != cancel.frame.thread ||
       frame->pcr != cancel.frame.pcr || frame->sp != cancel.frame.sp ||
       frame->lr != cancel.frame.lr || cancel.browser > UINT32_MAX - 4 ||
@@ -3228,9 +3431,19 @@ NativeMediaService::ReserveDashTitleReadCancel(void* raw,
   auto global = global_critical_region::AcquireDirect();
   auto& memory = *kernel.memory();
   using Video = NativeMediaDashVideoQuery;
-  const auto handle_address = cancel.record + (cancel.video_owner ?
-      Video::kQueryHandle : NativeMediaDashReadRecord::kHandle);
-  if (cancel.video_owner) {
+  using Music = NativeMediaDashMusicQuery;
+  const auto handle_address = cancel.record + (cancel.music_playback ? Music::kPlaybackHandle :
+      cancel.music_owner ? Music::kHandle :
+      cancel.video_owner ? Video::kQueryHandle : NativeMediaDashReadRecord::kHandle);
+  if (cancel.music_playback) {
+    if (cancel.browser != cancel.record ||
+        !Music::MatchesPlaybackOwner(cancel.record, cancel.overlap) ||
+        !util::GuestIoRangeValid(memory, cancel.record, Music::kPlaybackOwnerBytes, false)) return {};
+  } else if (cancel.music_owner) {
+    if (cancel.browser != cancel.record ||
+        !Music::MatchesOwner(cancel.record, cancel.overlap) ||
+        !util::GuestIoRangeValid(memory, cancel.record, Music::kOwnerBytes, false)) return {};
+  } else if (cancel.video_owner) {
     if (cancel.browser != cancel.record ||
         !Video::MatchesOwner(cancel.record, handle_address, cancel.overlap) ||
         !(Word(memory, cancel.record).value_or(0) & 1)) return {};
@@ -3253,7 +3466,8 @@ NativeMediaService::ReserveDashTitleReadCancel(void* raw,
         origin.foreground_generation != cancel.foreground_generation ||
         origin.frame.thread != frame->thread || origin.frame.pcr != frame->pcr ||
         origin.browser != cancel.browser || origin.record != cancel.record ||
-        origin.video_owner != cancel.video_owner ||
+        origin.video_owner != cancel.video_owner || origin.music_phase.has_value() != cancel.music_owner ||
+        (origin.music_phase == Music::Phase::kPlaybackSongs) != cancel.music_playback ||
         origin.record_offset != cancel.record_offset || origin.arguments[0] != *handle) continue;
     if (state.ingress_closed && active->post_birth_failure_retained_only) return {};
     if (!active->ordinal.ordinal_returned || !active->capture || !active->cursor->active ||
@@ -3385,6 +3599,557 @@ bool NativeMediaService::RetireDashTitleRead(const std::shared_ptr<DashTitleRead
   return true;
 } catch (...) { return false; }
 
+bool NativeMediaService::DispatchDashMusicControl(void* raw,
+    const NativeMediaDashMusicControl::Site& site, uint32_t sp,
+    const std::array<uint32_t, 5>& arguments, const object_ref<UserModule>& title) noexcept try {
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  auto* kernel = context.kernel_state;
+  auto* thread = XThread::GetCurrentThread();
+  const auto owner = Lookup(kernel);
+  if (!owner || !thread || thread->kernel_state() != kernel ||
+      !NativeMediaDashMusicControl::MatchesStart(site, sp, arguments)) return false;
+  auto& state = *owner->state_;
+  if (!state.DashMusicControlCodeCurrent(site)) return false;
+  const auto title_code = kernel->AcquireUserModuleExecutionLease(title);
+  if (!title_code) return false;
+
+  using Transport = NativeMediaDashMusicTransport;
+  using Control = NativeMediaDashMusicControl;
+  auto& memory = *kernel->memory();
+  std::array<uint32_t, 7> words{};
+  auto packet = std::span(words).first(site.packet_bytes / 4);
+  if (!ReadWords(memory, arguments[3], packet) ||
+      !NativeMediaDashMusicControl::MatchesPacket(site, packet)) return false;
+  const bool appending = site.message == Transport::kAppend;
+  const bool playlist_input = appending || site.message == 0x70031;
+  std::shared_ptr<const NativeServiceBackingLease> input_backing;
+  if (appending) {
+    if (!Transport::MatchesAppendPacket(words) || !state.RootCurrent(0x81704900)) return false;
+    const NativeServiceBackingRange rows{
+        words[2], words[4] * NativeMediaDashMusicQuery::kSongRowBytes, false};
+    if (util::GuestIoRangesOverlap(memory, words[1], NativeMediaDashMusicSetup::kPlaylistBytes,
+                                   rows.address, rows.length)) return false;
+    input_backing = memory.BorrowNativeServiceBacking(std::span(&rows, 1));
+    if (!input_backing || !input_backing->current()) return false;
+  }
+  std::array<NativeServiceBackingRange, 2> outputs{};
+  size_t output_count = 0;
+  if (site.message == Control::kCurrentSong) {
+    for (size_t i = 0; i < Control::kCurrentSongOutputBytes.size(); ++i) {
+      if (words[i + 1]) {
+        outputs[output_count++] = {words[i + 1], Control::kCurrentSongOutputBytes[i], true};
+      }
+    }
+    if (output_count == 2 && util::GuestIoRangesOverlap(
+        memory, outputs[0].address, outputs[0].length, outputs[1].address, outputs[1].length))
+      return false;
+  } else if (site.output_bytes) {
+    outputs[output_count++] = {packet.back(), site.output_bytes, true};
+  }
+  for (const auto& output : std::span(outputs).first(output_count)) {
+    if (util::GuestIoRangesOverlap(memory, arguments[3], site.packet_bytes,
+                                   output.address, output.length) ||
+        (playlist_input && util::GuestIoRangesOverlap(memory,
+            words[1], NativeMediaDashMusicSetup::kPlaylistBytes, output.address, output.length)))
+      return false;
+  }
+  std::shared_ptr<const NativeServiceBackingLease> output_backing;
+  if (output_count) {
+    output_backing = memory.BorrowNativeServiceBacking(std::span(outputs).first(output_count));
+    if (!output_backing || !output_backing->current()) return false;
+  }
+
+  // Copy the checked pointers into the original Start packet. The guest
+  // could otherwise change an output pointer between validation and copy.
+  const auto payload = memory.SystemHeapAlloc(site.packet_bytes);
+  if (!payload) return false;
+  State::ScopedDashMusicAccess control{state, {}, payload};
+  for (size_t i = 0; i < packet.size(); ++i) {
+    xe::store_and_swap<uint32_t>(memory.TranslateVirtual(payload + uint32_t(i) * 4), packet[i]);
+  }
+  {
+    std::lock_guard lock(state.mutex);
+    if (state.active_music_setup) {
+      context.r[3] = kNotReady;
+      return true;
+    }
+    if (state.ingress_closed || state.retired || state.uncertain ||
+        state.active_music_controls == UINT32_MAX) return false;
+    if (playlist_input && (state.dash_music.module_generation != title->load_generation() ||
+        state.dash_music.playlist.address != words[1] || !state.dash_music.playlist.backing ||
+        !state.dash_music.playlist.backing->current())) return false;
+    ++state.active_music_controls;
+    control.counted = true;
+  }
+  auto native = arguments;
+  native[3] = payload;
+  if (playlist_input && Word(memory, words[1]) != words[1]) return false;
+  cpu::GuestCallResult result;
+  try {
+    result = state.Call(*thread, 0x816A2F80, native);
+  } catch (...) {
+    FailUnsettledMedia("Native music control lost its caller during execution");
+  }
+  if (!result.executed && result.error == cpu::GuestCallError::kExecutionFailed) {
+    // A failed executor supplies no original wait return. Its internal
+    // stack overlap cannot be released while a worker might still own it.
+    FailUnsettledMedia("Native music control lost its original wait return");
+  }
+  context.r[3] = result.executed ? uint32_t(result.value) : kNotReady;
+  return true;
+} catch (...) { return false; }
+
+void NativeMediaService::DispatchDashMusicStatus(void* raw,
+    const NativeMediaDashMusicStatus::Site& site, uint32_t payload,
+    const object_ref<UserModule>& title) noexcept {
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  context.r[3] = kNotReady;
+  try {
+    auto* kernel = context.kernel_state;
+    auto* thread = XThread::GetCurrentThread();
+    const auto owner = Lookup(kernel);
+    if (!owner || !thread || thread->kernel_state() != kernel) return;
+    auto& state = *owner->state_;
+    if (!state.DashMusicRouteCurrent(site.message, 61, 0, site.provider) ||
+        !state.DashMusicManager()) return;
+    const auto title_code = kernel->AcquireUserModuleExecutionLease(title);
+    if (!title_code) return;
+
+    auto& memory = *kernel->memory();
+    std::array<uint32_t, 5> words{};
+    const auto packet = std::span(words).first(site.packet_words);
+    if (!ReadWords(memory, payload, packet) ||
+        !NativeMediaDashMusicStatus::MatchesPacket(site, packet)) return;
+    std::array<NativeServiceBackingRange, 4> ranges;
+    size_t range_count = 0;
+    for (auto output : NativeMediaDashMusicStatus::Outputs(site, packet)) {
+      if (!output) continue;
+      if (util::GuestIoRangesOverlap(memory, payload, uint32_t(packet.size_bytes()), output, 4))
+        return;
+      ranges[range_count++] = {output, 4, true};
+    }
+    const auto outputs = memory.BorrowNativeServiceBacking(std::span(ranges).first(range_count));
+    if (!outputs || !outputs->current()) return;
+
+    State::ScopedDashMusicAccess access{state};
+    access.packet = memory.SystemHeapAlloc(uint32_t(packet.size_bytes()));
+    if (!access.packet) return;
+    for (size_t i = 0; i < packet.size(); ++i) {
+      xe::store_and_swap<uint32_t>(
+          memory.TranslateVirtual(access.packet + uint32_t(i) * 4), packet[i]);
+    }
+    {
+      std::lock_guard lock(state.mutex);
+      if (state.ingress_closed || state.retired || state.uncertain ||
+          state.active_music_setup || state.active_music_controls == UINT32_MAX) return;
+      ++state.active_music_controls;
+      access.counted = true;
+    }
+    const std::array<uint32_t, 4> args{kNativeMediaApp, site.message, access.packet, 0};
+    const auto result = state.Call(*thread, 0x816A2F88, args);
+    if (result.executed) context.r[3] = uint32_t(result.value);
+  } catch (...) {
+    context.r[3] = kAbort;
+  }
+}
+
+void NativeMediaService::DispatchDashMusicProcessCall(void* raw,
+    const NativeXmsgProvenance::FrameFact& frame, const NativeMediaDashMusicTransport::Site& site,
+    const std::array<uint32_t, 4>& original, const object_ref<UserModule>& title) noexcept {
+  using Transport = NativeMediaDashMusicTransport;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  context.r[3] = kNotReady;
+  bool entered = false;
+  try {
+    auto* kernel = context.kernel_state;
+    auto* thread = XThread::GetCurrentThread();
+    const auto owner = Lookup(kernel);
+    if (!owner || !thread || thread->kernel_state() != kernel) return;
+    auto& state = *owner->state_;
+    if (!state.DashMusicRouteCurrent(site.message, 92, site.state_slot, site.provider) ||
+        !state.DashMusicManager())
+      return;
+    auto& memory = *kernel->memory();
+    Transport::Packet words{};
+    const auto packet = std::span(words).first(site.packet_bytes / sizeof(uint32_t));
+    if (!ReadWords(memory, original[2], packet) || !Transport::MatchesPacket(site, packet))
+      return;
+    auto call = std::make_shared<State::DashMusicProcessCall>();
+    call->title_code = kernel->AcquireUserModuleExecutionLease(title);
+    if (!call->title_code) return;
+
+    // ProcessCall copies this stack-shaped payload into its own envelope.
+    // The temporary immutable input ends at the export return. Only the
+    // referenced playlist backing needs the longer callback lifetime.
+    State::ScopedDashMusicAccess input{state};
+    input.packet = memory.SystemHeapAlloc(site.packet_bytes);
+    if (!input.packet) return;
+    for (size_t i = 0; i < packet.size(); ++i) {
+      xe::store_and_swap<uint32_t>(
+          memory.TranslateVirtual(input.packet + uint32_t(i) * 4), words[i]);
+    }
+    {
+      std::lock_guard lock(state.mutex);
+      if (state.ingress_closed || state.retired || state.uncertain ||
+          state.active_music_setup || state.active_music_controls == UINT32_MAX) return;
+      if (site.message == Transport::kStart) {
+        if (state.dash_music.module_generation != title->load_generation() ||
+            state.dash_music.playlist.address != words[1] || !state.dash_music.playlist.backing ||
+            !state.dash_music.playlist.backing->current()) return;
+        call->playlist = state.dash_music.playlist;
+      }
+      ++state.active_music_controls;
+      input.counted = true;
+    }
+    if (call->playlist.address && Word(memory, call->playlist.address) != call->playlist.address) return;
+    const auto capture = NativeXmsgProvenance::BeginDashMusicProcessCall(raw, frame,
+        {title->hmodule_ptr(), title->load_generation()}, site, input.packet, words);
+    if (!capture) return;
+    call->capture = *capture;
+    {
+      std::lock_guard lock(state.mutex);
+      if (state.ingress_closed || state.retired) return;
+      state.dash_music_process_calls.push_back(call);
+    }
+    auto args = original;
+    args[2] = input.packet;
+    entered = true;
+    const auto result = state.Call(*thread, Transport::kProcessCall, args);
+    if (!result.executed) {
+      if (result.error == cpu::GuestCallError::kExecutionFailed)
+        FailUnsettledMedia("Native player command lost its original ProcessCall");
+      RetireDashMusicProcessCall(kernel, *capture);
+      return;
+    }
+    context.r[3] = uint32_t(result.value);
+  } catch (...) {
+    if (entered) FailUnsettledMedia("Native player command lost its caller during submission");
+    context.r[3] = kAbort;
+  }
+}
+
+void NativeMediaService::RetireDashMusicProcessCall(
+    KernelState* kernel, const NativeXmsgProvenance::Capture& capture) noexcept try {
+  const auto owner = Lookup(kernel);
+  if (!owner) return;
+  auto& state = *owner->state_;
+  std::shared_ptr<State::DashMusicProcessCall> released;
+  {
+    std::lock_guard lock(state.mutex);
+    const auto found = std::find_if(state.dash_music_process_calls.begin(),
+        state.dash_music_process_calls.end(), [&](const auto& call) {
+          return NativeXmsgProvenance::SameCapture(call->capture, capture);
+        });
+    if (found == state.dash_music_process_calls.end()) return;
+    released = std::move(*found);
+    state.dash_music_process_calls.erase(found);
+  }
+  NativeXmsgProvenance::Release(capture);
+} catch (...) {}
+
+void NativeMediaService::DispatchDashMusicSetup(void* raw,
+    const NativeMediaDashMusicSetup::Site& site, uint32_t sp,
+    const std::array<uint32_t, 6>& arguments, const object_ref<UserModule>& title) noexcept {
+  using Setup = NativeMediaDashMusicSetup;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  context.r[3] = kNotReady;
+  bool provider_entered = false;
+  try {
+    auto* kernel = context.kernel_state;
+    auto* thread = XThread::GetCurrentThread();
+    const auto owner = Lookup(kernel);
+    if (!owner || !thread || thread->kernel_state() != kernel ||
+        !Setup::MatchesStart(site, sp, arguments)) return;
+    auto& state = *owner->state_;
+    if (!state.DashMusicRouteCurrent(site.message, site.fa_slot, site.state_slot, site.provider) ||
+        (site.message == Setup::kWorkspace && !state.RootCurrent(0x81863688))) return;
+    const auto title_code = kernel->AcquireUserModuleExecutionLease(title);
+    const auto manager = state.DashMusicManager();
+    if (!title_code || !manager) return;
+
+    auto& memory = *kernel->memory();
+    std::array<uint32_t, Setup::kMaxPacketWords> words{};
+    std::array<uint32_t, 2> options{};
+    const auto packet = std::span(words).first(site.packet_words);
+    if (!ReadWords(memory, arguments[3], packet) ||
+        !ReadWords(memory, arguments[5], options) ||
+        !Setup::MatchesPacket(site, packet) || !Setup::MatchesOptions(options)) return;
+    const bool create = site.message == Setup::kCreate;
+    const bool registration = site.message == Setup::kRegister;
+    const bool deletion = site.message == Setup::kDelete;
+    const bool reset = site.message == Setup::kReset;
+    const bool workspace = site.message == Setup::kWorkspace && !words[1];
+    const bool release_workspace = site.message == Setup::kWorkspace && words[1] == 3;
+    struct ActiveSetup {
+      State& state;
+      Memory& memory;
+      uint32_t scratch;
+      bool reserved = false;
+      ~ActiveSetup() {
+        memory.SystemHeapFree(scratch);
+        if (reserved) {
+          std::lock_guard lock(state.mutex);
+          state.active_music_setup = false;
+        }
+      }
+    };
+    constexpr uint32_t kOptionsOffset = Setup::kMaxPacketWords * 4;
+    const auto scratch = memory.SystemHeapAlloc(kOptionsOffset + 8);
+    if (!scratch) return;
+    ActiveSetup active{state, memory, scratch};
+    State::DashMusicSession before;
+    {
+      std::lock_guard lock(state.mutex);
+      if (state.ingress_closed || state.retired || state.uncertain ||
+          state.active_music_setup || state.active_music_controls) return;
+      const auto& session = state.dash_music;
+      if ((session.module_generation && session.module_generation != title->load_generation()) ||
+          (create && session.playlist.address) ||
+          (registration && (session.playlist.address != words[5] || session.rows.address)) ||
+          ((deletion || reset) && session.playlist.address != words[1]) ||
+          (workspace && (!session.rows.address || session.source.address)) ||
+          (release_workspace && !session.module_generation)) return;
+      if ((reset || deletion) && std::any_of(state.dash_title_reads.begin(),
+            state.dash_title_reads.end(), [](const auto& read) {
+              return read->origin.music_phase == NativeMediaDashMusicQuery::Phase::kPlaybackSongs &&
+                     read->OwnsClientDestination();
+            })) return;
+      if ((deletion || release_workspace) &&
+          std::any_of(state.dash_music_process_calls.begin(), state.dash_music_process_calls.end(),
+                      [](const auto& call) { return call->playlist.address != 0; })) return;
+      before = session;
+      active.reserved = state.active_music_setup = true;
+    }
+
+    State::DashMusicBuffer retained;
+    std::shared_ptr<const NativeServiceBackingLease> output_backing;
+    if (create || registration || workspace) {
+      const uint32_t address = workspace ? words[2] : words[1];
+      const uint32_t bytes = workspace ? words[3] : words[2];
+      for (const auto* other : {&before.playlist, &before.rows, &before.source}) {
+        if (other->address &&
+            util::GuestIoRangesOverlap(memory, address, bytes, other->address, other->bytes))
+          return;
+      }
+      const NativeServiceBackingRange range{address, bytes, true};
+      retained = {address, bytes, memory.BorrowNativeServiceBacking(std::span(&range, 1))};
+      if (!retained.backing || !retained.backing->current()) return;
+      if (create) {
+        const NativeServiceBackingRange output{Setup::kPlaylistOutput, 4, true};
+        if (util::GuestIoRangesOverlap(memory, address, bytes, output.address, output.length))
+          return;
+        output_backing = memory.BorrowNativeServiceBacking(std::span(&output, 1));
+        if (!output_backing || !output_backing->current()) return;
+      }
+    }
+    if ((deletion || reset) && before.rows.address) {
+      const auto pending = Word(memory, *manager + Setup::kPendingLoad);
+      if (!pending) return;
+      if (*pending) {
+        // The original registration load can still use both allocations
+        // when the emulated Dashboard resets or frees the playlist.
+        // Quiesce that reader with the original locked cancellation.
+        if (!state.DashMusicRouteCurrent(Setup::kCancelLoad, 92, 198, 0x81702170) ||
+            !state.RootCurrent(0x817012B0)) return;
+        xe::store_and_swap<uint32_t>(memory.TranslateVirtual(scratch), 0);
+        const std::array<uint32_t, 5> cancel{kNativeMediaApp, Setup::kCancelLoad, 0, scratch, 4};
+        provider_entered = true;
+        const auto result = state.Call(*thread, 0x816A2F80, cancel);
+        if (!result.executed && result.error == cpu::GuestCallError::kExecutionFailed)
+          FailUnsettledMedia("Native music registration cancellation lost its original wait");
+        provider_entered = false;
+        if (!result.executed || result.value || thread->last_error() ||
+            Word(memory, *manager + Setup::kPendingLoad) != 0u) return;
+      }
+    }
+    for (size_t i = 0; i < packet.size(); ++i)
+      xe::store_and_swap<uint32_t>(memory.TranslateVirtual(scratch + uint32_t(i) * 4), packet[i]);
+    for (size_t i = 0; i < options.size(); ++i)
+      xe::store_and_swap<uint32_t>(memory.TranslateVirtual(scratch + kOptionsOffset + uint32_t(i) * 4), options[i]);
+    auto native = arguments;
+    native[3] = scratch;
+    native[5] = scratch + kOptionsOffset;
+    provider_entered = true;
+    const auto result = state.Call(*thread, Setup::kDispatch, native);
+    if (!result.executed && result.error == cpu::GuestCallError::kExecutionFailed)
+      FailUnsettledMedia("Native music setup lost its original synchronous wait");
+    if (!result.executed) return;
+    const bool succeeded = Succeeded(uint32_t(result.value)) && !thread->last_error();
+    const auto published = create ? Word(memory, Setup::kPlaylistOutput) : std::optional<uint32_t>{0};
+    std::array<uint32_t, 5> fields{};
+    if ((create && !published) ||
+        ((registration || deletion) && !ReadWords(memory, *manager + Setup::kRegistration, fields)))
+      FailUnsettledMedia("Native music setup lost its playlist ownership receipt");
+    if ((create && ((succeeded && *published != retained.address) ||
+                    (*published && *published != retained.address))) ||
+        (registration && succeeded && (fields[0] != 1 || fields[2] != words[5] ||
+                                       fields[3] != words[1] || fields[4] != words[2])) ||
+        (deletion && succeeded && fields[2]))
+      FailUnsettledMedia("Native music setup published unexpected playlist backing");
+    {
+      std::lock_guard lock(state.mutex);
+      auto& session = state.dash_music;
+      if (create && *published) {
+        session.module_generation = title->load_generation();
+        session.playlist = std::move(retained);
+      }
+      // Registration sets its retained pointers before it may return an
+      // error from the initial source load. Preserve them for rollback.
+      if (registration && fields[3] == words[1]) session.rows = std::move(retained);
+      if (workspace && succeeded) session.source = std::move(retained);
+      if (deletion && succeeded) {
+        session.playlist = {};
+        session.rows = {};
+      }
+      if (release_workspace && succeeded) session.source = {};
+    }
+    context.r[3] = uint32_t(result.value);
+  } catch (...) {
+    if (provider_entered)
+      FailUnsettledMedia("Native music setup lost ownership after entering the provider");
+  }
+}
+
+void NativeMediaService::DispatchDashMusicPlaylist(void* raw, uint32_t message,
+    uint32_t payload, uint32_t handle, const object_ref<UserModule>& title) noexcept {
+  using Playlist = NativeMediaDashMusicPlaylist;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  context.r[3] = kNotReady;
+  const bool init = message == Playlist::kInit;
+  try {
+    auto* kernel = context.kernel_state;
+    auto* thread = XThread::GetCurrentThread();
+    const auto owner = Lookup(kernel);
+    if (!owner || !thread || thread->kernel_state() != kernel) return;
+    auto& state = *owner->state_;
+    const auto title_code = kernel->AcquireUserModuleExecutionLease(title);
+    if (!title_code ||
+        (init && !state.DashMusicRouteCurrent(message, 92, 120, 0x816FFC20)) ||
+        (!init && (!state.DashMusicRouteCurrent(message, 92, 137, 0x817067B0) ||
+                   !state.RootData(Playlist::kStateAddress, 4)))) return;
+
+    auto& memory = *kernel->memory();
+    std::array<uint32_t, 3> words{};
+    const auto packet = std::span(words).first(init ? 3 : 2);
+    if (!ReadWords(memory, payload, packet) || words[0]) return;
+    std::shared_ptr<const NativeServiceBackingLease> output_backing;
+    if (!init) {
+      const NativeServiceBackingRange output{words[1], 4, true};
+      if (!NativeMediaDashMusicSetup::Fits(output.address, 4) ||
+          util::GuestIoRangesOverlap(memory, payload, 8, output.address, 4)) return;
+      output_backing = memory.BorrowNativeServiceBacking(std::span(&output, 1));
+      if (!output_backing || !output_backing->current()) return;
+    }
+    State::DashMusicSession session;
+    State::ScopedDashMusicAccess access{state};
+    access.packet = memory.SystemHeapAlloc(uint32_t(packet.size_bytes()));
+    if (!access.packet) return;
+    {
+      std::lock_guard lock(state.mutex);
+      if (state.ingress_closed || state.retired || state.uncertain ||
+          state.active_music_setup || state.active_music_controls == UINT32_MAX) return;
+      if (init) {
+        const auto cursor = state.ByHandle(handle);
+        session = state.dash_music;
+        if (!cursor || &cursor->family != &Playlist::Family() || cursor->active ||
+            !cursor->delivered || cursor->close_requested || cursor->retire_ordinary ||
+            cursor->cleanup_running || cursor->music_playlist ||
+            words[2] != cursor->body + kNativeMediaEnumHeaderBytes ||
+            session.module_generation != title->load_generation() ||
+            session.playlist.address != words[1] || !session.playlist.backing ||
+            !session.playlist.backing->current()) return;
+        access.cursor = cursor;
+        ++cursor->active;
+      }
+      ++state.active_music_controls;
+      access.counted = true;
+    }
+    if (init && Word(memory, words[1]) != words[1]) return;
+    for (size_t i = 0; i < packet.size(); ++i) {
+      xe::store_and_swap<uint32_t>(
+          memory.TranslateVirtual(access.packet + uint32_t(i) * 4), packet[i]);
+    }
+    const std::array<uint32_t, 4> args{kNativeMediaApp, message, access.packet, 0};
+    const auto result = state.Call(*thread, 0x816A2F88, args);
+    if (!result.executed) return;
+    if (init && Succeeded(uint32_t(result.value))) {
+      if (Word(memory, words[2]) != words[1]) {
+        context.r[3] = kAbort;
+        return;
+      }
+      std::lock_guard lock(state.mutex);
+      access.cursor->music_playlist = words[1];
+      access.cursor->music_generation = session.module_generation;
+    }
+    context.r[3] = uint32_t(result.value);
+  } catch (...) {
+    context.r[3] = kAbort;
+  }
+}
+
+void NativeMediaService::ReadDashMusicPlaylist(void* raw,
+    const std::array<uint32_t, 6>& args, const object_ref<UserModule>& title) noexcept {
+  using Playlist = NativeMediaDashMusicPlaylist;
+  auto& context = *static_cast<cpu::ppc::PPCContext*>(raw);
+  context.r[3] = kNotReady;
+  bool entered = false;
+  try {
+    auto* kernel = context.kernel_state;
+    auto* thread = XThread::GetCurrentThread();
+    const auto owner = Lookup(kernel);
+    if (!owner || !thread || thread->kernel_state() != kernel) return;
+    auto& state = *owner->state_;
+    const auto title_code = kernel->AcquireUserModuleExecutionLease(title);
+    if (!title_code || !state.DashMusicRouteCurrent(Playlist::kRead, 92, 125, 0x81701D48))
+      return;
+    auto& memory = *kernel->memory();
+    const std::array<NativeServiceBackingRange, 2> ranges{{
+        {args[2], args[3], true}, {args[4], 4, true}}};
+    const auto backing = memory.BorrowNativeServiceBacking(ranges);
+    if (!backing || !backing->current()) return;
+    State::DashMusicSession session;
+    State::ScopedDashMusicAccess access{state};
+    {
+      std::lock_guard lock(state.mutex);
+      if (state.ingress_closed || state.retired || state.uncertain ||
+          state.active_music_setup || state.active_music_controls == UINT32_MAX) return;
+      const auto cursor = state.ByHandle(args[0]);
+      session = state.dash_music;
+      if (!cursor || &cursor->family != &Playlist::Family() || cursor->active ||
+          !cursor->delivered || cursor->close_requested || cursor->retire_ordinary ||
+          cursor->cleanup_running || !cursor->music_playlist ||
+          cursor->music_generation != title->load_generation() ||
+          session.module_generation != cursor->music_generation ||
+          session.playlist.address != cursor->music_playlist || !session.playlist.backing ||
+          !session.playlist.backing->current()) return;
+      access.cursor = cursor;
+      ++cursor->active;
+      ++state.active_music_controls;
+      access.counted = true;
+    }
+    const auto& cursor = *access.cursor;
+    if (Word(memory, cursor.body + kNativeMediaEnumHeaderBytes) != session.playlist.address ||
+        Word(memory, session.playlist.address) != session.playlist.address) return;
+    for (const auto& range : ranges) {
+      if (util::GuestIoRangesOverlap(memory, range.address, range.length,
+                                     cursor.body, cursor.family.body_bytes()) ||
+          util::GuestIoRangesOverlap(memory, range.address, range.length,
+                                     session.playlist.address, session.playlist.bytes)) return;
+    }
+    // On TITLE the 250 body uses its private wait even with a null public
+    // overlap. Keep the cursor, playlist and output ranges through that wait.
+    entered = true;
+    const auto result = state.Call(*thread, NativeMediaOriginal(NativeMediaOriginalCall::kEnumerate).address,
+                                   args);
+    if (!result.executed && result.error == cpu::GuestCallError::kExecutionFailed)
+      FailUnsettledMedia("Native Now Playing read lost its original wait return");
+    context.r[3] = result.executed ? uint32_t(result.value) : kAbort;
+  } catch (...) {
+    if (entered) FailUnsettledMedia("Native Now Playing read lost its original caller");
+    context.r[3] = kAbort;
+  }
+}
+
 bool NativeMediaService::DispatchDashQueryInit(void* raw, uint32_t caller,
     uint64_t generation, uint64_t module_generation) noexcept {
   auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
@@ -3413,11 +4178,25 @@ bool NativeMediaService::DispatchDashQueryInit(void* raw, uint32_t caller,
     }
     const bool video_initializer = parent_lr && Video::MatchesInitializer(message, caller,
         frame->sp, *parent_lr, parent_sp);
+    using Music = NativeMediaDashMusicQuery;
+    const auto song_phase = parent_lr &&
+        *parent_lr == Music::kPlaybackInitialize.instruction + 4
+        ? Music::Phase::kPlaybackSongs : Music::Phase::kSongs;
+    const bool music_playback = song_phase == Music::Phase::kPlaybackSongs;
+    const bool song_initializer = parent_lr && Music::MatchesInitializer(
+        song_phase, message, caller, frame->sp, *parent_lr, parent_sp);
+    const bool music_initializer = parent_lr &&
+        (song_initializer ||
+         Music::MatchesInitializer(Music::Phase::kFirstFolders, message, caller, frame->sp, *parent_lr, parent_sp) ||
+         Music::MatchesInitializer(Music::Phase::kMoreFolders, message, caller, frame->sp, *parent_lr, parent_sp));
     if (message == Video::kInit &&
         (!video_initializer || !Video::MatchesInit(request->Workspace(),
             std::span<const uint32_t, 7>(request->Input().first(7))) ||
          !state.RootCurrent(0x817003B0) || !state.RootCurrent(0x81861630) ||
          !state.RootCurrent(0x818633E0))) return false;
+    if (message == Music::kSongInit && (!song_initializer || !Music::MatchesSongInit(
+          request->Workspace(), std::span<const uint32_t, 7>(request->Input().first(7)),
+          song_phase))) return false;
     const auto title = kernel->GetExecutableModule();
     if (!title || title->load_generation() != module_generation) return false;
     auto lease = kernel->AcquireUserModuleExecutionLease(title);
@@ -3450,6 +4229,23 @@ bool NativeMediaService::DispatchDashQueryInit(void* raw, uint32_t caller,
                  ? request->words[1] != browser + 0x28
                  : request->words[2] != browser + 0xDC)) return false;
       }
+      if (music_initializer) {
+        const uint32_t output_slot = song_initializer ? 0x54 : 0x5C;
+        const uint32_t handle_offset = music_playback ? Music::kPlaybackHandle : Music::kHandle;
+        const auto output = cursor->original_output;
+        if (parent_sp > UINT32_MAX - output_slot || output < handle_offset ||
+            Word(*kernel->memory(), parent_sp + output_slot) != output) return false;
+        const auto actor = output - handle_offset;
+        if (music_playback) {
+          if (!Music::MatchesPlaybackOwner(actor, actor + Music::kPlaybackOverlap) ||
+              state.active_music_setup ||
+              state.dash_music.module_generation != module_generation ||
+              !state.dash_music.rows.backing || !state.dash_music.rows.backing->current() ||
+              cursor->factory_arguments[5] != NativeMediaDashMusicSetup::kTrackCapacity)
+            return false;
+        } else if (!Music::MatchesOwner(actor, actor + Music::kOverlap) ||
+                   (request->words[2] && request->words[2] != actor + 0x28)) return false;
+      }
       const auto inserted = state.dash_initializations.try_emplace(cursor->serial,
           State::DashQueryInitialization{*frame, message, payload, lease}).second;
       if (!inserted) return false;
@@ -3477,7 +4273,7 @@ bool NativeMediaService::DispatchDashQueryInit(void* raw, uint32_t caller,
           status = kNotReady;
         }
         if (parent_lr && Succeeded(status) &&
-            (video_initializer || NativeMediaDashReadRecord::MatchesInitializer(
+            (video_initializer || music_initializer || NativeMediaDashReadRecord::MatchesInitializer(
                 message, caller, frame->sp, *parent_lr, parent_sp))) {
           cursor->dash_read_initializer = State::DashReadInitializer{
               *frame, message, *parent_lr, generation, module_generation};
@@ -3898,7 +4694,7 @@ bool NativeMediaService::FactoryPublicationCurrent(uint64_t serial,uint32_t hand
   if(s.retired || s.uncertain || s.ingress_closed || !s.kernel || s.kernel->memory()!=&memory)return false;
   for(const auto& direct:s.direct_calls)if(direct->serial==serial) {
     if(direct->message!=kNativeMediaSourceStream || !direct->publication_ready ||
-        direct->delivered || direct->uncertain || !direct->backend_returned ||
+        direct->delivered || direct->uncertain || !direct->backend_result ||
         !direct->backing || !direct->backing->current() || direct->stream!=handle)return false;
     if(!handle)return !direct->file || direct->file->file()->retained_device()==direct->device;
     const auto actual=s.kernel->object_table()->LookupObject<XFile>(direct->file_handle,true);
@@ -3949,6 +4745,52 @@ GuestRuntime::ExecutionResult NativeSystemTaskContinuation::InvokeOwnedMediaAndW
   return InvokeAndWaitImpl(*XThread::GetCurrentThread(),std::move(work),Admission::Role::kOwnedMedia,nullptr,
       [retained,serial]{return retained->OwnsScheduledWork(serial);});
 }
+
+bool NativeMediaService::State::RetireDashMusicOnBootstrap(XThread& actual) {
+  using Setup = NativeMediaDashMusicSetup;
+  if (!ingress_closed.load(std::memory_order_acquire)) return true;
+  uint64_t generation = 0;
+  {
+    std::lock_guard lock(mutex);
+    if (!ingress_closed || !dash_music.module_generation ||
+        active_music_setup || active_music_controls || !dash_music_process_calls.empty() ||
+        !scopes.empty() ||
+        !direct_calls.empty() || !imported_calls.empty() ||
+        !dash_initializations.empty() || !dash_video_calls.empty() ||
+        !attachment_calls.empty() || !token_calls.empty()) return true;
+    for (const auto& read : dash_title_reads) {
+      if (!read->post_birth_failure_retained_only || read->backend) return true;
+    }
+    generation = dash_music.module_generation;
+  }
+  // The host title lifecycle stops original providers before destroying guest
+  // memory. Retire the actual FA manager while its SYSTEM thread and native
+  // workers can still cancel/wait. Other providers keep their own stop paths.
+  const auto manager = DashMusicManager();
+  if (!manager || !FaCurrent() || !RootCurrent(0x818C97F8) ||
+      !RootCurrent(0x81703620) || !RootCurrent(0x817012B0) ||
+      !RootCurrent(0x81863688) || !RootData(0x815FC974, 4) ||
+      !RootData(0x81629DF4, 1) || Word(*kernel->memory(), 0x815FC974) != 0x81703620u)
+    return false;
+  std::array<uint8_t, 1> slot{};
+  if (!internal::ReadNativeWaitSnapshot(*kernel->memory(), 0x81629DF4, slot) ||
+      slot[0] != 0x84) return false;
+  const std::array<uint32_t, 3> retire{Setup::kRetire, 0, 0};
+  const auto result = Call(actual, kNativeFaCallback, retire);
+  std::array<uint32_t, 7> fields{};
+  if (!result.executed || !Succeeded(uint32_t(result.value)) ||
+      !ReadWords(*kernel->memory(), *manager + Setup::kRegistration, fields) ||
+      std::any_of(fields.begin(), fields.end(), [](uint32_t value) { return value != 0; }))
+    return false;
+  DashMusicSession released;
+  {
+    std::lock_guard lock(mutex);
+    if (dash_music.module_generation != generation) return false;
+    released = std::exchange(dash_music, {});
+  }
+  return true;
+}
+
 bool NativeMediaService::StepOnBootstrap(XThread& actual) noexcept try {
   auto& s=*state_;
   if(!XThread::IsInThread(&actual) || actual.kernel_state()!=s.kernel ||
@@ -3974,7 +4816,7 @@ bool NativeMediaService::StepOnBootstrap(XThread& actual) noexcept try {
       entry->cleanup_running=true;s.scheduled_cleanup=serial;cursor=entry;break;
     }
   }
-  if(!cursor)return true;
+  if(!cursor)return s.RetireDashMusicOnBootstrap(actual);
   const auto continuation=s.continuation.lock();
   if(!continuation) {std::lock_guard lock(s.mutex);cursor->uncertain=true;s.uncertain=true;return false;}
   const auto owner=shared_from_this();
@@ -4045,7 +4887,9 @@ bool NativeMediaService::StopOnBootstrap(XThread& actual) noexcept {
 }
 bool NativeMediaService::Drained() const noexcept try {
   const auto& s=*state_;std::lock_guard lock(s.mutex);
-  if(s.uncertain || s.scheduled_cleanup || !s.scopes.empty() || !s.direct_calls.empty() ||
+  if(s.uncertain || s.scheduled_cleanup || s.active_music_controls || s.active_music_setup ||
+     s.dash_music.module_generation || !s.dash_music_process_calls.empty() ||
+     !s.scopes.empty() || !s.direct_calls.empty() ||
      !s.imported_calls.empty() || !s.dash_initializations.empty() || !s.dash_title_reads.empty() ||
      !s.dash_video_calls.empty() || !s.attachment_calls.empty() || !s.token_calls.empty())return false;
   for(const auto& [serial,cursor]:s.cursors) {
@@ -4063,6 +4907,8 @@ bool NativeMediaService::RetainedForActualKernelStop() const noexcept try {
   const auto& s = *state_;
   std::lock_guard lock(s.mutex);
   if (!s.ingress_closed || s.retired || s.uncertain || s.scheduled_cleanup ||
+      s.active_music_controls || s.active_music_setup || s.dash_music.module_generation ||
+      !s.dash_music_process_calls.empty() ||
       s.dash_title_reads.empty() || !s.scopes.empty() || !s.direct_calls.empty() ||
       !s.imported_calls.empty() || !s.dash_initializations.empty() || !s.dash_video_calls.empty() ||
       !s.attachment_calls.empty() || !s.token_calls.empty()) return false;

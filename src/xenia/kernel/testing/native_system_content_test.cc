@@ -186,6 +186,7 @@ TEST_CASE("Avatar catalog documents prerequisites without enabling its routes",
   size_t package_manager = 0;
   size_t profile_creation = 0;
   size_t profile_sync = 0;
+  size_t request_workspace = 0;
   for (const auto& profile : NativeSystemUiPublicProfiles()) {
     REQUIRE(ordinals.insert(uint16_t(profile.call)).second);
     if (profile.family == NativeSystemPublicFamily::kUiInput) {
@@ -241,6 +242,12 @@ TEST_CASE("Avatar catalog documents prerequisites without enabling its routes",
       CHECK(profile.prerequisites == (kOwnedSystemRuntime | kNativeTaskTransport));
       continue;
     }
+    if (profile.family == NativeSystemPublicFamily::kRequestWorkspace) {
+      ++request_workspace;
+      CHECK(profile.call == NativeSystemUiPublicCall::kSizeRequestWorkspace);
+      CHECK(profile.prerequisites == kOwnedSystemRuntime);
+      continue;
+    }
     CHECK_FALSE(NativeSystemPublicFamilyRouteEnabled(profile.family));
     CHECK(profile.prerequisites & kOwnedSystemRuntime);
     if (profile.family == NativeSystemPublicFamily::kNotifications) {
@@ -272,6 +279,7 @@ TEST_CASE("Avatar catalog documents prerequisites without enabling its routes",
   CHECK(package_manager == 1);
   CHECK(profile_creation == 2);
   CHECK(profile_sync == 1);
+  CHECK(request_workspace == 1);
   CHECK(notifications == 6);
 
   struct AvatarAssetImport {
@@ -312,6 +320,46 @@ TEST_CASE("Avatar catalog documents prerequisites without enabling its routes",
   CHECK(signed_out->family == NativeSystemPublicFamily::kAvatarProfiles);
   CHECK(signed_out->prerequisites & kPersistentProfileProvider);
   CHECK_FALSE(signed_out->prerequisites & kNativeAvatarEngineReady);
+}
+
+TEST_CASE("Native workspace sizing uses the synchronous XLIVEBASE message body",
+          "[kernel][native_system_content]") {
+  const auto call = NativeSystemUiPublicCall::kSizeRequestWorkspace;
+  const auto* profile = NativeSystemUiPublicProfile(call);
+  REQUIRE(profile);
+  CHECK(profile->address == 0x818E1828);
+  CHECK(profile->ExportAddress() == 0x816A2F88);
+  CHECK(NativeSystemPublicFamilyRouteEnabled(profile->family));
+  CHECK(NativeSystemUiPublicArgumentsValid(call,
+                                          std::array<uint64_t, 2>{0, 0x1000}));
+  for (const auto& invalid : {std::array<uint64_t, 2>{1, 0x1000},
+                             std::array<uint64_t, 2>{0, 0},
+                             std::array<uint64_t, 2>{0, 0x1001},
+                             std::array<uint64_t, 2>{0, 0xFFFFFFF0}}) {
+    CHECK_FALSE(NativeSystemUiPublicArgumentsValid(call, invalid));
+  }
+}
+
+TEST_CASE("Native workspace stack follows fields and nested lists",
+          "[kernel][native_system_content]") {
+  const std::string long_name(798, 'a');
+  const auto large_field = long_name + "{t:str,offset:0,size:8,loc:body}";
+  CHECK(NativeRequestWorkspaceVariableStackBytes(large_field, std::nullopt) ==
+        192);
+  CHECK(NativeRequestWorkspaceVariableStackBytes(std::nullopt, std::nullopt) ==
+        0);
+  CHECK(NativeRequestWorkspaceVariableStackBytes("", std::nullopt) == 96);
+
+  constexpr std::string_view request = "a{t:uint},b{t:str},c{t:str},d{t:uint}";
+  constexpr std::string_view response = "a{t:item}[b{t:item}[c{t:str}]]";
+  // The larger object area stays allocated while the deeper response parses.
+  CHECK(NativeRequestWorkspaceVariableStackBytes(request, response) ==
+        464 + 2 * 0x2E0);
+  for (std::string_view invalid : {"missing-fields", "a{t:str", "a{t:str}]",
+                                  "a{t:item}[b{t:str}"}) {
+    CHECK_FALSE(
+        NativeRequestWorkspaceVariableStackBytes(std::nullopt, invalid));
+  }
 }
 
 TEST_CASE("Native PNG decode admits the stock synchronous linear buffer ABI",

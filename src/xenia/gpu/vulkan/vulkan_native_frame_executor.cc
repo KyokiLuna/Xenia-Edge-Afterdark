@@ -205,8 +205,10 @@ bool PreflightNativeState(const Request& request, uint32_t& failing_packet) {
         }
         break;
       case Plan::PacketKind::kNativeOverlayControl:
-        if ((!plan.is_overlay_control() && !copy_seen) ||
-            !plan.native_overlay_program() ||
+        // The immutable plan validates transaction position against the
+        // resolve. Preflight and execution reduce the same display state at
+        // its original packet offsets, including a disable before resolve.
+        if (!plan.native_overlay_program() ||
             !plan.native_overlay_program()->ApplyAtPacket(packet.dword_offset,
                                                           overlay_requested)) {
           return false;

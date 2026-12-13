@@ -933,6 +933,376 @@ TEST_CASE("Flash title media reads match the original mode-2 request and result"
   }
 }
 
+TEST_CASE("Stock music player controls use the exact null-overlap request layouts",
+          "[kernel][native_media_owner][music_control]") {
+  using Control = NativeMediaDashMusicControl;
+  using Provenance = NativeXmsgProvenance;
+  constexpr uint32_t sp = 0x70004000;
+  for (const auto& site : Control::kSites) {
+    const auto& link = site.link;
+    CHECK(Control::ForInstruction(link.instruction) == &site);
+    CHECK(Provenance::IsDashImportLink(link.function, link.instruction, link.word, link.target));
+    CHECK_FALSE(Provenance::IsDashImportLink(link.function + 4, link.instruction,
+                                            link.word, link.target));
+    CHECK_FALSE(Provenance::IsDashImportLink(link.function, link.instruction,
+                                            link.word ^ 2, link.target));
+
+    std::array<uint32_t, 5> request{kNativeMediaApp, site.message, 0, sp + 0x50,
+                                    site.packet_bytes};
+    CHECK(Control::MatchesStart(site, sp, request));
+    request[2] = sp + 0x80;
+    CHECK_FALSE(Control::MatchesStart(site, sp, request));
+    request[2] = 0;
+    --request[4];
+    CHECK_FALSE(Control::MatchesStart(site, sp, request));
+  }
+  std::array<uint32_t, 2> user_mode{0, 2};
+  CHECK(Control::MatchesPacket(*Control::ForInstruction(0x9224951C), user_mode));
+  CHECK_FALSE(Control::MatchesPacket(*Control::ForInstruction(0x92249344), user_mode));
+  user_mode[1] = 0x70009000;
+  CHECK(Control::MatchesPacket(*Control::ForInstruction(0x92249344), user_mode));
+
+  const auto& source = *Control::ForInstruction(0x92249868);
+  std::array<uint32_t, 3> query{0, 0, 0xFFFFFF80};
+  CHECK_FALSE(Control::MatchesPacket(source, query));
+  query[2] = 0x70100000;
+  CHECK(Control::MatchesPacket(source, query));
+  query[1] = 1;
+  CHECK_FALSE(Control::MatchesPacket(source, query));
+}
+
+TEST_CASE("Stock music append and queued start carry separate request layouts",
+          "[kernel][native_media_owner][music_transport]") {
+  using Transport = NativeMediaDashMusicTransport;
+  using Setup = NativeMediaDashMusicSetup;
+  using Provenance = NativeXmsgProvenance;
+  constexpr uint32_t playlist = 0x40100030, rows = 0x42000030, sp = 0x7011F000;
+  std::array<uint32_t, 7> append{0, playlist, rows, 0, 2, 0, 0};
+  CHECK(Transport::MatchesAppendPacket(append));
+  append[4] = 0;
+  CHECK_FALSE(Transport::MatchesAppendPacket(append));
+  append[4] = Setup::kTrackCapacity + 1;
+  CHECK_FALSE(Transport::MatchesAppendPacket(append));
+  append[4] = 2;
+  append[2] = 0xFFFFFE00;
+  CHECK_FALSE(Transport::MatchesAppendPacket(append));
+  append[2] = rows;
+  append[6] = 1;
+  CHECK_FALSE(Transport::MatchesAppendPacket(append));
+
+  const auto& start_site = Transport::kSites[0];
+  Transport::Packet start{0, playlist, 0, 1};
+  CHECK(Transport::MatchesPacket(start_site, start));
+  start[2] = Setup::kTrackCapacity;
+  CHECK_FALSE(Transport::MatchesPacket(start_site, start));
+  start[2] = 0;
+  start[1] = 0;
+  CHECK_FALSE(Transport::MatchesPacket(start_site, start));
+
+  std::array<uint32_t, 4> process{kNativeMediaApp, Transport::kStart, sp + 0x50, 0x10};
+  CHECK(Transport::MatchesImport(start_site, sp, process));
+  process[3] = 0x1C;
+  CHECK_FALSE(Transport::MatchesImport(start_site, sp, process));
+  for (const auto& site : Transport::kSites) {
+    const auto& link = site.link;
+    CHECK(Transport::ForInstruction(link.instruction) == &site);
+    CHECK(Provenance::IsDashImportThunk(link.target));
+    CHECK(Provenance::IsDashImportLink(link.function, link.instruction, link.word, link.target));
+    CHECK_FALSE(Provenance::IsDashImportLink(link.function, link.instruction, link.word,
+                                             Provenance::kDashImportThunk));
+    process = {kNativeMediaApp, site.message, sp + site.packet_offset, site.packet_bytes};
+    CHECK(Transport::MatchesImport(site, sp, process));
+    process[2] -= 4;
+    CHECK_FALSE(Transport::MatchesImport(site, sp, process));
+    if (site.message == Transport::kStart) continue;
+    std::array<uint32_t, 2> scalar{0, 1};
+    auto words = std::span(scalar).first(site.packet_bytes / 4);
+    CHECK(Transport::MatchesPacket(site, words));
+    scalar[0] = 7;
+    CHECK_FALSE(Transport::MatchesPacket(site, words));
+    scalar[0] = 0;
+    if (site.message == 0x70004) {
+      scalar[1] = 2;
+      CHECK_FALSE(Transport::MatchesPacket(site, words));
+    }
+  }
+}
+
+TEST_CASE("Stock music clock and volume match the Dashboard producer packets",
+          "[kernel][native_media_owner][music_transport]") {
+  using Status = NativeMediaDashMusicStatus;
+  using Control = NativeMediaDashMusicControl;
+  using Provenance = NativeXmsgProvenance;
+  const auto& clock = *Status::ForInstruction(0x92249AEC);
+  std::array<uint32_t, 5> outputs{0, 0, 0, 0x7011F050, 0};
+  CHECK(Status::MatchesPacket(clock, outputs));
+  outputs[3] |= 1;
+  CHECK_FALSE(Status::MatchesPacket(clock, outputs));
+  outputs[3] = 0;
+  CHECK_FALSE(Status::MatchesPacket(clock, outputs));
+  for (const auto& site : Status::kSites) {
+    const auto& link = site.link;
+    CHECK(Provenance::IsDashImportLink(link.function, link.instruction, link.word, link.target));
+    CHECK_FALSE(Provenance::IsDashImportLink(link.function, link.instruction, link.word ^ 4,
+                                             link.target));
+  }
+  const auto& get_volume = *Status::ForInstruction(0x922499EC);
+  std::array<uint32_t, 3> gain{0, 1, 0x7011F050};
+  REQUIRE(Status::MatchesPacket(get_volume, gain));
+  REQUIRE(Status::Outputs(get_volume, gain).size() == 1);
+  CHECK(Status::Outputs(get_volume, gain).front() == gain[2]);
+  gain[1] = 2;
+  CHECK_FALSE(Status::MatchesPacket(get_volume, gain));
+  gain[1] = 1;
+  gain[2] = 0;
+  CHECK_FALSE(Status::MatchesPacket(get_volume, gain));
+  gain[2] = 0x7011F051;
+  CHECK_FALSE(Status::MatchesPacket(get_volume, gain));
+
+  const auto& set_volume = *Control::ForInstruction(0x92249A60);
+  std::array<uint32_t, 3> ratio{0, 0x3F000000, 1};
+  CHECK(Control::MatchesPacket(set_volume, ratio));
+  ratio[1] = 0x7FC00000;
+  CHECK_FALSE(Control::MatchesPacket(set_volume, ratio));
+  ratio[1] = 0x3F800001;
+  CHECK_FALSE(Control::MatchesPacket(set_volume, ratio));
+  ratio[1] = 0x3F000000;
+  ratio[2] = 2;
+  CHECK_FALSE(Control::MatchesPacket(set_volume, ratio));
+
+  const auto& current = *Control::ForInstruction(0x9224A3E8);
+  std::array<uint32_t, 3> song{0, 0, 0x7011F050};
+  CHECK(Control::MatchesPacket(current, song));
+  song[1] = 0x7011F500;
+  CHECK(Control::MatchesPacket(current, song));
+  song[2] = 0;
+  CHECK(Control::MatchesPacket(current, song));
+  song[1] = 0xFFFFFF00;
+  CHECK_FALSE(Control::MatchesPacket(current, song));
+  song[1] = 0;
+  CHECK_FALSE(Control::MatchesPacket(current, song));
+}
+
+TEST_CASE("Now Playing uses its own counted playlist cursor and synchronous rows",
+          "[kernel][native_media_owner][music_playlist]") {
+  using Playlist = NativeMediaDashMusicPlaylist;
+  using Setup = NativeMediaDashMusicSetup;
+  using Provenance = NativeXmsgProvenance;
+  std::array<uint32_t, 8> create{UINT32_MAX, kNativeMediaApp, Playlist::kRead,
+      Playlist::kClose, 0x14, Setup::kTrackCapacity, 0x20000001, 0x7008E050};
+  CHECK(Playlist::MatchesCreate(create));
+  CHECK(Playlist::Family().row_bytes == 8);
+  CHECK(Playlist::Family().body_bytes() == 0x2C);
+  CHECK_FALSE(NativeMediaDashMusicQuery::MatchesSongCreate(create));
+  const auto valid = create;
+  create[6] = 0x20000000;
+  CHECK_FALSE(Playlist::MatchesCreate(create));
+  create = valid;
+  create[5] = 8999;
+  CHECK_FALSE(Playlist::MatchesCreate(create));
+  create = valid;
+  create[2] = NativeMediaDashMusicQuery::kSongRead;
+  CHECK_FALSE(Playlist::MatchesCreate(create));
+  create = valid;
+  create[7] |= 2;
+  CHECK_FALSE(Playlist::MatchesCreate(create));
+
+  constexpr uint32_t owner = 0x42000000;
+  std::array<uint32_t, 6> read{0x231, 0, owner + 0x148,
+                              0x11940, owner + 0x11A88, 0};
+  CHECK(Playlist::MatchesRead(owner, read));
+  CHECK_FALSE(Playlist::MatchesRead(0xFFFF0000, read));
+  auto another = read;
+  another[5] = owner + 0x11E74;
+  CHECK_FALSE(Playlist::MatchesRead(owner, another));
+  another = read;
+  another[4] = another[2];
+  CHECK_FALSE(Playlist::MatchesRead(owner, another));
+  another = read;
+  another[3] -= 8;
+  CHECK_FALSE(Playlist::MatchesRead(owner, another));
+  const auto& link = Playlist::kReadCall;
+  CHECK(Provenance::IsDashTitleReadLink(link.function, link.instruction, link.word, link.target));
+  CHECK_FALSE(Provenance::IsDashTitleReadLink(link.function + 4, link.instruction, link.word,
+                                            link.target));
+  for (const auto& import : {Playlist::kInitImport, Playlist::kStateImport}) {
+    CHECK(Provenance::IsDashImportLink(
+        import.function, import.instruction, import.word, import.target));
+    CHECK_FALSE(Provenance::IsDashImportLink(
+        import.function, import.instruction, import.word ^ 1, import.target));
+  }
+}
+
+TEST_CASE("Stock Dashboard music bootstrap passes the native playlist and workspace ABI",
+          "[kernel][native_media_owner][music_setup]") {
+  using Setup = NativeMediaDashMusicSetup;
+  using Provenance = NativeXmsgProvenance;
+  constexpr uint32_t sp = 0x7011F000, playlist = 0x40A50000, rows = 0x42000000;
+  for (const auto& site : Setup::kSites) {
+    const auto& link = site.link;
+    REQUIRE(Setup::ForInstruction(link.instruction) == &site);
+    CHECK(Provenance::IsDashImportLink(link.function, link.instruction, link.word, link.target));
+    CHECK_FALSE(Provenance::IsDashImportLink(link.function + 4, link.instruction, link.word, link.target));
+    CHECK_FALSE(Provenance::IsDashImportLink(link.function, link.instruction, link.word, link.target + 4));
+    std::array<uint32_t, 6> arguments{kNativeMediaApp, site.message, 0, sp + site.packet_offset,
+                                       site.packet_words * 4, sp + site.options_offset};
+    CHECK(Setup::MatchesStart(site, sp, arguments));
+    arguments[2] = sp + 0x90;
+    CHECK_FALSE(Setup::MatchesStart(site, sp, arguments));
+    arguments[2] = 0;
+    arguments[5] += 4;
+    CHECK_FALSE(Setup::MatchesStart(site, sp, arguments));
+  }
+  CHECK(Setup::MatchesOptions(std::array<uint32_t, 2>{0x00080002, 0}));
+  CHECK_FALSE(Setup::MatchesOptions(std::array<uint32_t, 2>{0x00080002, 1}));
+  CHECK_FALSE(Setup::MatchesOptions(std::array<uint32_t, 2>{0, 0}));
+
+  const auto& create = *Setup::ForInstruction(0x9224A754);
+  std::array<uint32_t, 9> create_words{0, playlist, Setup::kPlaylistBytes, 0,
+                                       9000, 0, 0, 0, Setup::kPlaylistOutput};
+  CHECK(Setup::MatchesPacket(create, create_words));
+  --create_words[2];
+  CHECK_FALSE(Setup::MatchesPacket(create, create_words));
+  ++create_words[2];
+  create_words[8] = sp + 0x80;
+  CHECK_FALSE(Setup::MatchesPacket(create, create_words));
+  CHECK_FALSE(Setup::MatchesPacket(create, std::span(create_words).first(8)));
+
+  const auto& register_player = *Setup::ForInstruction(0x92248AD4);
+  std::array<uint32_t, 6> registration{0, rows, 0x8721C0, 3, 7, playlist};
+  CHECK(Setup::MatchesPacket(register_player, registration));
+  registration[5] = 4;
+  CHECK(Setup::MatchesPacket(register_player, registration));
+  // A syntactically valid address still needs the actual creation receipt
+  // and allocator backing. The packet check is intentionally memory-free.
+  registration[5] = 0xFFFF0000;
+  CHECK_FALSE(Setup::MatchesPacket(register_player, registration));
+  registration[5] = playlist;
+  --registration[2];
+  CHECK_FALSE(Setup::MatchesPacket(register_player, registration));
+
+  const auto& workspace = *Setup::ForInstruction(0x92248C18);
+  CHECK(Setup::MatchesPacket(workspace, std::array<uint32_t, 4>{0, 0, rows, 0x02480000}));
+  CHECK(Setup::MatchesPacket(workspace, std::array<uint32_t, 4>{0, 3, 0, 0}));
+  CHECK_FALSE(Setup::MatchesPacket(workspace, std::array<uint32_t, 4>{0, 3, rows, 0}));
+  CHECK_FALSE(Setup::MatchesPacket(workspace, std::array<uint32_t, 4>{0, 0, 0, 0}));
+  const auto& deletion = *Setup::ForInstruction(0x9224A820);
+  CHECK(Setup::MatchesPacket(deletion, std::array<uint32_t, 2>{0, playlist}));
+  CHECK_FALSE(Setup::MatchesPacket(deletion, std::array<uint32_t, 2>{0, 0}));
+  const auto& reset = *Setup::ForInstruction(0x92248938);
+  CHECK(Setup::MatchesPacket(reset, std::array<uint32_t, 2>{0, playlist}));
+  CHECK_FALSE(Setup::MatchesPacket(reset, std::array<uint32_t, 2>{2, playlist}));
+}
+
+TEST_CASE("Stock Play All uses the registered rows and its own cancel sites",
+          "[kernel][native_media_owner][title_read_admission][music_query]") {
+  using Music = NativeMediaDashMusicQuery;
+  using Provenance = NativeXmsgProvenance;
+  using Phase = Music::Phase;
+  const auto& read = Music::kPlaybackRead;
+  CHECK(Provenance::IsDashTitleReadLink(read.function, read.instruction, read.word, read.target));
+  for (const auto& cancel : {Music::kPlaybackCancel, Music::kPlaybackClose}) {
+    CHECK(Provenance::IsDashTitleCancelCall(cancel.function, cancel.instruction, cancel.word,
+                                          cancel.target));
+    CHECK_FALSE(Provenance::IsDashTitleCancelCall(cancel.function, cancel.instruction, cancel.word,
+                                                read.target));
+  }
+  CHECK(Music::MatchesPlaybackOwner(0x40100000, 0x40111E74));
+  CHECK_FALSE(Music::MatchesPlaybackOwner(0x40100000, 0x4010036C));
+  CHECK_FALSE(Music::MatchesPlaybackOwner(0xFFFF0000, 0x00001E74));
+  CHECK(Music::RowBytes(Phase::kPlaybackSongs) == 0x3D8);
+  constexpr uint32_t sp = 0x70100000;
+  const auto& init = Music::kPlaybackInitialize;
+  CHECK(Music::MatchesInitializer(Phase::kPlaybackSongs, Music::kSongInit,
+                                  init.target, sp, init.instruction + 4, sp + 0xE0));
+  CHECK_FALSE(Music::MatchesInitializer(Phase::kSongs, Music::kSongInit,
+                                        init.target, sp, init.instruction + 4, sp + 0xE0));
+  CHECK_FALSE(Music::MatchesInitializer(Phase::kPlaybackSongs, Music::kSongInit,
+                                        init.target, sp, init.instruction + 4, sp + 0xE4));
+  constexpr uint32_t workspace = 0x200B18;
+  std::array<uint32_t, 7> words{0, 0x92A5A018, 0, 0, 1, 4, workspace};
+  CHECK(Music::MatchesSongInit(workspace, words, Phase::kPlaybackSongs));
+  CHECK_FALSE(Music::MatchesSongInit(workspace, words, Phase::kSongs));
+  words[4] = 6;
+  CHECK(Music::MatchesSongInit(workspace, words, Phase::kPlaybackSongs));
+  words[5] = 0xD;
+  CHECK_FALSE(Music::MatchesSongInit(workspace, words, Phase::kPlaybackSongs));
+}
+
+TEST_CASE("Stock music enumeration preserves the native owner and read windows",
+          "[kernel][native_media_owner][title_read_admission][music_query]") {
+  using Music = NativeMediaDashMusicQuery;
+  using Phase = Music::Phase;
+  using Owner = NativeXmsgProvenance;
+  for (const auto& link : {Music::kFirstRead, Music::kNextRead, Music::kCancel}) {
+    CHECK(Owner::IsDashMusicLink(link.function, link.instruction, link.word, link.target));
+    CHECK_FALSE(Owner::IsDashMusicLink(link.function, link.instruction, link.word ^ 1, link.target));
+    CHECK_FALSE(Owner::IsDashMusicLink(link.function, link.instruction, link.word, link.target + 4));
+  }
+  constexpr uint32_t owner = 0x40010000, buffer = 0x45610030, bytes = 0x4B12C0;
+  constexpr uint32_t overlap = owner + Music::kOverlap, sp = 0x70001000;
+  CHECK(Music::MatchesOwner(owner, overlap));
+  CHECK_FALSE(Music::MatchesOwner(owner, overlap + 4));
+  CHECK_FALSE(Music::MatchesOwner(0xFFFFFF00, 0x26C));
+  CHECK(Music::MatchesInitializer(Phase::kFirstFolders, kNativeMediaQueryInit,
+      0x92248198, sp - 0xE0, 0x923504B0, sp));
+  CHECK(Music::MatchesInitializer(Phase::kMoreFolders, kNativeMediaQueryInit,
+      0x92248198, sp - 0xE0, 0x923508E4, sp));
+  CHECK_FALSE(Music::MatchesInitializer(Phase::kMoreFolders, kNativeMediaQueryInit,
+      0x92248198, sp - 0xE0, 0x923504B0, sp));
+  CHECK(Music::MatchesInitializer(Phase::kSongs, Music::kSongInit,
+      0x92249568, sp - 0xE0, 0x92350788, sp));
+  CHECK_FALSE(Music::MatchesInitializer(Phase::kSongs, kNativeMediaQueryInit,
+      0x92248198, sp - 0xE0, 0x923508E4, sp));
+  CHECK_FALSE(Music::ContinuationPhase(1));
+  CHECK(Music::ContinuationPhase(2) == Phase::kMoreFolders);
+  CHECK(Music::ContinuationPhase(3) == Phase::kSongs);
+  CHECK(Music::MatchesWindow(Phase::kFirstFolders, buffer, bytes, 0, 0, buffer, bytes));
+  constexpr uint32_t prefix = 3 * kNativeMediaRowBytes;
+  CHECK(Music::MatchesWindow(Phase::kMoreFolders, buffer, bytes, 3, 0, buffer + prefix, bytes - prefix));
+  CHECK(Music::MatchesWindow(Phase::kSongs, buffer, bytes, 1, 2, buffer + prefix, bytes - prefix));
+  CHECK_FALSE(Music::MatchesWindow(Phase::kMoreFolders, buffer, bytes, 3, 0, buffer, bytes - prefix));
+  CHECK_FALSE(Music::MatchesWindow(Phase::kMoreFolders, buffer, bytes, 3, 0, buffer + prefix, bytes));
+  CHECK_FALSE(Music::MatchesWindow(Phase::kMoreFolders, buffer, bytes, 1, 2, buffer + prefix, bytes - prefix));
+  CHECK_FALSE(Music::MatchesWindow(Phase::kSongs, buffer, bytes, UINT32_MAX, UINT32_MAX, buffer, bytes));
+  CHECK_FALSE(Music::MatchesWindow(Phase::kFirstFolders, 0xFFFFFF00, bytes, 0, 0, 0xFFFFFF00, bytes));
+  CHECK_FALSE(Music::MatchesWindow(Phase::kSongs, buffer, Music::kSongRowBytes - 4,
+      0, 0, buffer, Music::kSongRowBytes - 4));
+
+  const auto workspace = buffer + 0x10000;
+  const std::array<uint32_t, 7> init{0, owner, 0, 0, 1, 0xD, workspace};
+  CHECK(Music::MatchesSongInit(workspace, init));
+  auto invalid = init;
+  invalid[2] = owner + 0x28;
+  CHECK_FALSE(Music::MatchesSongInit(workspace, invalid));
+  invalid = init;
+  invalid[5] = 4;
+  CHECK_FALSE(Music::MatchesSongInit(workspace, invalid));
+  invalid = init;
+  invalid[3] = 1;
+  invalid[4] = 0;
+  CHECK_FALSE(Music::MatchesSongInit(workspace, invalid));
+  invalid = init;
+  invalid[4] = 6;
+  CHECK_FALSE(Music::MatchesSongInit(workspace, invalid));
+  invalid[1] = 0;
+  invalid[2] = owner + 0x28;
+  CHECK(Music::MatchesSongInit(workspace, invalid));
+  constexpr uint32_t capacity = bytes - prefix, count = capacity / Music::kSongRowBytes;
+  const std::array<uint32_t, 8> factory{UINT32_MAX, kNativeMediaApp, Music::kSongRead,
+      Music::kSongClose, Music::kSongWorkspaceBytes, count, 0x20000001, owner + Music::kHandle};
+  CHECK(Music::MatchesSongCreate(factory));
+  const std::array<uint32_t, 6> header{kNativeMediaApp, Music::kSongRead,
+      Music::kSongClose, UINT32_MAX, count, 0x20000001};
+  const std::array<uint32_t, 6> args{0xF80001B0, 0, buffer + prefix, capacity, 0, overlap};
+  const auto request = NativeMediaTitleReadRequest::FromCountedBody(
+      Music::SongFamily(), workspace - kNativeMediaEnumHeaderBytes, header, factory, args);
+  REQUIRE(request);
+  CHECK(request->message() == Music::kSongRead);
+  CHECK(request->capacity() == capacity);
+  CHECK(NativeMediaTitleReadProvider::SourceLookupReturn(Music::kSongRead) == 0x81866B50);
+}
+
 TEST_CASE("Flash native media binds the wrapped 250 to its original browser record",
           "[kernel][native_media_owner][title_mode2][title_read_admission]") {
   using Owner = NativeXmsgProvenance;

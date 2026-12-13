@@ -415,21 +415,22 @@ class ProfileManager {
   }
   bool IsAnyProfileSignedIn() const;
 
-  // Short, nonblocking namespace/profile reservation. It owns only locks and
-  // authorizes pure admission closure, never IO, callbacks or owner teardown.
+  // Short host namespace/profile reservation for one registered format source.
+  // It owns only locks and authorizes admission closure, never IO, callbacks,
+  // or owner teardown. Call from outside the guest critical region.
   class ManagedFormatIdleReservation final {
    public:
     ~ManagedFormatIdleReservation() = default;
    private:
     friend class ProfileManager;
     explicit ManagedFormatIdleReservation(std::recursive_mutex& mutex)
-        : profiles_(mutex, std::try_to_lock),
+        : profiles_(mutex, std::defer_lock),
           namespace_(xe::global_critical_region::AcquireDeferred()) {}
     std::unique_lock<std::recursive_mutex> profiles_;
     xe::global_unique_lock_type namespace_;
   };
   std::unique_ptr<ManagedFormatIdleReservation> TryReserveIdleForManagedFormat(
-      std::error_code&);
+      std::string_view source_id, std::error_code&);
 
 
   std::filesystem::path GetProfileContentPath(

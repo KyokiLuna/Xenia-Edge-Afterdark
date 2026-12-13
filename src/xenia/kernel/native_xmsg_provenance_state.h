@@ -73,6 +73,12 @@ struct NativeXmsgProvenance::Capture::Record {
   bool tls_returned = false;
  };
  std::optional<MediaVideoStart> media_video_start;
+ struct MusicProcessCall {
+  NativeMediaDashMusicTransport::Packet words;
+  std::optional<uint32_t> process_status, schedule_status;
+  bool envelope_free_entered = false;
+ };
+ std::optional<MusicProcessCall> music_process;
  bool UsesPrivateWait() const noexcept { return imported_start || media_video_start; }
  void CountDashLifetime() noexcept;
  ~Record();

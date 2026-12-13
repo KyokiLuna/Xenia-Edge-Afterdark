@@ -991,6 +991,49 @@ TEST_CASE(
   Rejected(p, Plan::Error::kInvalidOverlayControl);
 }
 
+TEST_CASE("A frame can disable the old overlay before its remaining draws",
+          "[graphics][native_frame_command_plan][native_overlay]") {
+  Primary p;
+  p.Prepare();
+  const auto first_draw = p.Draw();
+  const auto disable = p.OverlayEnable(0);
+  const auto next_draw = p.Draw();
+  p.CopyFlush();
+  SECTION("display state changes at the native unlock") {
+    const auto result = Plan::Analyze(p.Bytes());
+    REQUIRE(result);
+    CHECK_FALSE(result.plan->is_overlay_control());
+    const auto& program = result.plan->native_overlay_program();
+    REQUIRE(program);
+    REQUIRE(program->transactions().size() == 1);
+    const auto& transaction = program->transactions().front();
+    CHECK(first_draw < transaction.lock_packet_dword_offset);
+    CHECK(transaction.unlock_packet_dword_offset < next_draw);
+    using Field = NativeOverlayState::Field;
+    NativeOverlayState display;
+    display.Set(Field::kEnable, 1);
+    CHECK(program->ApplyAtPacket(disable, display));
+    CHECK(display.enable == 1);
+    CHECK(program->ApplyAtPacket(transaction.unlock_packet_dword_offset,
+                                 display));
+    CHECK(display.enable == 0);
+  }
+  SECTION("a partial frame cannot publish a disable") {
+    p.words.resize(next_draw);
+    Rejected(p, Plan::Error::kInvalidOverlayControl);
+  }
+  SECTION("an early enable is still refused") {
+    p.words[disable + 7] = 1;
+    Rejected(p, Plan::Error::kInvalidOverlayControl);
+  }
+  SECTION("a repeated inline disable is unqualified") {
+    const auto copy = std::vector<uint32_t>(p.words.begin() + disable,
+                                            p.words.begin() + disable + 10);
+    p.words.insert(p.words.begin() + disable, copy.begin(), copy.end());
+    Rejected(p, Plan::Error::kInvalidOverlayControl);
+  }
+}
+
 TEST_CASE(
     "Overlay enable groups reject missing nested or malformed transactions",
     "[graphics][native_frame_command_plan][native_overlay]") {

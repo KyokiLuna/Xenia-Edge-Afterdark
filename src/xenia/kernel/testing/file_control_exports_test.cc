@@ -13,12 +13,15 @@
 #include <filesystem>
 #include <initializer_list>
 #include <memory>
+#include <limits>
 #include <string>
 #include <stdexcept>
 #include <new>
+#include <optional>
 #include <utility>
 #include <cstring>
 #include "third_party/catch/include/catch.hpp"
+#include "xenia/base/clock.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/memory.h"
 #include "xenia/base/platform.h"
@@ -328,6 +331,98 @@ class FileInfoFixture {
   object_ref<XFile> file;
   object_ref<XIOCompletion> port;
 };
+}
+
+TEST_CASE("Completion port keeps the signed NT timeout and publishes one packet",
+          "[kernel][file_control][abi][completion_port]") {
+  FileInfoFixture fixture;
+  const auto* remove = fixture.emulator->export_resolver()->GetExportByOrdinal(
+      "xboxkrnl.exe", 0xF4);
+  REQUIRE(remove);
+  REQUIRE(remove->is_implemented());
+  REQUIRE(remove->function_data.trampoline);
+
+  constexpr uint32_t key_offset = 0x20;
+  constexpr uint32_t context_offset = 0x24;
+  constexpr uint32_t status_offset = 0x28;
+  constexpr uint32_t timeout_offset = 0x38;
+  constexpr uint32_t untouched = 0xA5A5A5A5;
+  std::memset(fixture.Page() + key_offset, 0xA5, 16);
+  auto read = [&](uint32_t offset) {
+    return xe::load_and_swap<uint32_t>(fixture.Page() + offset);
+  };
+  auto call = [&](uint32_t handle, std::optional<int64_t> timeout) {
+    PPCContext context{};
+    context.virtual_membase = fixture.emulator->memory()->virtual_membase();
+    context.r[1] = FileInfoFixture::kPage + 0x800;
+    context.r[3] = handle;
+    context.r[4] = FileInfoFixture::kPage + key_offset;
+    context.r[5] = FileInfoFixture::kPage + context_offset;
+    context.r[6] = FileInfoFixture::kPage + status_offset;
+    if (timeout) {
+      context.r[7] = FileInfoFixture::kPage + timeout_offset;
+      xe::store_and_swap<uint64_t>(fixture.Page() + timeout_offset,
+                                   static_cast<uint64_t>(*timeout));
+    }
+    remove->function_data.trampoline(&context);
+    return uint32_t(context.r[3]);
+  };
+
+  const uint32_t handle = fixture.port->handle();
+  XIOCompletion::IONotification packet{0x10203040, 0x50607080,
+                                        X_STATUS_CANCELLED, 37};
+  // Bound these cases if the large truncated wait is reintroduced.
+  auto call_with_rescue = [&](int64_t timeout) {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool finished = false;
+    std::jthread rescue([&] {
+      std::unique_lock lock(mutex);
+      if (!cv.wait_for(lock, std::chrono::milliseconds(500),
+                       [&] { return finished; })) {
+        fixture.port->QueueNotification(packet);
+      }
+    });
+    const auto result = call(handle, timeout);
+    {
+      std::lock_guard lock(mutex);
+      finished = true;
+    }
+    cv.notify_one();
+    return result;
+  };
+  SECTION("A short relative deadline does not wait for the next packet") {
+    CHECK(call_with_rescue(-100000) == X_STATUS_TIMEOUT);
+    CHECK(read(key_offset) == untouched);
+    CHECK(read(context_offset) == untouched);
+    CHECK(read(status_offset) == untouched);
+    CHECK(read(status_offset + 4) == untouched);
+  }
+  SECTION("An expired absolute time leaves output untouched") {
+    CHECK(call_with_rescue(int64_t(Clock::QueryGuestSystemTime()) - 100000) ==
+          X_STATUS_TIMEOUT);
+    CHECK(read(key_offset) == untouched);
+    CHECK(read(status_offset) == untouched);
+  }
+  SECTION("An invalid handle never writes output") {
+    CHECK(call(0xDEADBEEF, 0) == X_STATUS_INVALID_HANDLE);
+    CHECK(read(key_offset) == untouched);
+    CHECK(read(status_offset) == untouched);
+  }
+  SECTION("A queued packet is consumed and its status is published separately") {
+    for (const auto timeout : {std::optional<int64_t>{},
+                               std::optional<int64_t>{0},
+                               std::optional<int64_t>{
+                                   std::numeric_limits<int64_t>::min()}}) {
+      fixture.port->QueueNotification(packet);
+      REQUIRE(call(handle, timeout) == X_STATUS_SUCCESS);
+      CHECK(read(key_offset) == packet.key_context);
+      CHECK(read(context_offset) == packet.apc_context);
+      CHECK(read(status_offset) == packet.status);
+      CHECK(read(status_offset + 4) == packet.num_bytes);
+      CHECK(call(handle, 0) == X_STATUS_TIMEOUT);
+    }
+  }
 }
 
 TEST_CASE("Named file attributes resolve retained directories and nested mounts",

@@ -11,6 +11,7 @@
 #include <array>
 #include <charconv>
 #include <cstdlib>
+#include <optional>
 #include <utility>
 #include <functional>
 
@@ -871,36 +872,34 @@ DECLARE_XBOXKRNL_EXPORT2(NtSetIoCompletion, kFileSystem, kImplemented,
 dword_result_t NtRemoveIoCompletion_entry(
     dword_t handle, lpdword_t key_context, lpdword_t apc_context,
     pointer_t<X_IO_STATUS_BLOCK> io_status_block, lpqword_t timeout) {
-  X_STATUS status = X_STATUS_SUCCESS;
-  uint32_t info = 0;
-
-  auto port =
-      kernel_state()->object_table()->LookupObject<XIOCompletion>(handle);
+  auto* kernel = kernel_state();
+  auto port = kernel
+                  ? kernel->object_table()->LookupObject<XIOCompletion>(handle)
+                  : object_ref<XIOCompletion>{};
   if (!port) {
-    status = X_STATUS_INVALID_HANDLE;
+    return X_STATUS_INVALID_HANDLE;
   }
 
-  uint64_t timeout_ticks =
-      timeout ? static_cast<uint32_t>(*timeout)
-              : static_cast<uint64_t>(std::numeric_limits<int64_t>::min());
-  XIOCompletion::IONotification notification;
-  if (port->WaitForNotification(timeout_ticks, &notification)) {
-    if (key_context) {
-      *key_context = notification.key_context;
-    }
-    if (apc_context) {
-      *apc_context = notification.apc_context;
-    }
-
-    if (io_status_block) {
-      io_status_block->status = notification.status;
-      io_status_block->information = notification.num_bytes;
-    }
-  } else {
-    status = X_STATUS_TIMEOUT;
+  std::optional<int64_t> timeout_ticks;
+  if (timeout) {
+    timeout_ticks = static_cast<int64_t>(*timeout);
+  }
+  XIOCompletion::IONotification notification{};
+  if (!port->WaitForNotification(timeout_ticks, &notification)) {
+    return X_STATUS_TIMEOUT;
   }
 
-  return status;
+  if (key_context) {
+    *key_context = notification.key_context;
+  }
+  if (apc_context) {
+    *apc_context = notification.apc_context;
+  }
+  if (io_status_block) {
+    WriteIoStatus(io_status_block, notification.status, notification.num_bytes);
+  }
+
+  return X_STATUS_SUCCESS;
 }
 DECLARE_XBOXKRNL_EXPORT2(NtRemoveIoCompletion, kFileSystem, kImplemented,
                          kHighFrequency);

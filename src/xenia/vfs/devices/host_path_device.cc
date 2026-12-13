@@ -1014,9 +1014,10 @@ std::unique_ptr<HostPathEntry> HostPathDevice::PopulateChild(
       this, &parent, parent.host_path() / child_info.name, child_info));
 }
 
-X_STATUS HostPathDevice::PublishCreatedPackage(
+X_STATUS HostPathDevice::PublishCreatedPath(
     const std::filesystem::path& relative,
-    const std::shared_ptr<ManagedFileService>& raw_policy) try {
+    const std::shared_ptr<ManagedFileService>& raw_policy,
+    bool packed_leaf) try {
   if (!storage_ || read_only_ || canonical_mount_ ||
       global_critical_region::is_held_by_current_thread()) {
     return X_STATUS_ACCESS_DENIED;
@@ -1024,12 +1025,22 @@ X_STATUS HostPathDevice::PublishCreatedPackage(
   // The signed policy has already admitted the exact backing layout. An
   // ordinary read of its leaf would conflict with a retained publish fence.
   std::shared_ptr<const ManagedFileNamespaceView> raw_view;
+  std::unique_ptr<filesystem::FileHandle> packed;
   if (raw_policy) {
-    if (!collapse_content_packages_ ||
+    if (packed_leaf || !collapse_content_packages_ ||
         raw_policy->namespace_role() != ManagedFileService::NamespaceRole::kRawFolderProjection ||
         raw_policy->backing_path() != host_path_ / relative ||
         !(raw_view = raw_policy->NamespaceView(*this))) {
       return X_STATUS_ACCESS_DENIED;
+    }
+  } else if (packed_leaf) {
+    std::error_code error;
+    packed = storage_->OpenFile(relative, filesystem::FileAccess::kFileReadData,
+                                error);
+    if (!packed) { return HostStorageError(error); }
+    const auto info = packed->QueryInfo(error);
+    if (!info || error || !info->regular || info->directory) {
+      return X_STATUS(0xC0000102);  // STATUS_FILE_CORRUPT_ERROR
     }
   } else {
     std::error_code error;
@@ -1055,7 +1066,10 @@ X_STATUS HostPathDevice::PublishCreatedPackage(
       child->ApplyManagedNamespaceView();
     } else {
       const auto info = filesystem::GetInfo(physical);
-      if (!info || info->type != filesystem::FileInfo::Type::kDirectory) {
+      const auto expected_type = packed_leaf && physical == host_path_ / relative
+          ? filesystem::FileInfo::Type::kFile
+          : filesystem::FileInfo::Type::kDirectory;
+      if (!info || info->type != expected_type) {
         return X_STATUS_OBJECT_PATH_NOT_FOUND;
       }
       child = PopulateChild(*parent, *info, descend);
@@ -1086,7 +1100,7 @@ X_STATUS HostPathDevice::PublishCreatedPackage(
   // Release any third-party policy only after dropping namespace ownership.
   std::shared_ptr<ManagedFileService> current_policy;
   auto lock = global_critical_region_.Acquire();
-  if (!root_entry_ || namespace_retiring() || storage_->retiring()) {
+  if (!root_entry_ || !storage_ || namespace_retiring() || storage_->retiring()) {
     return X_STATUS(0xC000009D);  // STATUS_DEVICE_NOT_CONNECTED
   }
   if (raw_policy) {
@@ -1123,6 +1137,35 @@ X_STATUS HostPathDevice::PublishCreatedPackage(
   return X_STATUS_SUCCESS;
 } catch (const std::bad_alloc&) {
   return X_STATUS_NO_MEMORY;
+}
+
+X_STATUS HostPathDevice::RemoveRetainedFile(
+    const std::filesystem::path& relative,
+    const std::shared_ptr<const filesystem::HostStorageFileLease>& retained) {
+  auto lock = global_critical_region_.Acquire();
+  if (!root_entry_ || !storage_ || namespace_retiring() || storage_->retiring()) {
+    return X_STATUS(0xC000009D);  // STATUS_DEVICE_NOT_CONNECTED
+  }
+  auto* entry = dynamic_cast<HostPathEntry*>(ResolvePath(xe::path_to_utf8(relative)));
+  if (!entry || !entry->parent() || entry->host_path() != host_path_ / relative) {
+    return X_STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  if (read_only_ || !entry->allows_namespace_mutation() ||
+      ProtectsManagedFile(entry->host_path(), true)) {
+    return X_STATUS_ACCESS_DENIED;
+  }
+  if (entry->has_open_files()) {
+    return HostStorageError(std::make_error_code(std::errc::device_or_resource_busy));
+  }
+  if (const auto error = storage_->RemoveRetainedFile(relative, retained)) {
+    return HostStorageError(error);
+  }
+  auto* parent = static_cast<HostPathEntry*>(entry->parent());
+  std::erase_if(parent->children_, [entry](const auto& child) {
+    return entry == child.get();
+  });
+  parent->Touch();
+  return X_STATUS_SUCCESS;
 }
 
 void HostPathDevice::PopulateEntry(HostPathEntry* parent_entry) {

@@ -441,6 +441,7 @@ class X64Emitter : public Xbyak::CodeGenerator {
 
   FunctionDebugInfo* debug_info_ = nullptr;
   uint32_t debug_info_flags_ = 0;
+  uint32_t dash_import_secondary_return_offset_ = 0;
   size_t coverage_offset_ = 0;
   uint32_t coverage_start_address_ = 0;
   uint32_t coverage_instruction_count_ = 0;

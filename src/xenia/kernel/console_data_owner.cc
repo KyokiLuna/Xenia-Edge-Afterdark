@@ -7,7 +7,7 @@
 #include <vector>
 namespace xe::kernel {
 namespace {
-#if XE_PLATFORM_LINUX
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
 // Software ownership and format marker, not a secret or a host security token.
 // Portable across deliberate copies of a storage directory. HostStorageRoot
 // separately pins and checks the actual live directory/mount generation.
@@ -24,10 +24,10 @@ ConsoleDataOwner::Open(std::shared_ptr<filesystem::HostStorageRoot> parent,
   if (error) {
     return owner;
   }
-#if !XE_PLATFORM_LINUX
+#if !XE_PLATFORM_LINUX && !XE_PLATFORM_MAC
   static_cast<void>(parent);
-  // The shared protection primitive cannot yet prove mount equivalence on
-  // other platforms. Preserve their storage without creating console files.
+  // Console data needs the native private-directory protection and durable
+  // owner lock. Preserve existing storage where those are unavailable.
   error = std::make_error_code(std::errc::operation_not_supported);
   return owner;
 #else
@@ -35,6 +35,14 @@ ConsoleDataOwner::Open(std::shared_ptr<filesystem::HostStorageRoot> parent,
     error = std::make_error_code(std::errc::permission_denied);
     return owner;
   }
+#if XE_PLATFORM_MAC
+  // Prove the mounted volume and pinned ancestry before creating the
+  // private directory. ProtectFlat subsequently checks the console child.
+  static_cast<void>(parent->IntentRootIdentity(error));
+  if (error) {
+    return owner;
+  }
+#endif
   bool created = false;
   auto raw = parent->Subroot(kDirectory, false, error);
   if (!raw && error == std::errc::no_such_file_or_directory) {

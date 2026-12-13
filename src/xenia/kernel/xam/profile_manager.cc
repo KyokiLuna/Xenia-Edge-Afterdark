@@ -776,7 +776,8 @@ bool ProfileManager::LoadAccountInternal(
 }
 
 std::unique_ptr<ProfileManager::ManagedFormatIdleReservation>
-ProfileManager::TryReserveIdleForManagedFormat(std::error_code& error) {
+ProfileManager::TryReserveIdleForManagedFormat(std::string_view source_id,
+                                               std::error_code& error) {
   error.clear();
   ReapReleasedProfileReads();
   if (xe::global_critical_region::is_held_by_current_thread()) {
@@ -785,11 +786,7 @@ ProfileManager::TryReserveIdleForManagedFormat(std::error_code& error) {
   // Drop only actually drained Account device owners outside metadata/GCRC.
   std::vector<std::shared_ptr<ProfileAccountIdentity>> released_owners;
   {
-    std::unique_lock lock(profile_mount_mutex_, std::try_to_lock);
-    if (!lock.owns_lock()) {
-      error = std::make_error_code(std::errc::device_or_resource_busy);
-      return {};
-    }
+    std::lock_guard lock(profile_mount_mutex_);
     for (auto& identity : retired_account_identities_) {
       if (identity->writes_drained()) { released_owners.push_back(std::move(identity)); }
     }
@@ -798,23 +795,37 @@ ProfileManager::TryReserveIdleForManagedFormat(std::error_code& error) {
   released_owners.clear();
   auto reservation = std::unique_ptr<ManagedFormatIdleReservation>(
       new ManagedFormatIdleReservation(profile_mount_mutex_));
-  if (!reservation->profiles_.owns_lock() ||
-      !reservation->namespace_.try_lock()) {
-    error = std::make_error_code(std::errc::device_or_resource_busy); return {};
-  }
-  for (const auto& identity : retired_account_identities_) {
-    if (!identity->writes_drained()) {
-      error = std::make_error_code(std::errc::device_or_resource_busy);
-      return {};
+  // The Format worker may overlap a short namespace update. Acquire both
+  // metadata locks without waiting on either while owning the other. Only
+  // actual selected-source owners below can report a profile conflict.
+  std::lock(reservation->namespace_, reservation->profiles_);
+  const auto owns_source = [source_id](const auto& owner) {
+    return owner && owner->storage()->source_id() == source_id;
+  };
+  const auto entry_owns_source = [&](const auto& entry) {
+    return owns_source(entry.second);
+  };
+  const auto deletion_may_use_source = [source_id](const auto& entry) {
+    const auto& deletion = entry.second;
+    if (deletion->source) {
+      return deletion->source->source.id == source_id;
     }
-  }
-  // Initial scope is deliberately idle-only. Retired models may still own
-  // redo/publication leases, so their presence is a truthful BUSY as well.
-  if (!logged_profiles_.empty() || preparing_slots_.any() ||
-      !preparing_profiles_.empty() || !retiring_profiles_.empty() ||
-      !profile_mounts_.empty() || !gpd_models_.empty() ||
-      !retired_gpd_models_.empty()) {
-    error = std::make_error_code(std::errc::device_or_resource_busy); return {};
+    return !deletion->metadata || deletion->metadata->source_id() == source_id;
+  };
+  // Account, GPD and mount owners identify the source used by an active or
+  // retiring profile. A preparation can still be choosing its source, so
+  // retain the short exclusion while its actual origin is unresolved.
+  if (preparing_slots_.any() || !preparing_profiles_.empty() ||
+      std::ranges::any_of(retiring_profiles_, deletion_may_use_source) ||
+      std::ranges::any_of(profile_mounts_, [&](const auto& entry) {
+        return entry.second.source_id == source_id;
+      }) ||
+      std::ranges::any_of(account_identities_, entry_owns_source) ||
+      std::ranges::any_of(gpd_models_, entry_owns_source) ||
+      std::ranges::any_of(retired_account_identities_, owns_source) ||
+      std::ranges::any_of(retired_gpd_models_, owns_source)) {
+    error = std::make_error_code(std::errc::device_or_resource_busy);
+    return {};
   }
   return reservation;
 }

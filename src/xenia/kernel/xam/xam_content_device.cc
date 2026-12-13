@@ -406,11 +406,15 @@ dword_result_t XamContentGetLocalizedDeviceData_entry(
   produced.device_type = static_cast<uint32_t>(device_info->device_type);
   produced.total_bytes = device_info->total_bytes;
   produced.free_bytes = device_info->free_bytes;
-  // enforces name by device type
-  const std::u16string_view device_name =
-      XDeviceTypeMap.contains(device_info->device_type)
-          ? XDeviceTypeMap.at(device_info->device_type)
-          : u"Storage Device";
+  // A managed drive and its raw name.txt share the catalog label used by
+  // XamContentGetDeviceData and in the native storage list.
+  const auto fallback_name = XDeviceTypeMap.find(device_info->device_type);
+  const auto default_name = fallback_name == XDeviceTypeMap.end()
+                                ? u"Storage Device" : fallback_name->second;
+  const auto label = kernel_state()->content_manager()->sources().CachedManagedVolumeLabel(
+      device_info->source_volume);
+  const std::u16string_view device_name = label && !label->empty()
+      ? std::u16string_view(*label) : default_name;
 
   xe::string_util::copy_and_swap_truncating(
       produced.name_chars, device_name,

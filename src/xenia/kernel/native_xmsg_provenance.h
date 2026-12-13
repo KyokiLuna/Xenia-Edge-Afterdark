@@ -61,7 +61,8 @@ class NativeXmsgProvenance final {
     bool operator==(const PublicInvocationFact&) const=default;
   };
   enum class ProducerForm {
-    kRequestWrapper, kDirectStart, kImportedStart, kMediaTitleStartEx, kMediaVideoStartEx
+    kRequestWrapper, kDirectStart, kImportedStart, kMediaTitleStartEx,
+    kMediaVideoStartEx, kMediaMusicProcessCall
   };
   struct ProducerFields {
     RootFact root;
@@ -186,6 +187,12 @@ class NativeXmsgProvenance final {
       NativeMediaDashVideoQuery::kInitImport.word,
       NativeMediaDashVideoQuery::kInit, 0x140,
       "5cfc9ad3013e884d7f5cb8747e339af4531696b7cc89553dcfddc89bd9fffd23"};
+  static constexpr DashQueryInitSite kDashSongInitSite{
+      NativeMediaDashMusicQuery::kSongInitImport.function,
+      NativeMediaDashMusicQuery::kSongInitImport.instruction,
+      NativeMediaDashMusicQuery::kSongInitImport.word,
+      NativeMediaDashMusicQuery::kSongInit, 0x144,
+      "49ce3f9bf53eddec1f02d159192b9348fc4c685ca74de93004cde1589386cd15"};
   static constexpr uint32_t kDashTitleReadCaller = 0x92293810;
   static constexpr uint32_t kDashTitleReadCall = 0x92293A7C;
   static constexpr uint32_t kDashTitleReadCallWord = 0x4857E0BD;
@@ -204,7 +211,9 @@ class NativeXmsgProvenance final {
                                              uint32_t word, uint32_t target) noexcept {
     return (function == kDashTitleCancelCaller && address == kDashTitleCancelCall &&
             word == kDashTitleCancelCallWord && target == kDashTitleCancelWrapper) ||
-           NativeMediaDashVideoQuery::kPublicCancel.Matches(function, address, word, target);
+           NativeMediaDashVideoQuery::kPublicCancel.Matches(function, address, word, target) ||
+           NativeMediaDashMusicQuery::kPlaybackCancel.Matches(function, address, word, target) ||
+           NativeMediaDashMusicQuery::kPlaybackClose.Matches(function, address, word, target);
   }
   static constexpr bool IsDashTitleCancelLink(uint32_t function, uint32_t address,
                                              uint32_t word, uint32_t target) noexcept {
@@ -215,12 +224,21 @@ class NativeXmsgProvenance final {
                                            uint32_t word, uint32_t target) noexcept {
     return (function == kDashTitleReadCaller && address == kDashTitleReadCall &&
             word == kDashTitleReadCallWord && target == kDashTitleReadWrapper) ||
-           NativeMediaDashVideoQuery::kPublicRead.Matches(function, address, word, target);
+           NativeMediaDashVideoQuery::kPublicRead.Matches(function, address, word, target) ||
+           NativeMediaDashMusicQuery::kPlaybackRead.Matches(function, address, word, target) ||
+           NativeMediaDashMusicPlaylist::kReadCall.Matches(function, address, word, target);
   }
   static constexpr bool IsDashTitleReadTail(uint32_t function, uint32_t address,
                                            uint32_t word, uint32_t target) noexcept {
     return function == kDashTitleReadWrapper && address == kDashTitleReadTail &&
            word == kDashTitleReadTailWord && target == kDashTitleReadThunk;
+  }
+  static constexpr bool IsDashMusicLink(uint32_t function, uint32_t address,
+                                       uint32_t word, uint32_t target) noexcept {
+    using Music = NativeMediaDashMusicQuery;
+    return Music::kFirstRead.Matches(function, address, word, target) ||
+           Music::kNextRead.Matches(function, address, word, target) ||
+           Music::kCancel.Matches(function, address, word, target);
   }
 
   // Enable the linked witness and selected-read preparation together only
@@ -231,7 +249,8 @@ class NativeXmsgProvenance final {
     return function == kDashImportThunk || function == kDashQueryInitThunk ||
            (kDashTitleReadOwnsRetirement &&
             (function == kDashTitleReadThunk || function == kDashTitleCancelThunk ||
-             function == NativeMediaDashVideoStart::kThunk));
+             function == NativeMediaDashVideoStart::kThunk ||
+             function == NativeMediaDashMusicTransport::kThunk));
   }
   static constexpr bool HooksDashTitleCancelEntry(uint32_t function) noexcept {
     return kDashTitleReadOwnsRetirement && function == kDashTitleCancelWrapper;
@@ -243,15 +262,31 @@ class NativeXmsgProvenance final {
   static constexpr bool IsDashImportLink(uint32_t function, uint32_t address,
                                         uint32_t word, uint32_t target) noexcept {
     if (target == kDashImportThunk) {
+      if (const auto* site = NativeMediaDashMusicControl::ForInstruction(address)) {
+        return site->link.Matches(function, address, word, target);
+      }
       return function == kDashImportCaller && address == kDashImportInstruction &&
              word == kDashImportInstructionWord;
     }
     if (kDashTitleReadOwnsRetirement &&
         (NativeMediaDashVideoQuery::kInitImport.Matches(function, address, word, target) ||
+         NativeMediaDashMusicQuery::kSongInitImport.Matches(function, address, word, target) ||
+         NativeMediaDashMusicPlaylist::kInitImport.Matches(function, address, word, target) ||
+         NativeMediaDashMusicPlaylist::kStateImport.Matches(function, address, word, target) ||
          NativeMediaDashVideoStart::MatchesLink(function, address, word, target))) {
       return true;
     }
+    if (target == NativeMediaDashMusicTransport::kThunk) {
+      const auto* site = NativeMediaDashMusicTransport::ForInstruction(address);
+      return site && site->link.Matches(function, address, word, target);
+    }
+    if (target == NativeMediaDashMusicSetup::kThunk) {
+      const auto* site = NativeMediaDashMusicSetup::ForInstruction(address);
+      return site && site->link.Matches(function, address, word, target);
+    }
     if (target == kDashQueryInitThunk) {
+      if (const auto* site = NativeMediaDashMusicStatus::ForInstruction(address))
+        return site->link.Matches(function, address, word, target);
       for (const auto& site : kDashQueryInitSites) {
         if (function == site.function && address == site.instruction &&
             word == site.word) return true;
@@ -349,7 +384,19 @@ class NativeXmsgProvenance final {
   static bool MatchesDashHostCallReturn(uint64_t base, size_t bytes,
                                      uint32_t offset, uint64_t actual) noexcept;
   static bool TryDashQueryInit(void*, const cpu::GuestFunction&, uint64_t host_return) noexcept;
-  static bool MatchesDashVideoFactory(void*, uint32_t output) noexcept;
+  static bool TryDashMusicControl(void*, const cpu::GuestFunction&,
+                                  uint64_t host_return) noexcept;
+  static bool TryDashMusicSetup(void*, const cpu::GuestFunction&,
+                               uint64_t host_return) noexcept;
+  static bool TryDashMusicPlaylist(void*, const cpu::GuestFunction&,
+                                   uint64_t host_return) noexcept;
+  static bool TryDashMusicPlayerCall(void*, const cpu::GuestFunction&,
+                                     uint64_t host_return) noexcept;
+  static std::optional<Capture> BeginDashMusicProcessCall(void*,
+      const FrameFact&, const ModuleFact&, const NativeMediaDashMusicTransport::Site&,
+      uint32_t payload, const NativeMediaDashMusicTransport::Packet&) noexcept;
+  static void NotifyDashMusicProcessRetired(const Capture&) noexcept;
+  static bool MatchesDashQueryFactory(void*, uint32_t output, uint32_t message) noexcept;
   static std::unique_ptr<DashImportBranch> DashImportFromJitReturn(
       void*, const cpu::GuestFunction& actual_extern, uint64_t host_return) noexcept;
   struct DashTitleReadBranch {
@@ -361,7 +408,8 @@ class NativeXmsgProvenance final {
     std::array<uint32_t, 6> arguments;
     bool video_owner = false;
     uint32_t video_phase = 0, video_row_count = 0;
-    bool consumes_video_folder_result = false;
+    bool consumes_folder_result = false;
+    std::optional<NativeMediaDashMusicQuery::Phase> music_phase;
   };
   static std::optional<DashTitleReadBranch> DashTitleReadFromJitReturn(
       void*, const cpu::GuestFunction& actual_extern, uint64_t host_return) noexcept;
@@ -424,6 +472,8 @@ class NativeXmsgProvenance final {
     FrameFact frame;
     uint32_t browser, record_offset, record, overlap;
     bool video_owner = false;
+    bool music_owner = false;
+    bool music_playback = false;
   };
   struct DashTitleCancelEntryFact {
     ModuleFact title;
@@ -434,6 +484,7 @@ class NativeXmsgProvenance final {
     const void* thread;
     uint32_t browser, record_offset, record, overlap;
     bool video_owner = false;
+    bool music_playback = false;
   };
   static std::optional<DashTitleCancelEntryFact>& DashTitleCancelEntryCell() noexcept;
   static bool BindDashTitleReadCancel(void*, const Capture&, const DashTitleCancelBranch&) noexcept;

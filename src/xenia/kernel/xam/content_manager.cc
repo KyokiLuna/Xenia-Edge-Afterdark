@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <new>
 #include <set>
+#include <shared_mutex>
 #include <span>
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/utfcpp/source/utf8.h"
@@ -27,6 +28,7 @@
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/guest_io_buffer.h"
+#include "xenia/kernel/xam/legacy_title_update_import.h"
 #include "xenia/kernel/xam/legacy_title_update_name.h"
 #include "xenia/kernel/xam/local_profile_initial_recipe.h"
 #include "xenia/kernel/xam/profile_manager.h"
@@ -45,6 +47,7 @@
 #include "xenia/vfs/devices/xcontent_container_device.h"
 #include "xenia/vfs/devices/xcontent_devices/stfs_container_device.h"
 #include "xenia/vfs/host_storage_errors.h"
+#include "xenia/vfs/stfs_transfer_source.h"
 
 DECLARE_int32(license_mask);
 
@@ -54,6 +57,10 @@ namespace xam {
 
 struct ContentManager::ManagedFormat::Owners {
   std::mutex registration, mutex;
+  // Format handles can outlive their manager. Only the mount publication
+  // needs the live manager and VFS; acquire this lease for that call alone.
+  std::shared_mutex mount_owner_mutex;
+  ContentManager* mount_owner = nullptr;
   bool closed = false, catalog = false;
   std::atomic<bool> ready{true};
   struct Registration {
@@ -83,6 +90,8 @@ struct ContentManager::ManagedFormat::Impl {
   std::unique_ptr<filesystem::ManagedVolumeFormatHandoff> volume;
   std::error_code error;
   bool finished = false, preparing = true, ready_formatted = false;
+  bool restore_mounts = false, source_published = false;
+  std::error_code retirement_error;
   std::atomic<bool> canceled{false};
   std::optional<Owners::Registration> recovery_config;
   std::function<std::unique_ptr<ContentSourceRegistry::ManagedTransition>(
@@ -437,6 +446,15 @@ std::unique_ptr<ContentManager::RootAdmission> ContentManager::ClaimRootName(
   return admission;
 }
 
+struct ContentManager::PackageAdmissionState {
+  struct Pending { size_t readers = 0; bool mutation = false; };
+  std::mutex mutex;
+  std::map<std::filesystem::path, Pending> pending;
+  std::map<std::pair<uint32_t, uint32_t>,
+           std::shared_ptr<BorrowedPackageSelection>> cache_descriptors;
+  bool closed = false;
+};
+
 struct ContentManager::PackageAdmission {
   std::shared_ptr<PackageAdmissionState> state;
   std::filesystem::path path;
@@ -461,22 +479,60 @@ std::shared_ptr<ContentManager::PackageAdmission> ContentManager::ClaimPackagePa
   // state contains no filesystem owner and is never locked across I/O/callbacks.
   auto map_lock = global_critical_region_.Acquire();
   std::lock_guard lock(package_admissions_->mutex);
+  if (!CanClaimPackagePath(*result, diagnostic)) { return {}; }
+  auto& slot = package_admissions_->pending[path];
+  if (mutation) { slot.mutation = true; } else { ++slot.readers; }
+  result->active = true;
+  return result;
+}
+
+bool ContentManager::CanClaimPackagePath(
+    const PackageAdmission& claim,
+    BorrowedContentMountDiagnostic* diagnostic) const {
+  const auto& path = claim.path;
+  const bool mutation = claim.mutation;
   if (ObserveBorrowedPredicate(diagnostic,3,package_admissions_->closed)) {
-    if(diagnostic)diagnostic->Fail(__LINE__,X_ERROR_SHARING_VIOLATION); return {}; }
+    if(diagnostic)diagnostic->Fail(__LINE__,X_ERROR_SHARING_VIOLATION); return false; }
   const auto pending = package_admissions_->pending.find(path);
   if(diagnostic){diagnostic->available|=64;
     diagnostic->readers=pending!=package_admissions_->pending.end()?pending->second.readers:0;}
   if (ObserveBorrowedPredicate(diagnostic,4,pending != package_admissions_->pending.end()) &&
       (ObserveBorrowedPredicate(diagnostic,5,pending->second.mutation) ||
        (mutation && ObserveBorrowedPredicate(diagnostic,6,pending->second.readers)))) {
-    if(diagnostic)diagnostic->Fail(__LINE__,X_ERROR_SHARING_VIOLATION); return {}; }
+    if(diagnostic)diagnostic->Fail(__LINE__,X_ERROR_SHARING_VIOLATION); return false; }
   if (mutation && std::ranges::any_of(open_packages_, [&](const auto& pair) {
         return pair.second->package_path().lexically_normal() == path;
-      })) { return {}; }
-  auto& slot = package_admissions_->pending[path];
-  if (mutation) { slot.mutation = true; } else { ++slot.readers; }
-  result->active = true;
-  return result;
+      })) { return false; }
+  return true;
+}
+
+std::array<std::shared_ptr<ContentManager::PackageAdmission>, 2>
+ContentManager::ClaimTransferPackages(
+    const std::filesystem::path& source,
+    const std::filesystem::path& destination, bool move) {
+  auto origin = std::make_shared<PackageAdmission>(
+      package_admissions_, source.lexically_normal(), move);
+  auto write = std::make_shared<PackageAdmission>(
+      package_admissions_, destination.lexically_normal(), true);
+  auto map_lock = global_critical_region_.Acquire();
+  std::lock_guard lock(package_admissions_->mutex);
+  if (origin->path == write->path || !CanClaimPackagePath(*origin, nullptr) ||
+      !CanClaimPackagePath(*write, nullptr)) {
+    return {};
+  }
+  auto& pending = package_admissions_->pending;
+  const auto [reader, inserted] = pending.try_emplace(origin->path);
+  try {
+    const auto writer = pending.try_emplace(write->path).first;
+    writer->second.mutation = true;
+  } catch (...) {
+    if (inserted) { pending.erase(reader); }
+    throw;
+  }
+  if (move) { reader->second.mutation = true; }
+  else { ++reader->second.readers; }
+  origin->active = write->active = true;
+  return {std::move(origin), std::move(write)};
 }
 
 struct ProfilePackageDeletion::Data final {
@@ -501,7 +557,8 @@ uint64_t ProfilePackageDeletion::xuid() const noexcept { return data_->xuid; }
 
 ContentManager::ContentManager(ReadOnlyCatalogTag,
                                const std::filesystem::path& root_path)
-    : root_path_(root_path),
+    : package_admissions_(std::make_shared<PackageAdmissionState>()),
+      root_path_(root_path),
       managed_owners_(std::make_shared<ManagedFormat::Owners>()),
       media_owner_(std::make_shared<MediaOwner>()),
       sources_(ContentSourceRegistry::Access::kReadOnlyCatalog) {
@@ -518,11 +575,13 @@ ContentManager::ContentManager(ReadOnlyCatalogTag,
 ContentManager::ContentManager(
     std::shared_ptr<const filesystem::ManagedStorageContext> storage_context,
     const std::filesystem::path& root_path, KernelState* guest_runtime)
-    : kernel_state_(guest_runtime),
+    : package_admissions_(std::make_shared<PackageAdmissionState>()),
+      kernel_state_(guest_runtime),
       storage_context_(std::move(storage_context)),
       root_path_(root_path),
       managed_owners_(std::make_shared<ManagedFormat::Owners>()),
       media_owner_(std::make_shared<MediaOwner>()) {
+  if (guest_runtime) { managed_owners_->mount_owner = this; }
   RegisterRequiredManagedSource(
       {"hdd", static_cast<uint32_t>(DummyDeviceId::HDD), DeviceType::HDD,
        ContentSourceKind::kManaged, root_path,
@@ -1383,7 +1442,38 @@ bool ContentManager::RegisterManagedSource(ContentSource source) {
            volume ? volume->error().message() : "missing owner");
     return false;
   }
-  return sources_.RegisterManaged(std::move(source), volume->identity(), volume);
+  if (!sources_.RegisterManaged(std::move(source), volume->identity(), volume)) {
+    return false;
+  }
+  registration.unlock();
+  std::vector<std::shared_ptr<const filesystem::ManagedVolumeAuthority>> peers;
+  {
+    std::lock_guard lock(managed_owners_->mutex);
+    for (const auto& [id, peer] : managed_owners_->volumes) {
+      if (peer && peer != volume && !peer->error() && peer->mutations() &&
+          (peer->mutations()->has_pending_move() ||
+           volume->mutations()->has_pending_move())) {
+        peers.push_back(peer);
+      }
+    }
+  }
+  for (const auto& peer : peers) {
+    if (peer->mutations()->has_pending_move()) {
+      const auto recovery = peer->mutations()->ResumeMoveRetirements(
+          *volume->mutations(), volume->content());
+      if (recovery) {
+        XELOGW("Managed Move retirement remains pending: {}", recovery.message());
+      }
+    }
+    if (volume->mutations()->has_pending_move()) {
+      const auto recovery = volume->mutations()->ResumeMoveRetirements(
+          *peer->mutations(), peer->content());
+      if (recovery) {
+        XELOGW("Managed Move retirement remains pending: {}", recovery.message());
+      }
+    }
+  }
+  return true;
 }
 namespace {
 folder_content_detail::PackageIdentity ContentPathIdentity(
@@ -1542,7 +1632,7 @@ X_STATUS ContentManager::PrepareNativeFolderPolicies(const ContentSourceState& s
 } catch (const std::bad_alloc&) { return X_STATUS_NO_MEMORY; }
   catch (...) { return X_STATUS_UNSUCCESSFUL; }
 
-X_STATUS ContentManager::MountManagedSourceDevices(const std::string& source_id) {
+X_STATUS ContentManager::MountManagedSourceDevices(const std::string& source_id) try {
   if (!kernel_state_ || global_critical_region::is_held_by_current_thread()) {
     return X_STATUS_INVALID_PARAMETER;
   }
@@ -1568,6 +1658,18 @@ X_STATUS ContentManager::MountManagedSourceDevices(const std::string& source_id)
   if (volume_path.empty() || !xe::utf8::equal_case(
           content_path, xe::utf8::join_guest_paths(volume_path, "Content"))) {
     return X_STATUS_NOT_SUPPORTED;
+  }
+  {
+    auto lock = global_critical_region_.Acquire();
+    const auto parent = fs->AcquireDevice(volume_path);
+    const auto child = fs->AcquireDevice(content_path);
+    if (parent && child && child->mount_parent() == parent &&
+        parent->storage_volume() == identity && child->storage_volume() == identity &&
+        !parent->namespace_retiring() && !child->namespace_retiring()) {
+      std::error_code error;
+      auto admission = sources_.TryAdmitSourceGeneration(*source, error);
+      return admission ? X_STATUS_SUCCESS : vfs::HostStorageError(error);
+    }
   }
   struct MountResources {
     ContentSourceState source;
@@ -1634,7 +1736,8 @@ X_STATUS ContentManager::MountManagedSourceDevices(const std::string& source_id)
   if (rollback_content) { rollback_content->Retire(); }
   if (rollback_volume) { rollback_volume->Retire(); }
   return result;
-}
+} catch (const std::bad_alloc&) { return X_STATUS_NO_MEMORY; }
+  catch (...) { return X_STATUS_UNSUCCESSFUL; }
 
 
 X_STATUS ContentManager::RefreshManagedContentView(const std::string& source_id) try {
@@ -1718,10 +1821,52 @@ ContentManager::ProfileIntents(const std::string& source_id) const {
   return volume && volume->profile_writable() ? volume->intents() : nullptr;
 }
 
-ContentManager::~ContentManager() {
+std::error_code ContentManager::RenameStorageDevice(
+    uint32_t device_id, std::u16string_view name) try {
+  if (global_critical_region::is_held_by_current_thread()) {
+    return std::make_error_code(std::errc::operation_would_block);
+  }
+  std::unique_lock registration(managed_owners_->registration, std::try_to_lock);
+  if (!registration.owns_lock()) {
+    return std::make_error_code(std::errc::device_or_resource_busy);
+  }
+  const auto source = sources_.WritableSource(device_id);
+  if (!source || source->source.kind != ContentSourceKind::kManaged ||
+      !source->volume || !source->storage_volume) {
+    return std::make_error_code(std::errc::no_such_device);
+  }
   {
-    std::lock_guard lock(package_admissions_->mutex);
-    package_admissions_->closed = true;
+    std::lock_guard owners(managed_owners_->mutex);
+    const auto current = managed_owners_->volumes.find(source->source.id);
+    if (managed_owners_->closed || current == managed_owners_->volumes.end() ||
+        current->second != source->volume) {
+      return std::make_error_code(std::errc::no_such_device);
+    }
+    if (managed_owners_->pending.contains(source->source.id)) {
+      return std::make_error_code(std::errc::device_or_resource_busy);
+    }
+  }
+  std::shared_ptr<vfs::HostPathDevice> mount;
+  if (kernel_state_) {
+    auto* fs = kernel_state_->file_system();
+    mount = std::dynamic_pointer_cast<vfs::HostPathDevice>(
+        fs->AcquireDevice(source->source.guest_volume_root));
+    if (!mount) { return std::make_error_code(std::errc::no_such_device); }
+  }
+  const auto error = sources_.RenameManagedVolume(*source, name, mount);
+  registration.unlock();
+  if (!error && kernel_state_) {
+    kernel_state_->BroadcastNotification(kXNotificationSystemStorageDevicesChanged, 0);
+  }
+  return error;
+} catch (const std::bad_alloc&) { return std::make_error_code(std::errc::not_enough_memory); }
+  catch (...) { return std::make_error_code(std::errc::io_error); }
+
+ContentManager::~ContentManager() {
+  RetireCachedTitleUpdateDescriptors();
+  {
+    std::unique_lock lock(managed_owners_->mount_owner_mutex);
+    managed_owners_->mount_owner = nullptr;
   }
   {
     std::lock_guard lock(managed_owners_->mutex);
@@ -1879,14 +2024,38 @@ ContentManager::BeginIdleManagedFormatExpected(const std::string& id,
     return {};
   }
   std::unique_ptr<ProfileManager::ManagedFormatIdleReservation> idle;
+  vfs::VirtualFileSystem* fs = nullptr;
+  std::unique_ptr<vfs::VirtualFileSystem::DeviceRetirement> mounts;
   if (kernel_state_) {
     auto* xam = kernel_state_->xam_state();
     auto* profiles = xam ? xam->profile_manager() : nullptr;
     if (!profiles) {
       error = std::make_error_code(std::errc::device_or_resource_busy); return {};
     }
-    idle = profiles->TryReserveIdleForManagedFormat(error);
+    idle = profiles->TryReserveIdleForManagedFormat(id, error);
     if (!idle) { return {}; }
+    fs = kernel_state_->file_system();
+    const auto parent = fs->AcquireDevice(source->source.guest_volume_root);
+    const auto child = fs->AcquireDevice(source->source.guest_root);
+    if (parent || child) {
+      const auto& identity = source->storage_volume;
+      if (!identity || !parent || !child || parent->namespace_retiring() ||
+          child->namespace_retiring() || parent->storage_volume() != identity ||
+          child->storage_volume() != identity || child->mount_parent() != parent) {
+        error = std::make_error_code(std::errc::device_or_resource_busy);
+        return {};
+      }
+      X_STATUS status;
+      mounts = fs->PrepareDeviceRetirement(parent, true, status);
+      // The two base mounts own the lease being handed off. Live package
+      // descendants remain the caller's responsibility to close first.
+      if (!mounts || mounts->devices().size() != 2 ||
+          XFAILED(fs->ValidateDeviceRetirement(*mounts, true))) {
+        error = std::make_error_code(std::errc::device_or_resource_busy);
+        return {};
+      }
+      impl->restore_mounts = true;
+    }
   }
   std::vector<std::shared_ptr<const filesystem::ManagedVolumeAuthority>> detached;
   detached.reserve(3);
@@ -1911,6 +2080,13 @@ ContentManager::BeginIdleManagedFormatExpected(const std::string& id,
     if (!impl->registry) {
       managed_owners_->pending.erase(id); return {};
     }
+    // The same namespace lock still protects the verified graph and claims.
+    if (mounts) {
+      const auto status = fs->CommitDeviceRetirement(*mounts);
+      if (XFAILED(status)) {
+        impl->retirement_error = std::make_error_code(std::errc::state_not_recoverable);
+      }
+    }
     impl->volume->ClosePublishedPublicView();
     detached.push_back(std::move(current->second));
     managed_owners_->volumes.erase(current);
@@ -1918,6 +2094,10 @@ ContentManager::BeginIdleManagedFormatExpected(const std::string& id,
   }
   idle.reset();  // Release namespace/profile guards BEFORE any destruction/IO.
   registration.unlock();
+  if (mounts && !impl->retirement_error && XFAILED(fs->RetireDeviceBackings(*mounts))) {
+    impl->retirement_error = std::make_error_code(std::errc::state_not_recoverable);
+  }
+  mounts.reset();  // The exact retired root also pins its former mount capsule.
   source->volume.reset();
   volume.reset();
   detached.clear();  // Actual source/intent leases release outside all locks.
@@ -1944,6 +2124,7 @@ ContentManager::InspectManagedFormatRecovery(const std::string& id,
   ManagedFormat::Owners::Registration config;
   auto impl = std::make_shared<ManagedFormat::Impl>();
   impl->source_id = id;
+  impl->restore_mounts = kernel_state_ != nullptr;
   std::shared_ptr<const filesystem::ManagedVolumeAuthority> detached;
   {
     std::lock_guard lock(managed_owners_->mutex);
@@ -1964,7 +2145,7 @@ ContentManager::InspectManagedFormatRecovery(const std::string& id,
     if (!profiles) {
       error = std::make_error_code(std::errc::device_or_resource_busy); return {};
     }
-    idle = profiles->TryReserveIdleForManagedFormat(error);
+    idle = profiles->TryReserveIdleForManagedFormat(id, error);
     if (!idle) { return {}; }
   }
   {
@@ -2022,6 +2203,10 @@ ContentManager::ManagedFormat::Execute() {
     busy.error = std::make_error_code(std::errc::device_or_resource_busy); return busy;
   }
   if (impl_->finished) { return impl_->receipt; }
+  if (impl_->retirement_error) {
+    impl_->receipt.error = impl_->retirement_error;
+    return impl_->receipt;
+  }
   {
     std::lock_guard lock(owners_->mutex);
     if (owners_->closed) { impl_->canceled.store(true, std::memory_order_release); }
@@ -2052,29 +2237,7 @@ ContentManager::ManagedFormat::Execute() {
   if (next && !next->error()) {
     if (!retry_publication) { impl_->ready_formatted = !unchanged; }
     impl_->ready = next;
-    // Keep the manager owner ready before publishing callbacks. Registry still
-    // excludes guest admission until exact fresh generation publication below.
-    {
-      std::lock_guard lock(owners_->mutex);
-      owners_->volumes.insert_or_assign(impl_->source_id, next);
-    }
-    const auto publish_error = impl_->registry->Publish(next);
-    if (!publish_error) {
-      impl_->finished = true;
-      impl_->error.clear();
-      if (!unchanged) {
-        impl_->receipt.error.clear();
-        impl_->receipt.current = next->identity();
-      }
-      {
-        std::lock_guard lock(owners_->mutex);
-        owners_->pending.erase(impl_->source_id);
-        owners_->RefreshReadyLocked();
-      }
-      impl_->ready.reset();  // Completed handle must not pin an old source flock.
-    } else {
-      impl_->error = publish_error;
-    }
+    impl_->error = PublishReady();
   } else if (next) {
     impl_->error = next->error();
   }
@@ -2091,6 +2254,7 @@ std::error_code ContentManager::ManagedFormat::Resume() {
     return std::make_error_code(std::errc::device_or_resource_busy);
   }
   if (impl_->finished) { return {}; }
+  if (impl_->retirement_error) { return impl_->retirement_error; }
   if (!impl_->registry && impl_->recovery_config) {
     // Explicit retry after a real cooperating owner released its source flock.
     // Old inspected error owners/metadata are dropped before a new description.
@@ -2116,29 +2280,51 @@ std::error_code ContentManager::ManagedFormat::Resume() {
   }
   if (!retry_publication) { impl_->ready_formatted = true; }
   impl_->ready = next;
-  {
-    std::lock_guard lock(owners_->mutex);
-    owners_->volumes.insert_or_assign(impl_->source_id, next);
-  }
-  impl_->error = impl_->registry->Publish(next);
-  if (!impl_->error) {
-    impl_->finished = true;
-    if (impl_->ready_formatted) {
-      impl_->receipt.error.clear();
-      impl_->receipt.complete = true;
-      impl_->receipt.epoch_durable = true;
-      if (!impl_->receipt.epoch_published) { impl_->receipt.epoch_observed = true; }
-      impl_->receipt.content_epoch = next->identity()->content_epoch();
-      impl_->receipt.current = next->identity();
-    }
+  impl_->error = PublishReady();
+  return impl_->error;
+}
+
+std::error_code ContentManager::ManagedFormat::PublishReady() {
+  const auto& next = impl_->ready;
+  if (!impl_->source_published) {
+    // The registry needs the actual new authority before the common mount
+    // path can rebuild policy and VFS admission for this exact generation.
     {
       std::lock_guard lock(owners_->mutex);
-      owners_->pending.erase(impl_->source_id);
-      owners_->RefreshReadyLocked();
+      if (owners_->closed) { return std::make_error_code(std::errc::operation_canceled); }
+      owners_->volumes.insert_or_assign(impl_->source_id, next);
     }
-    impl_->ready.reset();
+    if (const auto error = impl_->registry->Publish(next)) { return error; }
+    impl_->source_published = true;
   }
-  return impl_->error;
+  if (impl_->restore_mounts) {
+    std::shared_lock grant(owners_->mount_owner_mutex);
+    auto* manager = owners_->mount_owner;
+    if (!manager) { return std::make_error_code(std::errc::operation_canceled); }
+    // A failed rebind keeps the completed disk generation as the retry input.
+    // Neither retry entry point can format again while it owns that input.
+    const auto status = manager->MountManagedSourceDevices(impl_->source_id);
+    if (XFAILED(status)) {
+      return std::make_error_code(status == X_STATUS_DISK_FULL
+          ? std::errc::no_space_on_device : std::errc::io_error);
+    }
+  }
+  impl_->finished = true;
+  if (impl_->ready_formatted) {
+    impl_->receipt.error.clear();
+    impl_->receipt.complete = true;
+    impl_->receipt.epoch_durable = true;
+    if (!impl_->receipt.epoch_published) { impl_->receipt.epoch_observed = true; }
+    impl_->receipt.content_epoch = next->identity()->content_epoch();
+    impl_->receipt.current = next->identity();
+  }
+  {
+    std::lock_guard lock(owners_->mutex);
+    owners_->pending.erase(impl_->source_id);
+    owners_->RefreshReadyLocked();
+  }
+  impl_->ready.reset();  // Completed handle must not pin a source flock.
+  return {};
 }
 
 bool ContentManager::ResolveTitleId(uint32_t& title_id) const {
@@ -2976,7 +3162,7 @@ X_RESULT ContentManager::MountTitleUpdate(
   if (!claim) {
     return X_ERROR_ALREADY_EXISTS;
   }
-  if (!ValidatePackageSelection(*update->selection_)) {
+  if (update->selection_ && !ValidatePackageSelection(*update->selection_)) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
   const auto status = CommitPreparedContent(*claim, update->package_);
@@ -2985,6 +3171,24 @@ X_RESULT ContentManager::MountTitleUpdate(
     relative_root = std::move(update->relative_root_);
   }
   return status;
+}
+
+std::shared_ptr<vfs::HostPathDevice> ContentManager::CaptureTitleCacheVolume(
+    const ContentSourceState& source) const {
+  if (!kernel_state_ || source.source.kind != ContentSourceKind::kManaged ||
+      !source.volume || !source.volume->public_root()) {
+    return {};
+  }
+  const auto identity = sources_.CaptureStorageVolume(source);
+  auto device = std::dynamic_pointer_cast<vfs::HostPathDevice>(
+      kernel_state_->file_system()->AcquireDevice(source.source.guest_volume_root));
+  if (!identity || !device || device->storage_volume() != identity ||
+      device->namespace_retiring() || device->is_read_only() ||
+      device->control_role() != vfs::HostPathDevice::ControlRole::kFolderVolume ||
+      !device->storage()) {
+    return {};
+  }
+  return device;
 }
 
 bool ContentManager::ContentExists(const uint64_t xuid,
@@ -3011,6 +3215,9 @@ struct ContentManager::BorrowedPackageSelection {
   std::unique_ptr<vfs::XContentReadBacking> backing;
   std::shared_ptr<PackageAdmission> claim;
   std::optional<ContentSourceState> source;
+  std::optional<LegacyTitleUpdateName> cache_name;
+  std::optional<CachedTitleUpdate> cached_update;
+  std::shared_ptr<const filesystem::HostStorageFileLease> cache_lease;
   std::filesystem::path path;
   std::string parent_mount, entry_path;
 };
@@ -3084,7 +3291,13 @@ ContentManager::CaptureBorrowedPackage(std::string_view guest_path,
         std::ranges::find(relative, "..") != relative.end()) {
       result = X_ERROR_ACCESS_DENIED; if(diagnostic)diagnostic->Fail(__LINE__,result); return {};
     }
-    if (selected->source) {
+    if (selected->source && !directory &&
+        CaptureTitleCacheVolume(*selected->source) == selected->parent &&
+        xe::utf8::equal_case(xe::path_to_utf8(relative.parent_path()), "Cache")) {
+      selected->cache_name = LegacyTitleUpdateName::Parse(
+          xe::path_to_utf8(relative.filename()));
+    }
+    if (selected->source && !selected->cache_name) {
       const auto in_source = selected->path.lexically_relative(selected->source->storage->path());
       if (sources_.Resolve(*selected->source, in_source, false) != selected->path) {
         result = X_ERROR_DEVICE_NOT_CONNECTED; if(diagnostic)diagnostic->Fail(__LINE__,result); return {};
@@ -3134,6 +3347,7 @@ ContentManager::CaptureBorrowedPackage(std::string_view guest_path,
       if(diagnostic){diagnostic->available|=32;
         diagnostic->storage.filesystem=info->filesystem_id;diagnostic->storage.file=info->file_id;
         diagnostic->storage.available|=2;}
+      if (selected->cache_name) { selected->cache_lease = file->storage_lease(); }
       selected->backing = vfs::XContentReadBacking::FromFileHandle(std::move(file),
           std::vector<filesystem::GuestHostBacking>{{selected->path, false, *info}}, true);
     }
@@ -3175,6 +3389,28 @@ ContentManager::CaptureBorrowedPackage(std::string_view guest_path,
       // lane has no retained fragmented provider yet and must not reopen names.
       result = X_ERROR_NOT_SUPPORTED; if(diagnostic)diagnostic->Fail(__LINE__,result); return {};
     }
+    if (selected->cache_name) {
+      const auto& metadata = header->content_metadata;
+      const auto& execution = metadata.execution_info;
+      if (metadata.content_type != XContentType::kInstaller ||
+          !selected->cache_name->MatchesContainer(execution.title_id,
+                                                execution.media_id) ||
+          (execution.base_version_value && selected->cache_name->base_version() !=
+                                             execution.base_version_value) ||
+          selected->backing->extent() > UINT32_MAX || !selected->cache_lease) {
+        result = X_ERROR_FILE_CORRUPT;
+        if (diagnostic) { diagnostic->Fail(__LINE__, result); }
+        return {};
+      }
+      TerminateMetadataStrings(header->content_metadata);
+      auto descriptor = vfs::XContentContainerDevice::ContentDataFromHeader(*header);
+      descriptor.device_id = selected->source->source.device_id;
+      descriptor.set_file_name(xe::path_to_utf8(selected->path.filename()));
+      auto path = xe::utf8::join_guest_paths(selected->parent_mount, selected->entry_path);
+      selected->cached_update = CachedTitleUpdate{
+          std::move(descriptor), std::move(path), selected->source->source.name,
+          selected->cache_name->revision, uint32_t(selected->backing->extent())};
+    }
   }
   if(diagnostic)diagnostic->At(BorrowedContentMountDiagnostic::kCaptureCurrent);
   {
@@ -3208,9 +3444,14 @@ std::unique_ptr<ContentPackage> ContentManager::PrepareBorrowedPackage(
       package->MountHostPath(selected.path, selected.directory->read_only(),
                              selected.directory);
     } else {
-      package->MountContainer(vfs::XContentContainerDevice::CreateContentDevice(
-          package->device_path_, std::move(selected.backing)),
-          "retained borrowed package");
+      auto container = vfs::XContentContainerDevice::CreateContentDevice(
+          package->device_path_, std::move(selected.backing));
+      if (selected.cache_name) {
+        if (auto* stfs = dynamic_cast<vfs::StfsContainerDevice*>(container.get())) {
+          stfs->SetReadOnlyView();
+        }
+      }
+      package->MountContainer(std::move(container), "retained borrowed package");
     }
   }, GuestScheduler::BlockingCallClass::kConcurrent);
   // The real join completes all observation writes. No pointer escapes to
@@ -3227,6 +3468,164 @@ std::unique_ptr<ContentPackage> ContentManager::PrepareBorrowedPackage(
   result = prepared ? X_ERROR_SUCCESS : package->prepare_result_;
   if(diagnostic && !prepared)diagnostic->Fail(__LINE__,result);
   return prepared ? std::move(package) : nullptr;
+}
+
+std::vector<std::string> ContentManager::ListCachedTitleUpdates(uint32_t device_id) const {
+  return ListVolumeCache(device_id, false);
+}
+
+std::vector<std::string> ContentManager::ListVolumeCache(uint32_t device_id,
+                                                         bool all_types) const {
+  const auto source = sources_.WritableSource(device_id);
+  const auto volume = source ? CaptureTitleCacheVolume(*source) : nullptr;
+  if (!volume) { return {}; }
+  std::vector<std::string> paths;
+  auto lock = global_critical_region_.Acquire();
+  const auto* directory = volume->ResolvePath("Cache");
+  if (!directory || !(directory->attributes() & vfs::kFileAttributeDirectory) ||
+      volume->namespace_retiring()) {
+    return paths;
+  }
+  const auto base = xe::utf8::join_guest_paths(volume->mount_path(), directory->name());
+  for (const auto& entry : directory->children()) {
+    if (all_types || (!(entry->attributes() & vfs::kFileAttributeDirectory) &&
+                      LegacyTitleUpdateName::HasPrefix(entry->name()))) {
+      paths.push_back(xe::utf8::join_guest_paths(base, entry->name()));
+    }
+  }
+  return paths;
+}
+
+namespace {
+std::optional<LegacyTitleUpdateName> CacheNameFromGuestPath(std::string_view path) {
+  return LegacyTitleUpdateName::Parse(path.substr(path.rfind('\\') + 1));
+}
+}  // namespace
+
+std::vector<ContentManager::CachedTitleUpdate> ContentManager::ListCachedTitleUpdateDetails(
+    uint32_t title_id) {
+  std::vector<CachedTitleUpdate> updates;
+  for (const auto device : sources_.DeviceIds()) {
+    for (const auto& path : ListCachedTitleUpdates(device)) {
+      const auto name = CacheNameFromGuestPath(path);
+      if (!name || name->title_id != title_id) { continue; }
+      X_RESULT status;
+      auto selected = CaptureBorrowedPackage(path, status);
+      if (selected && selected->cached_update) {
+        updates.push_back(std::move(*selected->cached_update));
+      }
+    }
+  }
+  return updates;
+}
+
+X_RESULT ContentManager::OpenCachedTitleUpdate(uint32_t process, uint32_t descriptor,
+    uint32_t title_id, uint64_t key, CachedTitleUpdate& update) {
+  if (!process || !descriptor || !title_id) { return X_ERROR_INVALID_PARAMETER; }
+  const auto owner = std::pair{process, descriptor};
+  {
+    std::lock_guard lock(package_admissions_->mutex);
+    if (package_admissions_->closed) { return X_ERROR_CANCELLED; }
+    if (package_admissions_->cache_descriptors.contains(owner)) {
+      return X_ERROR_ALREADY_EXISTS;
+    }
+  }
+  std::unique_ptr<BorrowedPackageSelection> newest;
+  for (const auto device : sources_.DeviceIds()) {
+    for (const auto& path : ListCachedTitleUpdates(device)) {
+      const auto name = CacheNameFromGuestPath(path);
+      if (!name || name->title_id != title_id || name->key != key ||
+          (newest && name->revision <= newest->cached_update->revision)) {
+        continue;
+      }
+      X_RESULT status;
+      auto candidate = CaptureBorrowedPackage(path, status);
+      if (candidate && candidate->cached_update) { newest = std::move(candidate); }
+    }
+  }
+  if (!newest) { return X_ERROR_FILE_NOT_FOUND; }
+  auto result = *newest->cached_update;
+  std::shared_ptr<BorrowedPackageSelection> retained = std::move(newest);
+  {
+    std::lock_guard lock(package_admissions_->mutex);
+    if (package_admissions_->closed) { return X_ERROR_CANCELLED; }
+    if (!package_admissions_->cache_descriptors.try_emplace(owner, retained).second) {
+      return X_ERROR_ALREADY_EXISTS;
+    }
+  }
+  update = std::move(result);
+  return X_ERROR_SUCCESS;
+}
+
+X_RESULT ContentManager::InvalidateCachedTitleUpdate(const BorrowedPackageSelection& selected) {
+  if (!selected.cached_update || !selected.source) { return X_ERROR_INVALID_PARAMETER; }
+  const auto volume = CaptureTitleCacheVolume(*selected.source);
+  if (!volume || volume != selected.parent) { return X_ERROR_DEVICE_NOT_CONNECTED; }
+  const auto relative = selected.path.lexically_relative(volume->storage()->path());
+  if (const auto status = volume->RemoveRetainedFile(relative, selected.cache_lease);
+      XFAILED(status)) {
+    return xboxkrnl::xeRtlNtStatusToDosError(status);
+  }
+  return ContentMutationError(volume->storage()->FlushDirectory(relative.parent_path()));
+}
+
+X_RESULT ContentManager::CloseCachedTitleUpdate(uint32_t process, uint32_t descriptor,
+                                                bool invalidate) {
+  std::shared_ptr<BorrowedPackageSelection> selected;
+  {
+    std::lock_guard lock(package_admissions_->mutex);
+    auto record = package_admissions_->cache_descriptors.extract({process, descriptor});
+    if (record.empty()) { return X_ERROR_INVALID_HANDLE; }
+    selected = std::move(record.mapped());
+  }
+  return invalidate ? InvalidateCachedTitleUpdate(*selected) : X_ERROR_SUCCESS;
+}
+
+void ContentManager::RetireCachedTitleUpdateDescriptors() {
+  decltype(package_admissions_->cache_descriptors) retired;
+  {
+    std::lock_guard lock(package_admissions_->mutex);
+    package_admissions_->closed = true;
+    // A descriptor's path claim retains this admission state. Drain the map
+    // before shutdown and release the claims outside its mutex.
+    retired.swap(package_admissions_->cache_descriptors);
+  }
+}
+
+bool ContentManager::ResetCachedTitleUpdates(bool all_types) {
+  bool complete = true;
+  for (const auto device : sources_.DeviceIds()) {
+    for (const auto& path : ListVolumeCache(device, all_types)) {
+      if (!CacheNameFromGuestPath(path)) {
+        complete = false;
+        continue;
+      }
+      X_RESULT status;
+      auto selected = CaptureBorrowedPackage(path, status);
+      if (!selected || InvalidateCachedTitleUpdate(*selected)) { complete = false; }
+    }
+  }
+  return complete;
+}
+
+std::unique_ptr<ContentManager::PreparedTitleUpdate>
+ContentManager::PrepareCachedTitleUpdate(std::string_view guest_path, uint32_t disc_number) {
+  X_RESULT status;
+  auto selected = CaptureBorrowedPackage(guest_path, status);
+  if (!selected || !selected->cached_update) { return {}; }
+  const auto& data = selected->cached_update->descriptor;
+  const auto root = disc_number != uint32_t(-1) ? fmt::format("disc{:03}", disc_number) : "";
+  auto package = PrepareBorrowedPackage("UPDATE", data, *selected, status, root);
+  if (!package) { return {}; }
+  const auto device = package->prepared_->registration->device();
+  const auto* container = dynamic_cast<const vfs::XContentContainerDevice*>(device.get());
+  if (!container || !container->GetContainerHeader()) { return {}; }
+  auto result = std::unique_ptr<PreparedTitleUpdate>(new PreparedTitleUpdate());
+  result->media_id_ = container->GetContainerHeader()->content_metadata.execution_info.media_id;
+  result->relative_root_ = package->root_path_;
+  result->device_ = device;
+  result->package_ = std::move(package);
+  return result;
 }
 
 X_RESULT ContentManager::CommitPreparedContent(const RootAdmission& claim,
@@ -3370,7 +3769,7 @@ X_STATUS ContentManager::PublishCommittedInitialPackage(
         parent->directory_identity(), policy, false);
     if (XFAILED(status)) { return status; }
   }
-  return content->PublishCreatedPackage(package, policy);
+  return content->PublishCreatedPath(package, policy);
 } catch (const std::bad_alloc&) {
   return X_STATUS_NO_MEMORY;
 }
@@ -4695,6 +5094,36 @@ bool ContentManager::IsContentLocationCurrent(
          descriptor.xuid == location.descriptor.xuid;
 }
 
+X_RESULT ContentManager::CaptureRegisteredContentLocation(
+    const ContentSourceState& expected, const XCONTENT_AGGREGATE_DATA& data,
+    ContentCatalogLocation& output) const {
+  if (global_critical_region::is_held_by_current_thread()) { return X_ERROR_BUSY; }
+  if (data.device_id != expected.source.device_id ||
+      data.title_id == kCurrentlyRunningTitleId ||
+      IsDiscContent(data) || IsCatalogVariantFileName(data.file_name())) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  std::string name;
+  uint64_t xuid = 0;
+  if (const auto status = ResolveStoredPackageName(0, data, name, xuid)) {
+    return status;
+  }
+  const auto relative = xe::to_path(fmt::format("{:016X}/{:08X}/{:08X}/{}",
+      xuid, data.title_id.get(), uint32_t(data.content_type.get()), name));
+  auto physical = sources_.Resolve(expected, relative, false);
+  if (!physical) {
+    return sources_.CaptureStorageVolume(expected) ? X_ERROR_ACCESS_DENIED
+                                                    : X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  const auto resolved = physical->lexically_relative(expected.storage->path());
+  if (!xe::utf8::equal_case(xe::path_to_utf8(resolved), xe::path_to_utf8(relative))) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  if (!xe::filesystem::GetInfo(*physical)) { return X_ERROR_FILE_NOT_FOUND; }
+  return DescribeContentLocation(expected, std::move(*physical), data.content_type,
+                                 expected.source.read_only, output);
+}
+
 X_RESULT ContentManager::CaptureContentLocation(uint64_t xuid,
     const XCONTENT_AGGREGATE_DATA& data, ContentCatalogLocation& output) {
   if (global_critical_region::is_held_by_current_thread()) { return X_ERROR_BUSY; }
@@ -4709,6 +5138,13 @@ X_RESULT ContentManager::CaptureContentLocation(uint64_t xuid,
   if (library || !source.storage || !source.storage_volume) {
     return X_ERROR_NOT_SUPPORTED;
   }
+  return DescribeContentLocation(source, std::move(path), data.content_type,
+                                 read_only, output);
+}
+
+X_RESULT ContentManager::DescribeContentLocation(
+    const ContentSourceState& source, std::filesystem::path path,
+    XContentType type, bool read_only, ContentCatalogLocation& output) const {
   const auto identity = sources_.CaptureStorageVolume(source);
   if (!identity) { return X_ERROR_DEVICE_NOT_CONNECTED; }
   // The resolved native location supplies the exact physical identities,
@@ -4727,7 +5163,7 @@ X_RESULT ContentManager::CaptureContentLocation(uint64_t xuid,
   if (components.size() != 4 || !hex(components[0], 16, physical_xuid) ||
       !hex(components[1], 8, physical_title) ||
       !hex(components[2], 8, physical_type) ||
-      physical_type != uint32_t(data.content_type.get())) {
+      physical_type != uint32_t(type)) {
     return X_ERROR_FILE_CORRUPT;
   }
   ContentCatalogLocation result;
@@ -4748,11 +5184,104 @@ X_RESULT ContentManager::CaptureContentLocation(uint64_t xuid,
   if (!info) { return X_ERROR_FILE_NOT_FOUND; }
   result.directory = info->type == xe::filesystem::FileInfo::Type::kDirectory;
   const auto attributes = ReadContentAttributesAtPath(
-      result.package_path, data.content_type, &result.attributes);
+      result.package_path, type, &result.attributes);
   if (attributes) { return attributes; }
   if (!IsContentLocationCurrent(result)) { return X_ERROR_DEVICE_NOT_CONNECTED; }
   output = std::move(result);
   return X_ERROR_SUCCESS;
+}
+
+X_RESULT ContentManager::CopyManagedContent(
+    const ContentCatalogLocation& location,
+    const ContentSourceState& selected_destination,
+    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress) {
+  return TransferManagedContent(location, selected_destination, false, canceled,
+                                progress);
+}
+
+X_RESULT ContentManager::MoveManagedContent(
+    const ContentCatalogLocation& location,
+    const ContentSourceState& selected_destination,
+    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress) {
+  return TransferManagedContent(location, selected_destination, true, canceled,
+                                progress);
+}
+
+X_RESULT ContentManager::TransferManagedContent(
+    const ContentCatalogLocation& location,
+    const ContentSourceState& selected_destination, bool move,
+    const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress) try {
+  if (global_critical_region::is_held_by_current_thread()) { return X_ERROR_BUSY; }
+  if (canceled && canceled->load(std::memory_order_acquire)) {
+    return X_ERROR_CANCELLED;
+  }
+  auto source = sources_.Source(location.source_id);
+  auto managed = [](const ContentSourceState& state) {
+    return state.source.kind == ContentSourceKind::kManaged && state.storage &&
+           !state.source.read_only && state.volume &&
+           state.volume->identity() == state.managed_identity &&
+           state.volume->mutations();
+  };
+  if (!source || source->generation != location.source_generation ||
+      !sources_.CaptureStorageVolume(selected_destination)) {
+    return X_ERROR_DEVICE_NOT_CONNECTED;
+  }
+  if (!managed(*source) || !managed(selected_destination) || location.read_only) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  if (source->volume == selected_destination.volume) {
+    return X_ERROR_ALREADY_EXISTS;
+  }
+  if (move && !location.directory) { return X_ERROR_NOT_SUPPORTED; }
+  const auto relative = location.package_path.lexically_relative(
+      source->storage->path());
+  if (!filesystem::content_mutation_wire::ValidPackage(relative)) {
+    return X_ERROR_INVALID_NAME;
+  }
+  const auto destination = sources_.Resolve(selected_destination, relative, true);
+  if (!destination || *destination != selected_destination.storage->path() / relative) {
+    return X_ERROR_ACCESS_DENIED;
+  }
+  auto claims = ClaimTransferPackages(location.package_path, *destination, move);
+  if (!claims.front()) { return X_ERROR_SHARING_VIOLATION; }
+  if (!IsContentLocationCurrent(location)) { return X_ERROR_DEVICE_NOT_CONNECTED; }
+
+  auto source_owner = source->volume->mutations();
+  auto destination_owner = selected_destination.volume->mutations();
+  std::error_code error;
+  filesystem::ContentMutationOwner::HeldStreamPublication result;
+  if (location.directory) {
+    auto input = source_owner->BeginFolderTransfer(
+        relative, PackageHeaderPath(relative), source->storage, error, move);
+    if (!input) { return ContentMutationError(error); }
+    auto absent = destination_owner->CaptureMetadata(
+        filesystem::ContentMutationOwner::Kind::kCreate, relative,
+        PackageHeaderPath(relative), error);
+    if (!absent) { return ContentMutationError(error); }
+    result = destination_owner->CreateStreamWithCustody(
+        relative, std::move(absent), input->header(), *input,
+        selected_destination.storage, canceled, progress);
+    if (move && result.receipt.complete) {
+      if (!result.custody) { return X_ERROR_FUNCTION_FAILED; }
+      // Once destination publication is durable, the source retirement owns
+      // its own durable cut. Cancellation before that cut leaves both copies.
+      const auto retired = source_owner->RetireTransferredFolder(
+          *input, *result.custody, canceled);
+      return retired.complete ? X_ERROR_SUCCESS : ContentMutationError(
+          retired.error ? retired.error : std::make_error_code(std::errc::io_error));
+    }
+  } else {
+    auto input = vfs::StfsTransferSource::Open(
+        *source_owner, source->storage, relative, error);
+    if (!input) { return ContentMutationError(error); }
+    result = input->CopyTo(*destination_owner, selected_destination.storage,
+                           canceled, progress);
+  }
+  if (result.receipt.complete) { return X_ERROR_SUCCESS; }
+  return ContentMutationError(result.receipt.error ? result.receipt.error :
+      std::make_error_code(std::errc::io_error));
+} catch (const std::bad_alloc&) {
+  return X_ERROR_NOT_ENOUGH_MEMORY;
 }
 
 X_RESULT ContentManager::GetContentAttributes(
@@ -4791,21 +5320,33 @@ class NativeContentImportSource final
       std::vector<uint8_t>& raw_header, vfs::XContentContainerHeader& header,
       std::error_code& error, filesystem::RetainedFileInput retained) {
     error.clear();
-    const auto* staged_file = retained.file.get();
-    if (staged_file) {
-      error = filesystem::CheckRetainedFileContents(*staged_file,
+    auto* pinned_file = retained.file.get();
+    if (pinned_file) {
+      error = filesystem::CheckRetainedFileContents(*pinned_file,
                                                    retained.metadata);
       if (error) {
         return {};
       }
     }
-    auto file = staged_file ? std::move(retained.file)
+    auto file = pinned_file ? std::move(retained.file)
                             : filesystem::FileHandle::OpenExisting(
                                   input, filesystem::FileAccess::kFileReadData);
     const auto info = file ? file->QueryInfo(error) : std::nullopt;
     if (!file || !info || error || !info->regular || info->directory) {
       if (!error) { error = std::make_error_code(std::errc::invalid_argument); }
       return {};
+    }
+    const bool single_file_source = pinned_file != nullptr;
+    // Cache-name claims are made against the retained packed bytes. Pin their
+    // write generation before parsing and check it again after member reads.
+    if (!pinned_file &&
+        LegacyTitleUpdateName::HasPrefix(xe::path_to_utf8(input.filename()))) {
+      const auto metadata = filesystem::QueryRetainedFileMetadata(*file, error);
+      if (!metadata) {
+        return {};
+      }
+      pinned_file = file.get();
+      retained.metadata = *metadata;
     }
     auto backing = vfs::XContentReadBacking::FromFileHandle(
         std::move(file),
@@ -4819,7 +5360,7 @@ class NativeContentImportSource final
     const bool stfs_header =
         parsed->content_metadata.volume_type == vfs::XContentVolumeType::kStfs;
     // A retained single-file input cannot supply an SVOD sibling tree.
-    if ((staged_file && !stfs_header) ||
+    if ((single_file_source && !stfs_header) ||
         (stfs_header && declared_header_size < sizeof(header))) {
       error = std::make_error_code(std::errc::bad_message); return {};
     }
@@ -4859,7 +5400,7 @@ class NativeContentImportSource final
     auto source = std::unique_ptr<NativeContentImportSource>(
         new NativeContentImportSource(
             std::shared_ptr<vfs::XContentContainerDevice>(std::move(unique)),
-            staged_file, retained.metadata));
+            pinned_file, retained.metadata));
     vfs::Device& source_device = *source->device_;
     auto* root = source_device.ResolvePath("");
     if (!root) { error = std::make_error_code(std::errc::bad_message); return {}; }
@@ -4897,12 +5438,29 @@ class NativeContentImportSource final
   }
   std::span<const filesystem::ContentPackageStreamMember> members()
       const override { return members_; }
+  bool HasLegacyTitleUpdateDelta(const LegacyTitleUpdateName& name) const {
+    return std::ranges::any_of(entries_, [&](vfs::Entry* entry) {
+      return !(entry->attributes() & vfs::kFileAttributeDirectory) &&
+             LegacyTitleUpdateMemberMatches(name, *entry);
+    });
+  }
+  uint64_t packed_size() const { return pinned_metadata_.size; }
+  LegacyTitleUpdateImportReceipt PublishPackedUpdate(
+      const filesystem::HostStorageRoot& cache, std::string_view name,
+      const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress,
+      filesystem::ContentMutationOwner& owner) const {
+    if (!pinned_file_) {
+      return {std::make_error_code(std::errc::state_not_recoverable)};
+    }
+    return PublishLegacyTitleUpdateCacheFile(cache, name, *pinned_file_,
+                                             pinned_metadata_, canceled, progress, &owner);
+  }
   std::error_code CheckCurrent() const override {
     if (!device_ || device_->namespace_retiring()) {
       return std::make_error_code(std::errc::no_such_device);
     }
-    return staged_file_ ? filesystem::CheckRetainedFileContents(
-                              *staged_file_, staged_metadata_)
+    return pinned_file_ ? filesystem::CheckRetainedFileContents(
+                              *pinned_file_, pinned_metadata_)
                         : std::error_code{};
   }
   filesystem::FileIoResult Read(size_t member, uint64_t offset,
@@ -4932,18 +5490,18 @@ class NativeContentImportSource final
  private:
   NativeContentImportSource(
       std::shared_ptr<vfs::XContentContainerDevice> device,
-      const filesystem::FileHandle* staged_file,
-      filesystem::RetainedFileMetadata staged_metadata)
+      filesystem::FileHandle* pinned_file,
+      filesystem::RetainedFileMetadata pinned_metadata)
       : device_(std::move(device)),
-        staged_file_(staged_file),
-        staged_metadata_(staged_metadata) {}
+        pinned_file_(pinned_file),
+        pinned_metadata_(pinned_metadata) {}
   struct DestroyFile {
     void operator()(vfs::File* file) const { if (file) { file->Destroy(); } }
   };
   std::shared_ptr<vfs::XContentContainerDevice> device_;
   // When set, this is the exact file retained by device_'s packed backing.
-  const filesystem::FileHandle* staged_file_;
-  const filesystem::RetainedFileMetadata staged_metadata_;
+  filesystem::FileHandle* pinned_file_;
+  const filesystem::RetainedFileMetadata pinned_metadata_;
   std::vector<filesystem::ContentPackageStreamMember> members_;
   std::vector<vfs::Entry*> entries_;  // Immutable tree owned by device_.
   std::unique_ptr<vfs::File, DestroyFile> opened_;
@@ -4958,7 +5516,9 @@ struct ContentManager::PreparedImport::State {
   std::shared_ptr<void> package_claim;
   std::shared_ptr<const filesystem::HostStorageSnapshotToken> header;
   std::vector<uint8_t> raw_header;
-  std::unique_ptr<filesystem::ContentPackageStreamSource> input;
+  std::unique_ptr<NativeContentImportSource> input;
+  std::shared_ptr<vfs::HostPathDevice> cache_volume;
+  std::filesystem::path cache_directory;
   bool attempted = false;
   std::atomic<bool> complete{false}, recovery_pending{false};
 };
@@ -4994,6 +5554,43 @@ std::error_code ContentManager::PreparedImport::Execute(
   }
   if (const auto error = source.managed_identity->CheckCurrent()) { return error; }
   if (const auto error = state_->input->CheckCurrent()) { return error; }
+  if (state_->cache_volume) {
+    const auto& volume = state_->cache_volume;
+    const auto& directory = state_->cache_directory;
+    if (canceled && canceled->load(std::memory_order_acquire)) {
+      return std::make_error_code(std::errc::operation_canceled);
+    }
+    if (volume->namespace_retiring()) {
+      return std::make_error_code(std::errc::no_such_device);
+    }
+    std::error_code error;
+    auto cache = volume->storage()->Subroot(directory, false, error);
+    if (!cache && error == std::errc::no_such_file_or_directory) {
+      error = volume->storage()->Create(directory, true);
+      if (!error || error == std::errc::file_exists) {
+        cache = volume->storage()->Subroot(directory, false, error);
+      }
+    }
+    if (!cache || error) {
+      return error ? error : std::make_error_code(std::errc::io_error);
+    }
+    const auto filename = state_->summary.descriptor.file_name();
+    const auto receipt = state_->input->PublishPackedUpdate(
+        *cache, filename, canceled, progress, *source.volume->mutations());
+    if (!receipt.durable) {
+      state_->recovery_pending.store(
+          receipt.published || receipt.recovery_pending,
+          std::memory_order_release);
+      return receipt.error ? receipt.error : std::make_error_code(std::errc::io_error);
+    }
+    const auto status = volume->PublishCreatedPath(directory / xe::to_path(filename), {}, true);
+    state_->complete.store(XSUCCEEDED(status), std::memory_order_release);
+    if (XFAILED(status)) {
+      state_->recovery_pending.store(true, std::memory_order_release);
+      return std::make_error_code(std::errc::io_error);
+    }
+    return {};
+  }
   const auto package = state_->summary.package_path.lexically_relative(
       source.storage->path());
   const auto receipt = state_->input->members().empty()
@@ -5049,16 +5646,21 @@ std::unique_ptr<ContentManager::PreparedImport> ContentManager::PrepareHostImpor
                 descriptor.content_type) == target->content_types.end())) {
     error = std::make_error_code(std::errc::invalid_argument); return {};
   }
+  std::optional<LegacyTitleUpdateName> cache_name;
   if (descriptor.content_type == XContentType::kInstaller &&
       LegacyTitleUpdateName::HasPrefix(filename)) {
-    const auto cache_name = LegacyTitleUpdateName::Parse(filename);
+    cache_name = LegacyTitleUpdateName::Parse(filename);
     const auto& execution = header.content_metadata.execution_info;
     if (!cache_name ||
         header.content_metadata.volume_type != vfs::XContentVolumeType::kStfs ||
         !cache_name->MatchesContainer(descriptor.title_id, execution.media_id) ||
         (execution.base_version_value &&
-         cache_name->base_version() != execution.base_version_value)) {
+         cache_name->base_version() != execution.base_version_value) ||
+        !state->input->HasLegacyTitleUpdateDelta(*cache_name)) {
       error = std::make_error_code(std::errc::bad_message);
+      return {};
+    }
+    if ((error = state->input->CheckCurrent())) {
       return {};
     }
   }
@@ -5070,12 +5672,41 @@ std::unique_ptr<ContentManager::PreparedImport> ContentManager::PrepareHostImpor
       version != *target->expected_title_version) {
     error = std::make_error_code(std::errc::invalid_argument); return {};
   }
-  const auto result = ResolveWritePath(
-      descriptor.xuid, descriptor, state->summary.package_path,
-      nullptr, &state->destination);
-  if (result) {
-    error = std::make_error_code(result == X_ERROR_DEVICE_NOT_CONNECTED
-        ? std::errc::no_such_device : std::errc::permission_denied); return {};
+  if (cache_name) {
+    const auto source = sources_.WritableSource(descriptor.device_id);
+    if (!source) {
+      error = std::make_error_code(std::errc::no_such_device);
+      return {};
+    }
+    state->destination = *source;
+    state->cache_volume = CaptureTitleCacheVolume(*source);
+    if (!state->cache_volume) {
+      error = std::make_error_code(std::errc::no_such_device);
+      return {};
+    }
+    state->cache_directory = "Cache";
+    {
+      auto lock = global_critical_region_.Acquire();
+      const auto* entry = state->cache_volume->ResolvePath("Cache");
+      if (entry) {
+        if (!(entry->attributes() & vfs::kFileAttributeDirectory)) {
+          error = std::make_error_code(std::errc::not_a_directory);
+          return {};
+        }
+        state->cache_directory = xe::to_path(entry->name());
+      }
+    }
+    state->summary.package_path = state->cache_volume->storage()->path() /
+                                  state->cache_directory / xe::to_path(filename);
+    state->summary.bytes = state->input->packed_size();
+  } else {
+    const auto result = ResolveWritePath(
+        descriptor.xuid, descriptor, state->summary.package_path,
+        nullptr, &state->destination);
+    if (result) {
+      error = std::make_error_code(result == X_ERROR_DEVICE_NOT_CONNECTED
+          ? std::errc::no_such_device : std::errc::permission_denied); return {};
+    }
   }
   const auto& source = state->destination;
   if (!source.storage || !source.available || source.source.read_only ||
@@ -5099,25 +5730,27 @@ std::unique_ptr<ContentManager::PreparedImport> ContentManager::PrepareHostImpor
   if (!state->package_claim) {
     error = std::make_error_code(std::errc::device_or_resource_busy); return {};
   }
-  state->summary.header_path = PackageHeaderPath(state->summary.package_path);
-  state->header = source.volume->mutations()->CaptureMetadata(
-      filesystem::ContentMutationOwner::Kind::kCreate,
-      state->summary.package_path.lexically_relative(source.storage->path()),
-      state->summary.header_path.lexically_relative(source.storage->path()), error);
-  if (!state->header || state->header->exists()) {
-    if (!error) { error = std::make_error_code(std::errc::file_exists); }
-    return {};
+  if (!cache_name) {
+    state->summary.header_path = PackageHeaderPath(state->summary.package_path);
+    state->header = source.volume->mutations()->CaptureMetadata(
+        filesystem::ContentMutationOwner::Kind::kCreate,
+        state->summary.package_path.lexically_relative(source.storage->path()),
+        state->summary.header_path.lexically_relative(source.storage->path()), error);
+    if (!state->header || state->header->exists()) {
+      if (!error) { error = std::make_error_code(std::errc::file_exists); }
+      return {};
+    }
+    for (const auto& member : state->input->members()) {
+      if (member.size > UINT64_MAX - state->summary.bytes) {
+        error = std::make_error_code(std::errc::value_too_large); return {};
+      }
+      state->summary.bytes += member.size;
+    }
   }
   descriptor.device_id = source.source.device_id;
   state->summary.descriptor = descriptor;
   state->summary.source_id = source.source.id;
   state->summary.source_name = source.source.name;
-  for (const auto& member : state->input->members()) {
-    if (member.size > UINT64_MAX - state->summary.bytes) {
-      error = std::make_error_code(std::errc::value_too_large); return {};
-    }
-    state->summary.bytes += member.size;
-  }
   const auto icon_size = uint32_t(header.content_metadata.title_thumbnail_size);
   if (icon_size && icon_size <= vfs::XContentMetadata::kThumbLengthV1) {
     state->summary.icon.assign(header.content_metadata.title_thumbnail,

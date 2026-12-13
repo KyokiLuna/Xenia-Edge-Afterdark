@@ -11,6 +11,7 @@
 
 #include "xenia/base/logging.h"
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <iterator>
 #include <span>
@@ -18,8 +19,11 @@
 #include "xenia/vfs/virtual_file_system.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/nui.h"
+#include "xenia/kernel/xam/content_manager.h"
 #include "xenia/kernel/xam/xam_content_device.h"
+#include "xenia/kernel/xboxkrnl/xboxkrnl_error.h"
 #include "xenia/kernel/xenumerator.h"
+#include "xenia/vfs/host_storage_errors.h"
 
 /* Notes:
    - Messages ids that start with 0x00021xxx are UI calls
@@ -35,10 +39,52 @@ namespace kernel {
 namespace xam {
 namespace apps {
 
+namespace {
+X_HRESULT SetStorageDeviceName(KernelState& kernel, uint32_t request,
+                               uint32_t size) {
+  // The original FE/2000D packet is three big-endian DWORDs. Its name is
+  // counted in UTF-16 code units, excluding the trailing null.
+  std::array<uint8_t, 12> packet{};
+  if (size != packet.size() || !request ||
+      XFAILED(util::ReadGuestIoBuffer(*kernel.memory(), request, packet))) {
+    return X_E_INVALIDARG;
+  }
+  const auto device = xe::load_and_swap<uint32_t>(packet.data());
+  const auto name_address = xe::load_and_swap<uint32_t>(packet.data() + 4);
+  constexpr size_t maximum = ContentSourceRegistry::kMaximumManagedVolumeLabel;
+  const auto count = std::min<size_t>(
+      xe::load_and_swap<uint32_t>(packet.data() + 8), maximum);
+  std::array<uint8_t, maximum * 2> wire{};
+  if (count && (!name_address || XFAILED(util::ReadGuestIoBuffer(
+      *kernel.memory(), name_address, {wire.data(), count * 2})))) {
+    return X_E_INVALIDARG;
+  }
+  std::array<char16_t, maximum> name{};
+  for (size_t i = 0; i < count; ++i) {
+    name[i] = xe::load_and_swap<uint16_t>(wire.data() + i * 2);
+  }
+  const auto error = kernel.content_manager()->RenameStorageDevice(
+      device, {name.data(), count});
+  if (!error) { return X_ERROR_SUCCESS; }
+  if (error == std::errc::no_such_device) {
+    return X_HRESULT_FROM_WIN32(X_ERROR_DEVICE_NOT_CONNECTED);
+  }
+  if (error == std::errc::operation_would_block ||
+      error == std::errc::device_or_resource_busy) {
+    return X_HRESULT_FROM_WIN32(X_ERROR_BUSY);
+  }
+  return X_HRESULT_FROM_WIN32(xboxkrnl::xeRtlNtStatusToDosError(
+      vfs::HostStorageError(error)));
+}
+}  // namespace
+
 XamApp::XamApp(KernelState* kernel_state) : App(kernel_state, 0xFE) {}
 
 X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
                                       uint32_t buffer_length) {
+  if (message == kSetStorageDeviceName) {
+    return SetStorageDeviceName(*kernel_state_, buffer_ptr, buffer_length);
+  }
   // NOTE: buffer_length may be zero or valid.
   auto buffer = memory_->TranslateVirtual(buffer_ptr);
   switch (message) {

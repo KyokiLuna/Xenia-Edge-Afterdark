@@ -47,6 +47,10 @@ namespace shaders {
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_16bpb_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_16bpb_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_32bpb_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_fixed32_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_fixed32_scaled_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_fixed32_signed_cs.h"
+#include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_fixed32_signed_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_32bpb_scaled_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_64bpb_cs.h"
 #include "xenia/gpu/shaders/bytecode/vulkan_spirv/texture_load_64bpb_scaled_cs.h"
@@ -275,8 +279,8 @@ constexpr VulkanTextureCache::HostFormatPair
          xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA,
          true},
         // k_32
-        {{kLoadShaderIndexUnknown},
-         {kLoadShaderIndexUnknown},
+        {{kLoadShaderIndexFixed32Unsigned, VK_FORMAT_R32_SFLOAT},
+         {kLoadShaderIndexFixed32Signed, VK_FORMAT_R32_SFLOAT},
          xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
         // k_32_32
         {{kLoadShaderIndexUnknown},
@@ -1759,7 +1763,8 @@ bool VulkanTextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture,
   load_constants.is_tiled_3d_endian_scale =
       uint32_t(texture_key.tiled) | (uint32_t(is_3d_tiling) << 1) |
       (uint32_t(texture_key.endianness) << 2) |
-      (texture_resolution_scale_x << 4) | (texture_resolution_scale_y << 7);
+      (texture_resolution_scale_x << 4) | (texture_resolution_scale_y << 7) |
+      (uint32_t(texture_key.fixed32_integer) << 10);
 
   uint32_t guest_x_blocks_per_group_log2 =
       load_shader_info.GetGuestXBlocksPerGroupLog2();
@@ -3136,6 +3141,11 @@ bool VulkanTextureCache::Initialize() {
       shaders::texture_load_16bpb_cs, sizeof(shaders::texture_load_16bpb_cs));
   load_shader_code[kLoadShaderIndex32bpb] = std::make_pair(
       shaders::texture_load_32bpb_cs, sizeof(shaders::texture_load_32bpb_cs));
+  load_shader_code[kLoadShaderIndexFixed32Unsigned] = std::make_pair(
+      shaders::texture_load_fixed32_cs, sizeof(shaders::texture_load_fixed32_cs));
+  load_shader_code[kLoadShaderIndexFixed32Signed] =
+      std::make_pair(shaders::texture_load_fixed32_signed_cs,
+                     sizeof(shaders::texture_load_fixed32_signed_cs));
   load_shader_code[kLoadShaderIndex64bpb] = std::make_pair(
       shaders::texture_load_64bpb_cs, sizeof(shaders::texture_load_64bpb_cs));
   load_shader_code[kLoadShaderIndex128bpb] = std::make_pair(
@@ -3229,6 +3239,12 @@ bool VulkanTextureCache::Initialize() {
     load_shader_code_scaled[kLoadShaderIndex32bpb] =
         std::make_pair(shaders::texture_load_32bpb_scaled_cs,
                        sizeof(shaders::texture_load_32bpb_scaled_cs));
+    load_shader_code_scaled[kLoadShaderIndexFixed32Unsigned] =
+        std::make_pair(shaders::texture_load_fixed32_scaled_cs,
+                       sizeof(shaders::texture_load_fixed32_scaled_cs));
+    load_shader_code_scaled[kLoadShaderIndexFixed32Signed] =
+        std::make_pair(shaders::texture_load_fixed32_signed_scaled_cs,
+                       sizeof(shaders::texture_load_fixed32_signed_scaled_cs));
     load_shader_code_scaled[kLoadShaderIndex64bpb] =
         std::make_pair(shaders::texture_load_64bpb_scaled_cs,
                        sizeof(shaders::texture_load_64bpb_scaled_cs));

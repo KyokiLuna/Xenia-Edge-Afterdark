@@ -1590,7 +1590,7 @@ struct NativeProfileIdentityOwner::State : std::enable_shared_from_this<State> {
 
  enum class RenderPhase {
   kOpen,kDrainingOld,kClosingOld,kOldPaused,kHiddenRefresh,kClosingPrepared,
-  kPreparedPaused,kClosingStop,kStopPaused,kPreparedIdle
+  kPreparedPaused,kClosingStop,kStopPaused,kPreparedIdle,kOldIdle,kStopIdle
  };
  // These receipts observe original cuts only. No pointer in the payload is
  // dereferenced by the reporter, and no reporter acquires the owner mutex.
@@ -1771,6 +1771,15 @@ struct NativeProfileIdentityOwner::State : std::enable_shared_from_this<State> {
  const std::shared_ptr<IdentityPixelLifetime> pixel_lifetime=profile_enabled?std::make_shared<IdentityPixelLifetime>():nullptr;
  std::shared_ptr<IdentityPixelGuard> pixels=profile_enabled?std::make_shared<IdentityPixelGuard>(kInitialReadSource,false,pixel_lifetime):nullptr;
  bool render_query_parked=false;
+ bool native_render_iteration_started = false;
+ bool OldRenderClosed() const {
+  return render_phase == RenderPhase::kOldIdle ||
+      (render_phase == RenderPhase::kOldPaused && render_query_parked);
+ }
+ bool StopRenderClosed() const {
+  return render_phase == RenderPhase::kStopIdle ||
+      (render_phase == RenderPhase::kStopPaused && render_query_parked);
+ }
  bool PreparedRenderClosed() const {
   return render_phase==RenderPhase::kPreparedIdle ||
       (render_phase==RenderPhase::kPreparedPaused && render_query_parked);
@@ -1915,6 +1924,24 @@ struct NativeProfileIdentityOwner::State : std::enable_shared_from_this<State> {
   return previous && previous->data_handoff && previous->data_return?
       tasks.SourceDataDependenciesClosed(source,*previous->data_return,observation):
       tasks.SourceDescendantsClosed(source,observation);
+ }
+
+ // A title can need the initial roster before XAM's first draw. Seal unused
+ // draw admission under the Query mutex. Any admitted iteration keeps the
+ // original Query/Poll path, and paint still drains before native entry.
+ void CloseInitialIdleRender(const std::shared_ptr<Job>& candidate) {
+  if (job != candidate || !candidate->bootstrap_alignment ||
+      render_phase != RenderPhase::kDrainingOld ||
+      current_read_source != kInitialReadSource || !old_ingress_closed ||
+      native_render_iteration_started || stopping.load() || retired.load() ||
+      uncertain.load() || !wake || !native_pending || !listeners ||
+      !candidate->old_event_origin || !IdentityWorkEmpty() ||
+      !DataExpectedEmpty() || !SourceDataClosed(current_read_source) ||
+      !listeners->OldSourceDataQuiescent(*candidate->old_event_origin) ||
+      !wake->InvocationsDrained(NativeAtomicWord(native_pending))) {
+   return;
+  }
+  render_phase = RenderPhase::kOldIdle;
  }
 
  std::vector<std::shared_ptr<Work>> active,host_retired;
@@ -3768,7 +3795,7 @@ bool NativeProfileIdentityOwner::State::TryAdoptIdentityServiceTick(
  if(identity_service!=origin || data->unavailable || !data->request.accepted() || !OwnsJob(data->job) ||
     retired.load() || uncertain.load() || !data->job->native_entered || !data->job->data_worker_ready ||
     data->job->execution_uncertain || (!data->job->data_handoff &&
-      render_phase!=RenderPhase::kOldPaused && render_phase!=RenderPhase::kClosingStop) ||
+      !OldRenderClosed() && render_phase!=RenderPhase::kClosingStop) ||
     !identity_service_pump || *identity_service_pump!=*pump ||
     (data->pump && *data->pump!=*pump) || work->frame!=frame || work->thread.get()!=ActualThread() || !work->domain ||
     work->read || work->commit || work->service_progress ||
@@ -8375,9 +8402,10 @@ NativeProfileIdentityOwner::AdmitNativeFrameIteration(XThread& thread,uint32_t l
       observation.parked=true;observation.phase=uint32_t(s.render_phase);observation.reason=11;
       return result; // Real unavailable Query; no new iteration/source is admitted.
     }
-    if(s.render_phase==State::RenderPhase::kStopPaused){observation.reason=11;return result;}
+    if(s.StopRenderClosed()){observation.reason=11;return result;}
     const bool closing=s.render_phase==State::RenderPhase::kClosingOld ||
         s.render_phase==State::RenderPhase::kOldPaused ||
+        s.render_phase==State::RenderPhase::kOldIdle ||
         s.render_phase==State::RenderPhase::kClosingPrepared ||
         s.render_phase==State::RenderPhase::kPreparedPaused ||
         s.render_phase==State::RenderPhase::kPreparedIdle;
@@ -8388,7 +8416,8 @@ NativeProfileIdentityOwner::AdmitNativeFrameIteration(XThread& thread,uint32_t l
      s.parked_render_pcr=frame->pcr;s.parked_render_sp=frame->sp;
      s.parked_render_birth=node->birth.generation;
      observation.parked=true;
-     if(s.render_phase==State::RenderPhase::kClosingOld)s.render_phase=State::RenderPhase::kOldPaused;
+     if(s.render_phase==State::RenderPhase::kClosingOld ||
+        s.render_phase==State::RenderPhase::kOldIdle)s.render_phase=State::RenderPhase::kOldPaused;
      if(s.render_phase==State::RenderPhase::kClosingPrepared)s.render_phase=State::RenderPhase::kPreparedPaused;
      if(observation.enabled)observation.phase=uint32_t(s.render_phase);
     }else if(!closing || !source_retired){
@@ -8397,6 +8426,7 @@ NativeProfileIdentityOwner::AdmitNativeFrameIteration(XThread& thread,uint32_t l
      work=std::make_shared<State::Work>();work->frame=*frame;work->serial=s.next_work++;
      work->source=s.pixels->source();work->presentation_guard=s.pixels;
      work->render_iteration=true;work->thread=retain_object(&thread);
+     s.native_render_iteration_started = true;
      // Optional RENDER-only history. Failure preserves base native frame
      // admission but cannot mint known-empty image observation.
      try{work->image_draws=std::make_unique<identity_detail::NativeImageDrawHistory>();}
@@ -8956,7 +8986,7 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
     s.render_phase=State::RenderPhase::kClosingOld;
    safe=s.job==job && s.IdentityWorkEmpty() && s.expected.empty() &&
        !job->native_entered && !job->entering && !job->transport_running &&
-       (s.render_phase==State::RenderPhase::kOldPaused || s.stopping.load());
+       (s.OldRenderClosed() || s.stopping.load());
   }
   if(!safe)return true;
   const auto transport=NativeSystemGraphicsTransport::Lookup(s.kernel);
@@ -8996,21 +9026,29 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
   {std::lock_guard lock(s.mutex);
    if(s.job!=job)return false;
    if(job->execution_quiescent)return true;
-   if(s.render_phase!=State::RenderPhase::kStopPaused)s.render_phase=State::RenderPhase::kClosingStop;
+   if(!s.StopRenderClosed())s.render_phase=State::RenderPhase::kClosingStop;
   }
   // The Query itself changes ClosingStop to StopPaused only after real Poll,
   // no entered work/expected frames, closed native descendants and pending0.
   {std::lock_guard lock(s.mutex);
-   ready=s.render_phase==State::RenderPhase::kStopPaused && s.render_query_parked &&
+   const bool execution_closed=
        job->native_returned && !job->transport_running && s.IdentityWorkEmpty() && s.expected.empty() &&
        s.tasks.SourceDescendantsClosed(job->source) && s.wake && s.native_pending &&
        s.wake->InvocationsDrained(NativeAtomicWord(s.native_pending));
+   if(execution_closed && s.render_phase==State::RenderPhase::kClosingStop &&
+      job->bootstrap_alignment && job->old_paint_drained &&
+      !s.native_render_iteration_started){
+    // The cold roster can have returned without ever needing the renderer.
+    // The transport still retires any paint before this job can stop.
+    s.render_phase=State::RenderPhase::kStopIdle;
+   }
+   ready=execution_closed && s.StopRenderClosed();
   }
   if(!ready)return true;
   const auto transport=NativeSystemGraphicsTransport::Lookup(s.kernel);
   if(!transport || !transport->DrainIdentityFramePaint(bootstrap,s.pixels))return true;
   {std::lock_guard lock(s.mutex);
-   if(s.job!=job || s.render_phase!=State::RenderPhase::kStopPaused ||
+   if(s.job!=job || !s.StopRenderClosed() ||
       !s.IdentityWorkEmpty() || !s.expected.empty())return false;
    job->execution_quiescent=true;
   }
@@ -9026,6 +9064,7 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
  };
  {
   std::lock_guard lock(s.mutex);
+  s.CloseInitialIdleRender(job);
   // Diagnostic-only generation; never reset an in-flight synchronous drain or
   // the already-armed continuation. No native pending read is added here.
   if(!job->data_worker_ready && !job->preentry_observation_exhausted){
@@ -9037,8 +9076,11 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
   }
   observation.Begin(PaintStage::kOldPaused);
   job->preentry_work_blockers[0]={};job->preentry_source_blockers[0]={};
-  old_paused=observed(PaintStage::kOldPaused,0,s.job==job) && observed(PaintStage::kOldPaused,1,s.render_phase==State::RenderPhase::kOldPaused) &&
-      observed(PaintStage::kOldPaused,2,s.render_query_parked) && observed(PaintStage::kOldPaused,3,s.IdentityWorkEmpty(&job->preentry_work_blockers[0])) && observed(PaintStage::kOldPaused,4,s.DataExpectedEmpty()) &&
+  old_paused=observed(PaintStage::kOldPaused,0,s.job==job) &&
+      observed(PaintStage::kOldPaused,1,s.render_phase==State::RenderPhase::kOldPaused ||
+          s.render_phase==State::RenderPhase::kOldIdle) &&
+      observed(PaintStage::kOldPaused,2,s.OldRenderClosed()) &&
+      observed(PaintStage::kOldPaused,3,s.IdentityWorkEmpty(&job->preentry_work_blockers[0])) && observed(PaintStage::kOldPaused,4,s.DataExpectedEmpty()) &&
       observed(PaintStage::kOldPaused,5,s.SourceDataClosed(s.current_read_source,&job->preentry_source_blockers[0]));
   observation.Finish(PaintStage::kOldPaused,old_paused);
  }
@@ -9054,7 +9096,7 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
   ObserveBootstrapHandoff(HandoffStage::kPaintReturned);
   std::lock_guard lock(s.mutex);
   observation.Begin(PaintStage::kPostPaint);job->preentry_work_blockers[1]={};
-  if(observed(PaintStage::kPostPaint,0,s.job!=job) || observed(PaintStage::kPostPaint,1,s.render_phase!=State::RenderPhase::kOldPaused) ||
+  if(observed(PaintStage::kPostPaint,0,s.job!=job) || observed(PaintStage::kPostPaint,1,!s.OldRenderClosed()) ||
      observed(PaintStage::kPostPaint,2,!s.IdentityWorkEmpty(&job->preentry_work_blockers[1])) || observed(PaintStage::kPostPaint,3,!s.DataExpectedEmpty()) ||
      observed(PaintStage::kPostPaint,4,!s.wake) || observed(PaintStage::kPostPaint,5,!s.native_pending)){
    observation.Finish(PaintStage::kPostPaint,false);return true;
@@ -9217,7 +9259,7 @@ bool NativeProfileIdentityOwner::StepOnBootstrap(XThread& bootstrap) noexcept tr
   std::lock_guard lock(s.mutex);
   if(s.job!=job || s.published_source.load(std::memory_order_acquire)!=job->source)return false;
   job->publisher_observed=true;
-  if(s.render_phase==State::RenderPhase::kOldPaused){
+  if(s.OldRenderClosed()){
    s.pixels=job->hidden_pixels;s.render_phase=State::RenderPhase::kHiddenRefresh;
    s.render_query_parked=false;
   }
@@ -9412,7 +9454,7 @@ void NativeProfileIdentityOwner::BeginStop() noexcept {
    if(candidate){if(candidate->hidden_pixels)candidate->hidden_pixels->Revoke();
     if(candidate->new_pixels)candidate->new_pixels->Revoke();}
   if(state_->job && (state_->job->native_entered || state_->job->entering ||
-      state_->job->transport_running) && state_->render_phase!=State::RenderPhase::kStopPaused)
+      state_->job->transport_running) && !state_->StopRenderClosed())
    state_->render_phase=State::RenderPhase::kClosingStop;
  }catch(...){state_->Lose(__LINE__);}
  state_->changed.notify_all();
@@ -10923,6 +10965,27 @@ uint64_t NativeProfileIdentityOwner::GuardEntryCore(void* raw,uint64_t address) 
        std::any_of(s.active.begin(),s.active.end(),[&](const auto& old){
         return old->provider_generation==provider->generation && old->frame.function==0x816921C8;
        }) || !current_task)return s.Deny(c,at,__LINE__);
+    // The native XUI 0x7E1 event invokes its provider's live Query. Once
+    // roster data has handed off, an unjoined event with no inherited read
+    // must acquire the current source. The operation's old tickets have
+    // closed. Entered owners and their nested reads stay on their sources.
+    if(frame->lr==0x81693D48 && work->source==kBootUnjoinedSource &&
+       s.job && s.job->data_handoff && s.current_read_source==s.job->source &&
+       s.current_ticket==s.job->settled_ticket && earlier &&
+       earlier->frame.function==0x81693CD8 &&
+       earlier->frame.root==frame->root && earlier->frame.pcr==frame->pcr &&
+       earlier->thread.get()==work->thread.get() && !earlier->normal_return &&
+       !earlier->uncertain && !earlier->read &&
+       earlier->provider_generation==provider->generation &&
+       earlier->first==work->first && uint64_t(frame->sp)+0x60==earlier->frame.sp &&
+       !c.thread_state->native_profile_roster_read_.load(std::memory_order_acquire)){
+     const uint32_t message=earlier->second;
+     if(message<=UINT32_MAX-0x10 && DwordIs(c.r[5],message+8) &&
+        Word(*memory,message+4)==0x7E1u){
+      const auto info=Word(*memory,message+0x10);
+      if(info && DwordIs(c.r[4],*info))work->source=s.current_read_source;
+     }
+    }
     const auto birth=s.tasks.BeginExternalWork(*frame,*current_task);
     if(!birth){s.Lose(__LINE__);return s.Deny(c,at,__LINE__);}
     work->external_birth=*birth;work->birth=*birth;

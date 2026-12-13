@@ -10,6 +10,7 @@
 #ifndef XENIA_KERNEL_XAM_CONTENT_MANAGER_H_
 #define XENIA_KERNEL_XAM_CONTENT_MANAGER_H_
 
+#include <array>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -396,6 +397,7 @@ class ContentManager {
   // transaction. Exact source/MVA identity, explicit guest roots and prepared
   // parent ownership are captured before commit; no guest path chooses a root.
   X_STATUS MountManagedSourceDevices(const std::string& source_id);
+  std::error_code RenameStorageDevice(uint32_t device_id, std::u16string_view);
   // Rebuild one idle managed Content child through the same actual source and
   // registered volume edge. Busy/foreign/replaced views remain unchanged.
   X_STATUS RefreshManagedContentView(const std::string& source_id);
@@ -420,6 +422,7 @@ class ContentManager {
     struct Impl;
     struct Owners;
     ManagedFormat(std::shared_ptr<Impl>, std::shared_ptr<Owners>);
+    std::error_code PublishReady();
     std::shared_ptr<Impl> impl_;
     std::shared_ptr<Owners> owners_;
   };
@@ -600,6 +603,23 @@ class ContentManager {
   };
   std::unique_ptr<PreparedTitleUpdate> PrepareTitleUpdate(
       const XCONTENT_AGGREGATE_DATA&, uint32_t disc_number);
+  std::vector<std::string> ListCachedTitleUpdates(uint32_t device_id) const;
+  struct CachedTitleUpdate {
+    XCONTENT_AGGREGATE_DATA descriptor{};
+    std::string guest_path;
+    std::u16string source_name;
+    uint64_t revision = 0;
+    uint32_t size = 0;
+  };
+  std::vector<CachedTitleUpdate> ListCachedTitleUpdateDetails(uint32_t title_id);
+  // The guest descriptor address is meaningful only in its owning process.
+  X_RESULT OpenCachedTitleUpdate(uint32_t process, uint32_t descriptor,
+      uint32_t title_id, uint64_t key, CachedTitleUpdate&);
+  X_RESULT CloseCachedTitleUpdate(uint32_t process, uint32_t descriptor,
+                                   bool invalidate);
+  bool ResetCachedTitleUpdates(bool all_types);
+  std::unique_ptr<PreparedTitleUpdate> PrepareCachedTitleUpdate(
+      std::string_view guest_path, uint32_t disc_number);
   X_RESULT MountTitleUpdate(std::unique_ptr<PreparedTitleUpdate>,
                             std::shared_ptr<vfs::Device>& device,
                             std::string& relative_root);
@@ -642,7 +662,21 @@ class ContentManager {
   // mount or format permission; action-time validation cannot remint identity.
   X_RESULT CaptureContentLocation(uint64_t xuid,
       const XCONTENT_AGGREGATE_DATA& data, ContentCatalogLocation& output);
+  // For a selector whose original processing already chose one physical
+  // source. Interpret the row in that generation without catalog overlays.
+  X_RESULT CaptureRegisteredContentLocation(const ContentSourceState&,
+      const XCONTENT_AGGREGATE_DATA&, ContentCatalogLocation&) const;
   bool IsContentLocationCurrent(const ContentCatalogLocation&) const;
+  // Copy the captured physical record to the exact selected managed device.
+  // The caller owns UI policy, task cancellation and the result delivery.
+  X_RESULT CopyManagedContent(const ContentCatalogLocation&,
+      const ContentSourceState& selected_destination,
+      const std::atomic<bool>* canceled = nullptr,
+      std::atomic<uint64_t>* progress = nullptr);
+  X_RESULT MoveManagedContent(const ContentCatalogLocation&,
+      const ContentSourceState& selected_destination,
+      const std::atomic<bool>* canceled = nullptr,
+      std::atomic<uint64_t>* progress = nullptr);
   // Owns only opened native input and exact managed destination authorities;
   // never retains this manager or a Kernel pointer after preparation.
   class PreparedImport final {
@@ -725,21 +759,29 @@ class ContentManager {
   bool ValidatePackageSelection(const PackageSelection&) const;
   std::unique_ptr<ContentPackage> MountPackageSelection(
       std::string_view, const XCONTENT_AGGREGATE_DATA&, PackageSelection&, uint32_t);
-  struct PendingPackageAdmission { size_t readers = 0; bool mutation = false; };
-  struct PackageAdmissionState {
-    std::mutex mutex;
-    std::map<std::filesystem::path, PendingPackageAdmission> pending;
-    bool closed = false;
-  };
-  std::shared_ptr<PackageAdmissionState> package_admissions_ =
-      std::make_shared<PackageAdmissionState>();
+  std::shared_ptr<vfs::HostPathDevice> CaptureTitleCacheVolume(
+      const ContentSourceState&) const;
+  struct PackageAdmissionState;
+  std::shared_ptr<PackageAdmissionState> package_admissions_;
   std::shared_ptr<PackageAdmission> ClaimPackagePath(
       const std::filesystem::path&, bool mutation,
       BorrowedContentMountDiagnostic* diagnostic = nullptr);
+  bool CanClaimPackagePath(const PackageAdmission&,
+                           BorrowedContentMountDiagnostic*) const;
+  X_RESULT TransferManagedContent(const ContentCatalogLocation&,
+      const ContentSourceState&, bool move, const std::atomic<bool>*,
+      std::atomic<uint64_t>*);
+  std::array<std::shared_ptr<PackageAdmission>, 2> ClaimTransferPackages(
+      const std::filesystem::path& source,
+      const std::filesystem::path& destination, bool move);
   struct RootAdmission;
   std::unique_ptr<RootAdmission> ClaimRootName(std::string_view,
       BorrowedContentMountDiagnostic* diagnostic = nullptr);
   struct BorrowedPackageSelection;
+  std::vector<std::string> ListVolumeCache(uint32_t device_id,
+                                           bool all_types) const;
+  X_RESULT InvalidateCachedTitleUpdate(const BorrowedPackageSelection&);
+  void RetireCachedTitleUpdateDescriptors();
   std::unique_ptr<BorrowedPackageSelection> CaptureBorrowedPackage(
       std::string_view, X_RESULT&, const ContentSourceState* = nullptr,
       BorrowedContentMountDiagnostic* diagnostic = nullptr);
@@ -791,6 +833,9 @@ class ContentManager {
                                XContentType content_type,
                                XCONTENT_AGGREGATE_DATA& data,
                                std::string_view source_id) const;
+  X_RESULT DescribeContentLocation(const ContentSourceState&,
+      std::filesystem::path, XContentType, bool read_only,
+      ContentCatalogLocation&) const;
   X_RESULT ReadContentHeaderFileFromSource(
       const std::filesystem::path& package_path, uint64_t xuid,
       uint32_t title_id, XContentType content_type,

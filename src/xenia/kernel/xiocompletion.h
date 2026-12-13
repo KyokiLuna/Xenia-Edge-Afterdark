@@ -10,6 +10,7 @@
 #ifndef XENIA_KERNEL_XIOCOMPLETION_H_
 #define XENIA_KERNEL_XIOCOMPLETION_H_
 
+#include <optional>
 #include <queue>
 
 #include "xenia/base/threading.h"
@@ -35,8 +36,10 @@ class XIOCompletion : public XObject {
 
   void QueueNotification(IONotification& notification);
 
-  // Returns true if the wait ended because a notification was received.
-  bool WaitForNotification(uint64_t wait_ticks, IONotification* notify);
+  // The NT timeout is signed 100 ns ticks. Null waits indefinitely, negative
+  // is relative, and a positive value is an absolute guest system time.
+  bool WaitForNotification(std::optional<int64_t> timeout_ticks,
+                           IONotification* notify);
 
  private:
   static constexpr uint32_t kMaxNotifications = 1024;

@@ -329,9 +329,27 @@ strictly greater than the base and its size is nonzero. The stock
 or empty records. Other failed probes close without invalidation. The
 flag-0x1000 path returns the name and retained cache descriptor with an
 invalid file handle. The consumer opens the translated package path
-separately. Normal close of that descriptor unlinks the cache record
-without reopening the package. Explicit invalidation can reopen that
-same path to set disposition.
+separately. Normal close removes the descriptor from the active list
+and preserves the package. Explicit invalidation can reopen that same
+path to set disposition.
+
+Storage discovery supplies a volume prefix to `0x81677EA8` through the
+device-arrival path at `0x8167ACF8` and `0x81679508`. The bootstrap at
+`0x81675D40` opens the discovered prefix plus `Cache`, queries the actual
+volume geometry, and publishes indexed `SysCache` aliases in the System
+and caller namespaces. The device-arrival record carries the prefix at
+offset zero (`0x8167E98C`), and `0x8167E400` adds the trailing separator
+before cache registration. A cache leaf therefore belongs under the
+arriving volume's `Cache` directory. The registered HDD public volume
+is the natural host authority for that directory. Installing and selecting
+a packed update should retain that exact public-volume generation through
+the shared storage rules. TITLE lookup at `0x81678794` can restore its own
+alias from that recorded prefix. `XamCacheOpenFile` applies flag `0x4000`
+when the caller is outside SYSTEM at `0x81678EDC`. The stock scan selects the
+highest revision within a key and attempts to delete lower cache records at
+`0x816788C4` and `0x816788DC`. This requires an owned cache record at those
+paths. A host installer source or a title's utility cache supplies no
+deletion authority.
 
 The registered update-volume search follows the eligible cache branch. The
 exact successful path is retained while the patch descriptor and
@@ -413,9 +431,190 @@ the loader resumes the affected executable.
 The normal installer currently publishes these STFS inputs through the
 existing content transaction. The focused restart fixture uses a cache-style
 filename to exercise that path, private preparation, alias contention and
-close. Cold native cache installation, the stock lookup and invalidation
-paths, and Minecraft TU0–TU6 gameplay remain unverified. The Minecraft
-acceptance needs internally available copies of the matching raw fixtures.
+close.
+
+The private R14 Linux AppImage (`6165815e60b7…`) was also replayed with the
+actual Creators Club TU2 package. In an isolated fresh state, canceling Tools
+→ Install Content produced no package. Selecting the pinned `LIVE` file
+installed five original members and the byte-exact aligned STFS header under
+`584E07D1/000B0000`. A fresh process refused a duplicate with `0xC0000035`.
+All installed bytes still matched after a further cold reopen. The packed cache
+file was absent after every phase. This passes ordinary installer persistence
+and identifies the missing system-cache publication route. The detailed
+receipts are under `r14-integrated-hdd-verification/packaged-cache-title-update-proof`
+in the private evidence tree.
+
+The later native Release test validates the filename against a bounded XEX
+delta header read from the already-open STFS device. It verifies that the
+delta source is the cache key's base version and that the exact delta target
+is the encoded revision. The keyed launch consumer uses the same predicate.
+The import pins the packed file's write generation before admission, verifies
+it after reading the delta, and keeps that handle through installation. The
+focused kernel test verifies refusal for contradictory source, target and
+descriptor offset. The actual Creators Club TU2 package still installs,
+rejects duplicates, and survives a cold reopen in the isolated native Release
+replay.
+
+The next native Release replay published the complete stock STFS package at
+`volumes/hdd0/partition1/Cache/TU_1C4S1UH_200000C000000.0000000G000G3`.
+The file matched the original SHA-256 after installation, duplicate refusal,
+and another cold reopen. Canceling the file picker wrote no cache record.
+The runtime publishes the committed entry through the existing HDD mount.
+The host title loader prepares the cache entry through the shared retained
+package path and preserves the `UPDATE:` ownership boundary. The focused
+kernel replay mounts a cache record after restart, verifies the competing
+alias is refused, closes the mount, and checks the cached bytes alongside a
+separately installed content-directory update. The loader weighs an exact
+source signature first, the packed cache before the content directory, and
+the media-specific cache key before the wildcard key.
+
+`XamCacheOpenFile` now supports the mapped type `0x0B`, path-only lookup.
+The cache owner selects the highest validated revision for the exact title and
+key and retains the package by guest process and descriptor address. Existing
+guest consumers receive a path on the registered volume and can open it through
+the normal borrowed-content route. Normal close drops that record. Explicit
+invalidation and typed reset remove the exact retained file and update the
+mounted namespace together. Another live reader prevents removal. The packed
+records also feed the host title-details pane alongside content-directory
+updates. Guest cache operations outside this title-update path remain limited.
+
+The R17 Release kernel tests exercised the descriptor through the actual
+`0x2B4` and `0x2B5` export trampolines on a SYSTEM thread. They verified the
+returned path, revision, length, invalid file handle, and preservation of the
+internal bytes. The storage scenarios covered a second owner, retained readers,
+reset, cancel during a real stage write, normal close, and shutdown. The
+focused scope passed 487 assertions. Host import and managed format regressions
+passed 1,327 assertions. A separate R17 native Release replay verified cancel,
+install, duplicate refusal and cold persistence again using the stock Creators
+Club TU2 input. See `r17-native-cache-consumers` in the private evidence tree.
+The R18 host replay selected an offline library entry with Creators Club's
+title ID and opened its Content tab. Before installation, Title Updates
+showed “Nothing installed.” The normal installer then added the stock TU2.
+The Content tab showed “XNA Game Studio 2.0 A (Hard Drive cache)” with a
+display size of 1.7 MB
+in the same process and after a cold reopen. The package bytes matched in
+both processes. The offline executable supplied library metadata and was
+never launched. See `r18-host-cache-details/qualification` for captures and
+the linked Release identity.
+
+On Linux filesystems that support unlinked stages, the installer writes to an
+unnamed inode on the registered volume using the shared space admission. It
+flushes the complete file before linking it into the case-insensitive cache
+namespace and then flushes the directory. The first public name is the actual
+cache name. If the writer terminates mid-copy, the kernel closes the stage
+without leaving a partial directory entry or requiring a startup scan. The
+R19 interruption test let the first 256 KiB write finish, stopped the writer
+in the next read, reopened the cache and successfully retried the same input.
+The previous named staging implementation left a partial entry at both
+checks under the same test. See `r19-interrupted-cache-import/writer-interruption-verified`.
+The same R19 revision passed 514 focused cache assertions, 1,327 broader kernel
+storage assertions, and 50 base storage assertions. The original TU2 also
+installed and appeared in the host Content tab again, both immediately and
+after cold reopen. See `r19-interrupted-cache-import/stock-tu2-ui-recheck-02/qualification`.
+
+Filesystems that lack unlinked stages use the managed volume’s private staging
+root. Before any package bytes are written, a native file attribute binds
+custody to the managed device, content epoch and staged inode. Restart recovery
+checks that proof during the existing private inventory. A file without proof
+is preserved. The writer flushes the package and atomically renames it on the
+same filesystem, with a fresh check for a case-folded collision. The flush of
+both directories determines durability after the rename. A failure at that
+point still reports that the package was published.
+
+R22 forced the named route in the Linux base executable. It verified
+byte-identical publication, case-folded collision refusal and cancellation
+after a real write. A separate process stopped mid-copy with a foreign file
+using the same naming pattern. On reopen, the managed owner removed the
+interrupted stream, retained the foreign bytes and accepted a retry. See
+`r22-portable-cache-custody/attempt-03/focused/result.json`. Darwin execution,
+post-rename power-loss behavior and retail stale-record behavior remain open.
+
+The exact R22 AppImage also passed the stock video transport replay. The
+ordinary installer admitted the Optional Media Update and the host media
+reference. After a cold restart, the stock Dashboard opened the reference in
+Video Player. The authored H.264 frames advanced, held on Pause, resumed,
+seeked back 48 frames and resumed from the earlier position. The native Guide
+opened with the expected controls, and closing it returned to advancing
+video. The AppImage and guest plan hashes were checked in both processes,
+which closed normally. See `r22-portable-cache-custody/packaged-transport-recheck-proof/`.
+
+A separate R22 playback run matched six decoded H.264 frames across the
+authored clip. The owned audio sink captured the expected 440, 660 and
+880 Hz AAC segments in order, each sustained for four seconds. The same
+Optional Media Update and media reference were observed after reopening.
+See `r22-portable-cache-custody/packaged-mp4-proof/playback-acceptance.json`.
+
+The exact R22 AppImage passed fresh local profile creation through the native
+Guide, storage picker and onscreen keyboard. MiniCreator returned success for
+the selected preset. After normal exit, an independent read matched its complete
+appearance bytes to the installed preset with the new XUID. The original
+MiniCreator profile-sync Task was unobserved by the controller test. The
+after-exit read verified the signed Account, Header and dashboard GPD.
+
+With that same local profile, stock Avatar Editor changed the hair swatch from
+RGB `[4,4,4]` to `[96,68,22]`, saved and exited normally. The original Account
+and XUID survived while Header, GPD and appearance advanced. A separate cold
+reopen displayed the saved swatch at the same position. The read-only replay
+left the durable profile byte-identical. See
+`r22-portable-cache-custody/fresh-native-r22/acceptance.json`,
+`r22-portable-cache-custody/r22-stock-editor-edit/acceptance.json` and
+`r22-portable-cache-custody/r22-stock-editor-reopen/acceptance.json`.
+
+The same R22 profile entered a playable Safety First race in the original
+Doritos Crash Course package. The timer advanced and the avatar visibly
+moved during play. The in-race model showed the saved hairstyle and navy
+outfit seen in the cold Editor replay. The scenes use different lighting,
+and exact rendered color parity remains unmeasured. Canceling Xbox Home
+left the race active. Confirming launched
+the installed Dashboard in the same process and Guide opened again. The
+signed Account and appearance bytes matched the cold Editor state before
+and after gameplay. See `r22-portable-cache-custody/doritos-r22-saved-avatar/`.
+
+R22 also passed the managed-copy JPEG replay. After copying the isolated
+picture source through the normal media importer, the test made the original
+folder unavailable and restarted. Stock Picture Viewer kept the copy active,
+recovered from a truncated JPEG and rendered the valid nested JPEG. An
+independent image comparison matched all three valid captures to the authored
+fixture. The source bytes and saved media record remained unchanged. See
+`r22-portable-cache-custody/packaged-picture-copy-proof/scenario-acceptance.json`.
+
+The exact R22 stock WMV replay retained a read-only source across a cold
+restart. Seven displayed frames matched the authored reference between
+frames 48 and 247. The owned stereo output reproduced the expected 440,
+660 and 880 Hz regions in order, each lasting four seconds. See
+`r22-portable-cache-custody/packaged-wmv-proof/playback-acceptance.json`.
+
+On the same R22 AppImage, System Music Player cold-opened its saved reference
+and read both the fixture MP3 and WMA from the portable device. Owned PCM
+matched the authored MP3 in seven quarter-second windows and the WMA in 21.
+The speaker slider visibly advanced on each of the two inputs. The guest
+volume read and write calls returned success. Music seeking and isolated
+gain measurement for a single unchanged tone remain open. See
+`r22-portable-cache-custody/packaged-music-proof/playback-acceptance.json`.
+
+The available offline Creators Club base has Media ID `00000000`, version
+`40521D00`, and a different signature digest. The TU expects Media ID
+`0EDD6F4F` and base `20000003`. A matching retail base is required to verify
+Creators Club’s end-to-end use of the installed update.
+Minecraft TU0–TU6 gameplay requires internally available copies of the base
+and matching raw updates.
+
+The private R20 AppImage passed the original Creators Club TU2 installation
+and host Content tab checks, including immediate visibility and cold reopen.
+The installed bytes matched the package. The same AppImage also passed a
+fresh fallback launch and normal shutdown. All five direct executables
+passed 3,147 cases and test sections, and the installed-System subset passed
+37 more. The isolated base and fallback runs resolved the initial overlapping
+storage lock failures. See `r20-integrated-private-acceptance/QUALIFICATION.md`.
+
+R21 connects console settings and signing to the existing Darwin volume proof
+and private directory protection. On Darwin the bootstrap establishes the
+physical volume identity before creating the console owner. Both native
+platforms refuse guest setup when the console or snapshot recovery root could
+not be protected. The Linux tests passed 56 cases and test sections, including
+durable XConfig, certificate preservation after reopen, and denial of guest
+admission through a host alias. Darwin execution remains open. See
+`r21-darwin-console-authority/CONSOLE-AUTHORITY.md`.
 
 Maintain the absolute 20 GiB free-space floor and budget peak build/import/
 backup/packaging space. Never rerun completed retention appliers. Original data
@@ -482,7 +681,7 @@ Evidence paths below are relative to the private research evidence directory.
 | Shared profile settings reader | Passed in direct tests | Explicit XUID reads and enumeration share validated Account/GPD observations. Exact mounted-device identity survives normalized keys; sign-out, busy-handle retry, retirement, retained rows and same-root Kernel restart are covered. Native account adoption and the complete create/repair/editor flow remain open. |
 | Native avatar engine and resource cleanup | Blocked by native execution prerequisites | The coherent F2/F3 owner is integrated and compiled; eight real memory-backing/contract cases pass. It retains original callers, native Tasks, callbacks, source devices and cleanup ownership. A complete isolated plan is prepared but unselected. Actual native control Tasks, genuine client callbacks, asset buffers, event/poller reuse, failed-start shutdown and rendering remain unexecuted. Animation, MiniCreator and Editor extensions remain open. |
 | Native media source/query services | Selected-source producer passed direct tests; native prerequisites remain open | All 19 corrected cases passed against actual filesystem/VFS/source services. Read-only references, identity persistence, replacement/removal and private metadata publication are covered. Genuine native objects, cursor retirement, source attachment, import UI and player remain separate unfinished consumers. |
-| JPEG, MP3, WMA, WMV and H.264/AAC MP4 | Untested for actual viewing/playback | Genuine ExtraAV codec modules are present and hash-verified. Their presence is not playback evidence. All required formats, seeking, Guide handoff, missing sources and restart remain mandatory. |
+| JPEG, MP3, WMA, WMV and H.264/AAC MP4 | Untested at V24 | Genuine ExtraAV codec modules are present and hash-verified. Later R11 video and audio replays are recorded below. |
 
 The V24 build and complete regression records are in
 `hdd-gate/root-integrated-hdd-engineering-20261115-v24-private-media-publication/`.
@@ -1813,6 +2012,1091 @@ processes and controller all closed normally. See
 `evidence-r11-combined-stock-mp4-surface-40/{surface-observation,verification}.json`
 and `surface-descriptor-analysis-v1/case40-present-layout.txt` in the MP4
 evidence directory.
+
+The Linux profile/avatar checkpoint's private media replay reopened the
+same 17559 System, Optional Media Update and selected fixture. Its stock
+Restart action reached the same output transform. All twelve successful
+output returns had a `92040F04` outer buffer whose retained child exposed
+`92041050`. The normalized child held surface `40961050`, which also
+appeared in the player's decoder slot in all sixteen presentation
+observations. The separate presentation texture used physical base
+`1DFA2000`. The mapped player resolve caller supplied EDRAM tile 415.
+The Vulkan witness captured zero pairs with its initial resolve predicate,
+so the actual GPU command geometry and output bytes remain unproved.
+
+All five screen captures failed the independent reference comparison.
+The owned audio capture contained no sustained AAC reference anchors.
+Both application phases and the virtual controller closed normally.
+The installed System, MP4 and codec bytes were preserved. See
+`r11-stock-mp4-ownership-after-profile-checkpoint-20261212/run01`.
+
+The second replay recorded twelve matching Vulkan resolve commands. Each
+resolved tile 415 at 1x into a 160×96 RGBA target. The command wrote 61,440 bytes
+starting at `1DF96000`; the native presentation header named `1DF95000`.
+That one-page difference put the last page outside the initial witness's
+admission range. The command's ownership and length are now observed. The
+stock texture-bind function derives an extra page bit from the high address
+bits, adds it to the low 29 bits and stores the resulting fetch word at
+`921ABD68`. Applying those instructions to the second replay's header predicts
+`1DF96000`, the observed resolve address. An observation of the active fetch
+register and paired pixel bytes is still needed. Both processes exited
+normally with the same managed codec and media reference. See
+`r11-stock-mp4-ownership-after-profile-checkpoint-20261212/run02` and
+`native-texture-page-merge.json`.
+
+A third run recorded 24 active slot-zero Vulkan fetches of the native
+160×96 texture. The header encoded `1DFA2000`. Every final register and
+bound cache entry used `1DFA3000`, the exact resolve destination. This is
+the page adjustment predicted by the stock texture-bind code.
+
+Six completed direct resolve submissions yielded paired EDRAM and
+device-local destination bytes from the same GPU command. After the native
+red/blue permutation and 2D detiling, RGB agreed pixel for pixel within
+every pair. Both members of every pair failed the reference-frame check,
+and the five independent screen captures still failed. The earliest
+sampled pixels that diverge from the fixture are on the video writer's
+side of the resolve. The remaining boundary includes the native video
+writer, decoded planes and its GPU shaders. The paired observation leaves
+the production resolve and texture addressing unchanged.
+
+Fine-window analysis of the three owned AAC recordings found a 120–130 ms
+interval at 440 Hz in each. The 660 Hz and 880 Hz reference segments were
+absent. Both application phases closed normally with preserved inputs.
+See `run03/retention.json`, `decoder-boundary-receipt.json` and
+`mp4-pcm-fine-window.json` in the checkpoint media evidence directory.
+
+A fourth isolated replay recorded draws to decoder surface tile 415. The
+stock conversion draw used vertex shader `1D35E4EEADB3BD37`, pixel shader
+`30B4FF7B03C99B03` and three linear single-channel textures. The luma
+texture was 160×96 and both chroma textures were 80×48. All three bound
+addresses were observed on two draws with complete, fence-retired upload
+copies. Against all 288 decoded reference frames, the closest combined
+plane errors were 81.42 and 91.76 on the 8-bit sample scale. Swapping the
+chroma planes increased both errors. Half the pixels in the first luma
+upload were zero. Both complete sets were already divergent as inputs to
+color conversion.
+
+All eight captured plane bases matched earlier device-local memory export
+ranges declared by the stock `Shader_FilmGrainCopy` vertex shader
+`EEA36CDE1031EC40`. The recorded linear fetch pitch was 256 bytes. The
+export capacities of 24,576 and 12,288 bytes match that pitch at the observed
+luma and chroma heights. This ties the real texture inputs to named decoder
+work and leaves the actual export bytes, their earlier inputs and the
+linear upload as distinct boundaries to qualify. Six additional resolve
+pairs agreed between source and destination. The six suspected CPU dispatch
+sites had no hits on this path. The PCM recording missed the sustained AAC
+anchors again. Both processes closed normally with the installed media
+package preserved. See `run04/writer-analysis.json`,
+`run04/yuv-reference-comparison.json`, `run04-resolve-comparison.json` and
+`run04/retention.json` in the checkpoint media evidence directory.
+
+The next replay retained sixteen completed stock FilmGrainCopy exports from
+the existing Vulkan staging path. It added no GPU wait. Eight staged outputs
+and later uploads shared the same physical base. Under the observed 256-byte
+linear pitch, all eight differed. At `1DC16000`, all 15,360 active luma bytes
+were 16 in the earlier export. Every active byte differed in the later
+upload. This establishes a difference between the two observations across
+separate submissions. The earlier values alone do not establish correct
+decoding or exclusive ownership until sampling. Inspect intervening writes
+and the raw device buffer read by the texture loader to distinguish changes
+in backing memory from the upload conversion itself.
+
+The supplied decoded Metro `dash.ExtraAVCodecs.xex` contains byte-identical
+microcode for this runtime shader. Its disassembly shows unnormalized `tf0`
+texture reads and repeated memory export allocations. It explains the lack
+of vertex-buffer inputs in the trace. Both phases closed normally, with the
+managed codec files preserved and sustained AAC still absent. See
+`run05/export-upload-comparison.json`, `run05/retention.json` and
+`film-grain-copy-reference.json` in the checkpoint media evidence directory.
+
+The same-upload replay copied the exact linear device-buffer input and the
+normalized output in each of eight texture loads. All eight pairs agreed
+sample for sample. For draw 3, the 23,040 active bytes of all three planes
+also matched the earlier completed FilmGrainCopy exports. That triplet was
+byte-identical to the first faulty triplet from run 04 at other physical
+addresses. Its closest combined error across all 288 reference frames was
+81.42. This places at least one complete bad frame at or before the stock
+FilmGrainCopy output. The other five planes changed between the earlier
+export and the sampled load. The arithmetic or source texture feeding that
+shader and the subsequent writes need separate evidence. The measured
+linear texture loads preserve the bytes they receive.
+
+Both processes closed normally and sustained AAC remained absent. The stock
+audio dispatch, ring-copy and voice-creation instructions were independently
+verified against the installed 17559 image so that a later capture can join
+actual sample bytes to their voice and outstanding-buffer lifetime. See
+`run06/first-bad-native-export.json`, `run06/retention.json` and
+`native-aac-validation-frontier.json` in the checkpoint media evidence directory.
+
+The next isolated replay paired sixteen FilmGrainCopy draws with copies of
+the Vulkan images they sampled and already-awaited staging bytes from the
+memory exports. It recorded the original vertex counts, fetch descriptors,
+swizzles and shader constants. Each observed draw used the stock non-grain
+copy branch with four active bytes per input texel. All 130,560 active bytes
+matched their exports at the observed 256-byte destination row pitch. One
+set of source addresses contained a recurring scrambled picture and the
+alternate set contained neutral `16/128/128` values. The last observed
+stock writers for the scrambled addresses were DeblockLumaShuf and
+DeblockChromaShufB. The image copy establishes that the corruption was
+already present in the sampled textures. The earlier export declarations
+identify preceding passes whose bytes and consumers still need to be joined.
+See `run07/film-copy-byte-proof.json` and `run07/retention.json`.
+
+The deblocking replay recorded 150 decoder draws and 132 completed staging
+captures. Nine matches paired the preceding DeblockLumaShuf or
+DeblockChromaShufB exports with the later sampled FilmGrainCopy texture.
+All nine matched exactly, including a complete scrambled luma and chroma
+set. The stock luma reshuffle reads a preceding 67,584-byte vertex range
+used by the horizontal and vertical deblocking passes. Those passes were
+recorded but did not appear in the normal CPU staging captures. Capture the
+device-local bytes across that handoff before assigning an error to the
+reshuffle or bypassing the CPU memory checks. See `run08/deblock-graph.json`
+and the byte-verified `native-deblock-shader-map/verified-shaders.json`.
+
+The device-local replay completed 146 producer snapshots and 14 shuffle
+vertex-buffer snapshots. Twelve producer-to-read matches preserved all
+146,560 bytes, including both 67,584-byte luma reads and the sampled chroma
+ranges. Those producers had zero CPU-mirror-eligible bytes. Their GPU
+consumers still received the observed bytes in command order.
+
+The first vertical wave's slot-four fetch names the luma prediction export
+at `1C97E000`. The last of fifteen prediction publications there had 22
+distinct byte values and no zero bytes in its 15,360-byte range. The first
+sequence of 30 vertical and horizontal deblocking exports contained only
+`0`, `121` and `122` in the recorded scratch range. The scratch observations
+include padding and build on a complete scrambled output at the later
+reshuffle. The exact slot-four image sampled by the vertical wave remains
+unmeasured, so the data does not yet distinguish a stale texture from
+addressing or shader arithmetic in that wave. Both processes exited normally
+and sustained AAC remained absent. See `run09/device-deblock-graph.json`,
+`run09/intra-prediction-to-first-deblock.json` and `run09/retention.json`.
+
+The next replay read the image actually bound at slot four before each of
+the first four vertical deblocking draws. Each contained the full 15,360-byte
+luma prediction, byte for byte, with 22 distinct values and no zeros. Each
+image also matched its raw device-memory input. This rules out stale
+prediction data at those four draws. See `run10/first-wave-texture-proof.json`.
+
+The same stock shader reads a 240-texel, one-dimensional unsigned integer
+lookup table at slot three. Its first lookup at instruction 58 supplies
+coordinates for four later luma samples. All four observed draws had valid
+guest fetch descriptors for `k_32` and an empty host binding. The Vulkan
+format table had no loader for that format. See
+`run11/unbound-stock-k32-texture.json`.
+
+The Vulkan loader now uses the existing endian, tiling and upload path to
+convert signed or unsigned `k_32` to `R32_SFLOAT`. The texture cache keys
+include the guest integer or normalized mode because the same bytes need
+different conversions in those modes. The four regular and scaled shaders
+passed SPIR-V validation. On RADV the unscaled loaders returned 64 bit-exact
+results covering both numeric modes, both signs, two endian orders and
+rounding boundaries. See `k32-production-candidate/rounded` for the shader
+and compute receipts.
+
+On the next native run, all four sampled vertical deblocking draws bound
+the 240-texel lookup as `R32_SFLOAT`. The first sampled luma inputs to
+FilmGrainCopy carried 22 and 132 distinct byte values, up from 3 and 1 in
+the earlier replay. The five non-initial sampled resolves moved closer to
+the authored fixture. Nearest-frame RGB error was 61.938–89.007 on the
+0–255 scale, compared with 100.624–111.192 in the earlier six-pair replay.
+All six candidate source and destination RGB pairs matched exactly. Frame
+content and sustained AAC failed acceptance. Transport remains untested.
+The original System files and installed codec inputs passed their integrity
+checks and both isolated processes exited normally. See
+`run12/vertical-wave-input-contract.json`, `run12/film-copy-byte-proof.json`,
+`run12-resolve-comparison.json` and `run12/retention.json`.
+
+The first 150 mapped draws in each run supplied 315 valid texture
+descriptors across seven formats. There was one use of an unsupported
+format on the original loader table, the `k_32` lookup, repeated across
+30 draws. Four additional descriptors belonged to the stock reshuffle's
+predicated 3D path and carried the guest's null resource. The format bits
+in those null descriptors do not establish a use of `k_1_REVERSE`. See
+`run12/stock-decoder-format-inventory.json`.
+
+The original audio copy and submit path now has a static byte-count and
+buffer-ownership map. Descriptor offset `+4` is the committed byte count
+and `+8` is the writable payload pointer. The original copy advances those
+bytes before submitting the same descriptor to the selected source voice.
+Both the accepted submission and the failure refund have distinct mapped
+branches. These fields identify the pending comparison with the owned PCM
+sink. See `native-aac-copy-contract.json`.
+
+The stock audio trace observed a 48 kHz stereo float source voice. All
+24 submissions returned success and carried 172,800 total PCM bytes,
+equal to 0.45 seconds including silence. Fifteen copied ranges reproduced
+all eight populated submissions from the third burst byte for byte. The
+voice received a short 440 Hz segment, which also reached the owned sink.
+There were no further submissions to that voice in the capture. The
+original video presentation call was still observed 515 guest frames
+after the final submission. This places the first unproved sustained-audio
+boundary before the voice queue. Follow the decoder producer, its input
+and its next-buffer request after the last successful copy. Both isolated
+phases closed normally. See `run14/native-aac-buffer-ownership.json`,
+`run14/retention.json` and the workspace archive recorded in
+`run14-closed-workspace.jsonl`.
+
+All 24 submissions in that capture came from the synchronous renderer start
+path, with original returns through `92618910` and `9261901C`. The next
+replay joined the actual renderer, timer context and callback interface.
+Three relative `-50` millisecond arms returned success. The recurring
+worker never entered for that renderer. There were 17 observed audio
+ingress calls. See `run15/native-aac-refill-lifecycle.json`.
+
+The mapped work queue creates its completion port through `92812618`.
+The timed queue constructor sets its wait interval to 10 ms. The worker
+passes that interval through `92492BA0` and `92812730`. The latter calls
+`92198A58` to write a signed negative 64-bit timeout in 100 ns units, then
+calls `NtRemoveIoCompletion` at `9281276C`. The prior export truncated
+the timeout to its low DWORD. The completion port's old positive-value
+conversion interpreted those remaining bits as a millisecond count. For
+10 ms that count is 4,294,867,296 ms.
+
+The completion wait now receives the full signed timeout and preserves the
+difference between zero, relative, absolute and indefinite waits. The
+cooperative path supplies the deadline to the guest scheduler. A timed out
+or invalid removal leaves its guest outputs intact. Packet status and
+byte count come from the notification that was actually dequeued.
+
+The registered `NtRemoveIoCompletion` regression passed its relative,
+expired absolute, invalid-handle and queued-packet cases. The broader
+`[file_control]` selection also passed with 76 JUnit case entries. The native MP4
+replay then recorded 1,838 real completion-port timeout returns and one
+packet return from the mapped queue worker. The same renderer received 247
+recurring refill callbacks and made 246 further arm calls. The first 512
+submissions accepted 3,709,440 PCM bytes. All 32 sampled copies preserved
+their bytes. The owned sink heard 4.0 seconds of the 440 Hz segment, 3.8
+seconds of the 660 Hz segment across two windows, and 2.8 seconds of the
+880 Hz segment before capture ended. The sustained audio path is restored
+for this fixture. The combined playback verifier still failed its
+complete-tone and frame requirements. The six video comparisons were
+identical to the earlier fixed32 replay. The two complete decoded YUV
+triplets sampled before color conversion both differ from every authored
+reference frame. Their closest errors were 52.182 and 52.610 on the
+0–255 scale. Swapping the chroma planes made both matches worse. Both
+phases exited normally. See
+`completion-timeout-production/direct-result.json`,
+`completion-timeout-production/file-control-direct-result.json`,
+`run16/native-aac-refill-lifecycle.json`, `run16/owned-aac-summary.json`
+and `run16/yuv-reference-comparison.json`.
+
+### Signed shader address offsets in the stock MP4 decoder
+
+The authored first IDR macroblock uses luma QP 18 and disables the in-loop
+deblock. Decoding its CAVLC input and reconstructing it with the specified
+intra predictor reproduces all 256 luma bytes of the independent reference.
+The stock decoder's first completed GPU dequant output has all 16 DC
+coefficients reduced to one eighth, with rounding. The luma prediction for
+that macroblock spans 121–122, compared with 74–82 in the reference.
+
+The stock vertex shader `84E5EC18FF156D3B` writes a negative offset with
+`maxas` and reads `c[13+a0]` and `c[14+a0]`. The separate luma AC shader
+`16BDBB3B2D43871E` uses the same pattern at `c[23+a0]` and `c[24+a0]`.
+Commit `315a51d4c` clamped these scalar offsets to match the former DXBC
+translator. The SPIR-V translator now implements the signed range
+`[-256, 255]` for both scalar opcodes, preserving each rounding rule. The
+indexed access still bounds the final effective constant index. Persistent
+shader storage keeps guest microcode and translates it again when loaded.
+See `native-deblock-shader-map/verified-shaders.json`,
+`run16/first-luma-macroblock-comparison.json` and
+`witness-signed-scalar-address-build.json`.
+
+The isolated stock player replay with that translator matched all 16 DC
+coefficients and restored the first luma block to the 74–82 reference range.
+Both complete sampled YUV uploads matched reference frames 1 and 2 byte for
+byte. Two later window captures at 4.083 and 8.083 seconds showed their
+authored frame numbers, 98 and 194. Each was the closest match to that same
+frame among all 288 reference frames. All six paired RGB resolves preserved
+their source exactly. Two early RGB sources still differed substantially
+from the nearest reference and need investigation at the producer.
+
+The owned sink heard all three tone frequencies. The first sustained tone
+started about 12.2 seconds into the cold capture. The harness ended capture at
+22 seconds and retained 1.6 seconds of the last tone. Complete audio and
+transport acceptance need a window timed from actual playback. Both replay
+phases closed normally. The managed Optional Media Update receipt and source
+System seal matched before and after; the replay updated its own bookmark
+and two configuration records. See
+`run17/yuv-reference-comparison.json`, `run17/presented-reference-comparison.json`,
+`run17/resolve-all-timestamps.json`, `run17/controls/cold-video/playback-observation.json`
+and `run17/retention.json`.
+
+### Playback-relative capture and Scour transport
+
+The repeat used the same signed-offset ELF and timed its observation from
+two consecutive 440 Hz windows in the owned PCM capture. It recorded
+reference images at frames 10, 52, 95, 147 and 189 in playback order. Both
+subprocess phases exited normally.
+
+The longer window captured the final 880 Hz segment. The full AAC criterion
+still failed. Comparing both channels to the authored fixture exposed a
+32 ms near-zero interval and three 5.333 ms near-zero intervals inside the
+tones. Those lengths are multiples of a 256-sample render block at 48 kHz.
+The independent decode had no near-zero intervals at the same threshold.
+The private sink proves that these gaps reached the consumer. Locating
+their origin still requires a join between the guest voice, the host APU
+queue and the SDL submission. See `run18/owned-pcm-continuity.json`,
+`run18/presented-frame-progression.json` and `run18/retention.json`.
+
+The next cold run used the same ELF, media input and owned sink with PPC
+instruction tracing, GPU readbacks and the private AAC buffer witness
+disabled. It captured the three consecutive 440, 660 and 880 Hz regions
+for 4.0, 3.8 and 3.8 seconds. No interior near-zero interval met the 3 ms
+threshold. Six captures from the same playback matched authored frames
+9, 57, 99, 151, 195 and 240 in order. The two guest phases exited normally
+with the installed codec and System seal preserved. This is one passing
+run with the three modes disabled together. Production repeatability and
+each mode's individual effect remain open. See `run21/paired-capture-settings.json`,
+`run21/owned-pcm-continuity.json`, `run21/presented-frame-progression.json`
+and `run21/retention.json`.
+
+The matching dash embeds the `ScourScene.xur` transport bar, play/pause
+elements, progress track and seek range. Its packed scene connects to the
+stock input handler at `927A90A0`. The Start case at `927A9198` derives a
+transport command from the current media state. Another input path at
+`927AB510` selects a signed five-second displacement for the trigger
+keystrokes and sends it through `927AAF58`. That routine combines the
+displacement with the current position, bounds it and issues the native
+seek at `927AB0A0`. The input map establishes the candidates for guest
+replay. The active scene and observed media position determine which
+operation occurred.
+
+The isolated controller replay exercised Start twice before touching the
+triggers. Frame 21 held for 1.511 seconds across seven pause samples.
+After the second Start, the same stock window advanced from frame 28 to
+67. Playback subsequently reached frame 133 at 5.542 seconds. The left
+trigger opened the stock `Rewind 2X` status bar and took playback back to
+frame 96 at 4.000 seconds. Masking the rows covered by the native status bar
+matches that screenshot independently to frame 96. The initial unmasked
+seek comparison could not read the covered video region.
+
+This verifies pause, resume, and native rewind. Committing a selected
+seek position and resuming from it, plus Guide handoff during playback,
+remain open. The run disabled the private GPU readback and AAC buffer-copy
+witnesses. Both phases exited normally and preserved the System seal.
+See `run20/verified-stock-pause-resume-rewind.json`,
+`run20/controls/cold-video/native-transport-observation.json` and
+`run20/retention.json`.
+
+The next replay used the stock Pause state at the selected rewind
+position. After holding frame 96, a second Start restored forward playback
+at frames 96, 102, 106, 112 and 116 in the same window. The Guide key then
+entered the native dispatch path. Its callback returned zero and the
+renderer submitted two bootstrap frames. The first retired during the
+capture. The second retired during shutdown, after the visual observation
+window had closed. This verifies returning to normal playback from the
+selected position. The cold Guide observation needs to cover the second
+native submission and subsequent surface publication. See
+`run23/transport-and-guide-boundary.json` and
+`run23/controls/cold-video/native-seek-guide-observation.json`.
+
+The extended cold observation captured the visible native Guide over
+the playing fixture. Its six-second screenshot already shows the Guide
+heading, Xbox Home and the unsigned profile menu. The bounded OCR check
+misread the heading and the highlighted row on some frames. The captured
+panel and a second reading establish that the Guide opened. This replay
+ended with the Guide open. See `run24/visible-guide-review.json` and the
+sealed `transport-guide-wait-6s.png` and `transport-guide-wait-last.png`.
+
+A separate cold run opened and closed the Guide during the early part of
+the same clip. The native visibility sequence changed from visible to
+hidden while the same foreground generation and stock player window held
+ownership. After the panel closed, the original fixture advanced through
+frames 128, 134, 138 and 147 without another Play action. The fixed sampling
+window included the close animation and captured only ten advancing frames.
+The next recorded sample brings the observed advance to 19 frames and
+satisfies the same twelve-frame criterion. The original observations and
+the independent comparison are both retained.
+See `run25/verified-guide-handoff.json` and `run25/retention.json`.
+
+### Stock WMV replay on the current media build
+
+Case 27 used the same `seek.wmv` bytes as the earlier silent-audio cases
+and the Linux ELF that passed the paired MP4 replay. A fresh managed root
+saved the read-only folder reference through the host picker. After restart,
+17559 **Apps → My Apps → System Video Player → Portable Device** reopened
+`\Device\Mass0\seek.wmv`, and the explicit **Play** action opened the file
+in the guest. The saved reference and installed System matched before and
+after playback. PPC instruction cuts, GPU readbacks and the private audio
+buffer probes were disabled.
+
+Ten of twelve owned captures met the existing decoded-frame comparison,
+covering authored frames 2 through 250. The two nearest matches to frames
+50 and 60 had errors of 27.69 and 27.95 above the fixed 27 threshold. The
+frame-number comparison uses the 288 decoded frames without frame-rate
+conversion. The owned stereo sink recorded the 440, 660 and 880 Hz tones
+in order for about four seconds each. Between 0.1 and 11.8 seconds after
+tone onset, the stereo stream had no near-zero interval of at least
+3 ms. The independent decode of the same WMV showed the same tone order
+and no gaps of that size. Both emulator phases and the virtual input owner
+closed normally. The run held the 20 GiB reserve.
+
+This passes file-backed WMV playback for the measured fixture. The prior
+dropout remains valid for its earlier build and capture settings. The
+replay changes both, so the individual cause is unresolved. WMV transport
+and repeatability in the packaged AppImage still need acceptance. Case 26
+reached the native file open before a capture-script error ended the run.
+The corrected command, frame and audio evidence are under
+`r11-stock-wmv-audio-v1/replay-current-stock-wmv-v27.py` and
+`r11-stock-wmv-audio-v1/current-wmv-27/{retention,owned-pcm-continuity,decoded-frame-passthrough-comparison}.json`.
+
+### Stock Picture Viewer source and gallery launch
+
+The isolated Linux media ELF from the WMV replay imported the authored photo
+folder using the ordinary read-only folder picker. After a cold restart the
+saved reference still named the same `\Device\Mass0\root.jpg` with the same
+file hash. The stock 17559 **Apps → My Apps → Picture Viewer** displayed and
+focused **Portable Device**. Selecting it twice in Case 30 started and
+retired the native `92297D50` worker each time. All four retained frames
+still showed the same focused source screen. No JPEG file opened. Both
+phases and the virtual input owner exited normally.
+
+The focused Case 32 trace reached the stock source handler and successfully
+built its `pictures.xzp` resource URI (`92292BD4`, return 1). The subsequent
+native `XuiSceneCreate` call for `905_IndividualDeviceMain.xur` returned
+`0x80070005` at `92292C00` before scene navigation. The captured route
+did not reach either gallery cursor initializer, a cursor read or JPEG
+stream creation. Case 33 traced the scene loader through URI resolution,
+resource parsing, object allocation and path binding. Each returned zero.
+The scene's initialization callback returned `0x80070005` at `921E7758`,
+before `XuiSceneCreate` returned the same value to the source handler.
+
+Case 34 joined that callback to its worker startup. Both the main Dashboard
+thread and its unassigned `92297D50` child began on guest CPU 5. Creation
+returned a real thread handle at `92297E4C`. The thread-object reference
+and `KeSetAffinityThread` both succeeded, and the latter used mask 4 to
+select CPU 2. The stock helper returned the previous CPU index 5 at
+`92297E90`. The worker initializer converted that positive result into
+`0x80070005` and passed it up through `92292CB0` to scene initialization.
+The stock worker retired and the source screen stayed open.
+
+`KernelState::LaunchModule` starts the main thread without an explicit
+processor assignment. `GetFakeCpuNumber` uses a process-wide rotating
+counter when a creator is absent, and an unassigned child inherits its
+creator's guest CPU. Microsoft documents the child inheritance rule.
+The failure therefore points to bootstrap affinity. The correct initial
+assignment for the native Dashboard and other launch roles still needs
+qualification before changing that shared contract. [Microsoft Xbox 360 threading guidance](https://learn.microsoft.com/en-us/windows/win32/dxtecharts/coding-for-multiple-cores#creating-threads)
+
+Cases 30–34 closed normally where the source selection ran. The saved
+reference, installed System and 20 GiB floor were preserved. The measured
+failure occurs before JPEG enumeration and decoding, which remain open.
+See `r12-native-picture-viewer-20261212/{run30,run32,run33,run34}/retention.json`
+and `r12-native-picture-viewer-20261212/native-jpeg-gallery-affinity-boundary.json`.
+
+Case 36 repeated this path on a private Linux build with the Dashboard's
+initial thread assigned to guest CPU 0. The unassigned worker inherited
+CPU 0, and `KeSetAffinityThread` moved it to CPU 2. The stock helper now
+returned the actual previous CPU index 0. `XuiSceneCreate` returned zero,
+both gallery namespaces were queried, and Picture Viewer listed the fixture's
+`sub` folder and `root.jpg`. The change was isolated to the launch flags on
+this replay. Startup affinity for other executables remains unqualified.
+
+The same replay then opened `\Device\Mass0\root.jpg` with a successful
+`NtCreateFile` and handle `F80001E0`. The stock `0x7002C` stream request
+returned `0x65B` twice. Picture Viewer stayed on the gallery without a
+decoded photo. The media service reported uncertain ownership during its
+bootstrap step, and the application exited with code 1. The saved reference,
+installed System and 20 GiB floor were preserved. See
+`r12-native-picture-viewer-20261212/{cpu0-build,run36/retention}.json`
+and `run36/controls/cold-video/picture-observe-01.png` under the same evidence
+directory.
+
+Case 37 kept the same CPU assignment and added a private witness at the
+stream handoff. The original file-open frame matched, and Afterdark paired
+the new `XFile` with the admitted source. XAM returned success to the outer
+message, but the backend receipt was still missing. The `81706478` backend
+leaves through the shared `8172D410` register-restore tail. Its synchronous
+caller at `81706700` resumes at `81706724` and loads the native result word
+from `SP+0x50`. The queued caller returns at the separate `8170676C` cut.
+The source change observes the synchronous receipt at `81706724` and checks
+the restored frame and result before using the existing file, stream and
+source validation. This keeps genuine native failures visible to the caller.
+See `r12-native-picture-viewer-20261212/run37/retention.json`.
+
+Case 38 combined the post-call observer with the private CPU 0 launch.
+The stock gallery displayed a thumbnail for `root.jpg`. Selecting Play
+Slideshow opened both `root.jpg` and `sub\leaf.jpg`. All four observed
+`0x7002C` calls returned zero, and the media service reported no bootstrap
+failure. One fullscreen capture matched the independently decoded nested
+JPEG within the pinned pixel threshold, and both emulator phases exited
+normally. The saved source and installed System stayed identical, with
+21,558,972,416 bytes free at the lowest observed point. This qualifies the
+nested JPEG slideshow path on the private Linux build. See
+`r12-native-picture-viewer-20261212/{picture-sync-return-build,run38/retention}.json`.
+
+Case 39 replaced the private launch override with the checkout's CPU 0
+assignment scoped to the 2.0.17559.0 Dashboard XEX. The cold Dashboard and
+its gallery worker both started on CPU 0. The replay selected `root.jpg`
+from the native gallery and opened it full-size. Three captures matched the
+exact fixture. The two settled frames each had a pixel error of 2.7139 on
+the existing comparator's 0–255 RGB scale. Both emulator phases exited
+normally, and the source reference, installed System and 20 GiB floor were
+preserved. See
+`r12-native-picture-viewer-20261212/{picture-17559-scope-build,run39/retention}.json`.
+
+Case 40 opened the nested folder on the same scoped build and selected
+the 31-byte truncated JPEG. The file opened through the real read-only
+stream. The stock viewer showed its unavailable-image tile. Pressing B
+returned to the gallery, where selecting `leaf.jpg` rendered normally.
+All three recovery captures matched the independently decoded leaf JPEG.
+Both emulator phases exited normally, and the persisted reference and
+source System matched their inputs. The lowest free space was
+21,548,998,656 bytes. See
+`r12-native-picture-viewer-20261212/run40/retention.json` and the
+`picture-source-action-malformed-1.png` and
+`picture-source-action-valid-1.png` captures in its cold-run controls.
+
+Case 43 saved a reference through the ordinary folder picker, then renamed
+the isolated fixture directory before the next launch. Afterdark kept the
+same source ID and catalog bytes and displayed the entry as inactive. The
+stock Picture Viewer showed the disconnected Portable Device prompt. The
+guest device path failed to resolve and the JPEG had no successful open
+during that launch. The replay then returned the same directory inode to
+the saved path and cold-started again. The unchanged catalog activated the
+same device, and Picture Viewer opened and displayed the original JPEG.
+Every phase closed normally and preserved the installed System and 20 GiB
+floor. This covers a saved reference across absent and restored startup.
+Removal while the decoder holds a file open remains unverified. See
+`r12-native-picture-viewer-20261212/run43/retention.json`.
+
+Case 46 imported the folder through **Copy media folder** and verified the
+durable Ready record, owner directory identity, payload inode, member paths
+and file hashes. After shutdown the selected input directory was moved away
+from its original path. On cold restart the catalog still displayed the
+active copy and Picture Viewer opened `\Device\Mass0\root.jpg` through
+the managed payload. Three captures matched the root fixture at full size.
+The record and held input bytes matched across both phases, the processes
+exited normally, and free space stayed above 20 GiB. See
+`r12-native-picture-viewer-20261212/run46/retention.json`.
+
+Standalone audio fixtures are in `r12-stock-system-music-player-20261212`.
+The stereo MP3 and WMA each carry three known tones, artist and album
+metadata, and track order. The independent reference decode confirmed the
+three frequencies on both channels. The stock System Music Player's
+playback and transport remain unverified for these files.
+
+### Stock System Music Player portable folder
+
+Cases 04 and 05 imported the authored MP3 and WMA folder as a read-only
+reference, cold-started the installed 17559 Dashboard, and opened **Apps →
+My Apps → System Music Player**. Portable Device was available and took
+focus. Pressing A left the source screen in place. Both runs closed normally
+and preserved the catalog bytes, installed System and 20 GiB floor. Neither
+track reached a successful VFS open. Case 04 recorded the native folder
+initialization and close and captured the same frame before and after A.
+Case 05 isolated the result between the two calls.
+
+The music scene starts its folder read at `923503E8`. The shared `0x7001C`
+initializer returns zero at `923504B0`. The direct Dashboard ordinal 250
+call at `92350504` passes the actual cursor at owner `+0x368`, the row buffer
+and capacity from `+0x360/+0x364`, and the zero-initialized 28-byte overlap
+at `+0x36C`. The measured output capacity was `0x4B12C0`, or 6,000 folder
+rows of `0x334` bytes. `92350508` returned `0x8007139F`, which propagated
+through `922A8290` and `922A9328`. The actual cursor then closed through
+`0x7001E`. The existing native TITLE enumeration bridge recognizes the photo
+and video launch sites. The direct music import lies outside its admitted
+reader sites.
+
+The exact stock paths below are mapped from the installed executable.
+
+| Native function | Producer and lifetime |
+| --- | --- |
+| `923503E8` | Creates the shared `0x7001C/1D/1E` folder cursor, clears the existing overlap, calls ordinal 250 at `92350504`, and advances its browse phase only on accepted submission. |
+| `92350570` | Reads completion from the same overlap and closes the completed handle before the next query. It builds the `0x70014/15/16` song cursor through `92249568` and makes the next asynchronous read at `923507D4`. It also reaches that read site from the folder continuation after reinitializing `0x7001C` at `923508E0`. Row layout and initialized cursor identity must agree with the active phase. |
+| `92249568` | Creates the song cursor with `0x1628` workspace and `0x3D8` rows. The native song initializer consumes the primary or nested source descriptor and the actual counted workspace. |
+| `92350360` | Calls the original wait-enabled cancel at `92350388` with owner `+0x36C`, then closes and clears owner `+0x368`. The same owner must hold the row and overlap backing through completion or cancel. |
+
+Case 07 verified both original folder reads in the stock player. The first
+`0x7001C` initializer succeeded, `92350508` returned pending (`997`), and
+the scene returned success at `922A9328`. The next folder initializer also
+succeeded and `923507D8` returned pending. Both `0x7001D` requests entered
+the actual XAM provider and both cursors closed through `0x7001E`. The
+completion consumer then tried the song family. Its `FA/70014` call still
+went to the emulator's XMP fallback, which returned `0x80004005` at
+`92249654`; the wrapper returned `0x65B` at `92350788`. The replay
+closed both phases normally and preserved the saved reference and installed
+System. Its evidence is in
+`r12-stock-system-music-player-20261212/run07/retention.json`.
+
+The song route's exact factory creates a `0x1628` workspace. The read
+starts after the two folder row ranges in the caller's allocation. The
+caller passes the remaining byte capacity, while the factory takes only
+whole `0x3D8` rows. The system FA manager dispatches `70014` through
+`816FFCF8 → 81861570 → 81863330 → 81862B18`, `70015` through
+`81701E80 → 81861598 → 81867BE0 → 81866B18`, and `70016` through
+`818615C0 → 81863378 → 81862BB0`. The song read uses the same
+source-lookup stack depth as the folder reads and returns from the lookup
+at `81866B50`. The music browser's direct read and cancel import branches
+use the same native Task and source ownership as the photo and video
+browsers.
+
+Case 09 exercised the first song-family implementation. It entered the
+original `24E` factory with read `70015`, close `70016` and capacity
+`0x1628`. Before `70014` ran, the Dashboard crashed in the original
+workspace clear at PC `92198CE0`, return `92249634`. The clear used a
+stack address in place of the counted object's workspace. The factory
+entry had a second family filter that differed from its claim check. It
+let the song factory execute without registering the cursor used by
+`24F`. Factory observation now uses the same family decision as
+admission. The failed replay is preserved in
+`r12-stock-system-music-player-20261212/run09/retention.json`.
+
+Case 11 verified that correction. Both original enumerator exports
+returned zero, the Dashboard cleared the actual workspace at `0x203108`,
+and no guest crash appeared. The original `70016` close reached XAM.
+The `70014` initializer still went through the XMP fallback
+and returned `0x80004005`. The folder, factory and close evidence is
+separate from standalone MP3/WMA playback, which remains open. See
+`r12-stock-system-music-player-20261212/run11/retention.json`.
+The directly executed kernel title-read admission cases passed 64
+assertions across two cases, using the rebuilt media objects in the
+checkpoint test executable.
+
+Case 13 captured the seven-word root request
+`{0, 92A5A018, 0, 0, 1, D, 203108}` at the initializer. The first refusal was in the
+song request validator. The original wrapper stores the zero option at
+`+0x0C` and the selector at `+0x10`. The root source uses selector 1.
+The stock nested-source helper at `92350148` can also supply 4, 6 or 7.
+The validator now checks those fields in their original order. The
+request and exact rejection line are retained in
+`r12-stock-system-music-player-20261212/run13/runs/cold-video/stdout.txt`.
+
+Case 15 crossed the corrected initializer into the original synchronous
+XAM path. Its provider admission returned `0x8007139F`. A byte-for-byte
+check of the mapped XAM found transposed digits in the fingerprint at
+`81861570`. The fingerprint was corrected and all ten added song
+provider fingerprints were checked against the pinned image. The
+corrected selector also passed the directly executed kernel media filter
+with the installed codec fixture, 22 cases and 1,052 assertions.
+
+Case 17 verified native song enumeration on the corrected executable.
+The original `70014` initializer returned zero. The native `70015`
+provider opened `01-Aurora.mp3` and `02-Orbit.wma` from the read-only
+source while building the song list. Both titles appeared on the stock
+Portable Device screen, and the cursor closed through the original
+`70016` path. The reference was unchanged across restart.
+
+Pressing **Play All** left the list on screen. The playback attempt
+logged failed lookups for `xam` and `DASHUSER:\DashPreferences` and
+an unimplemented `FA/7004A` call. A 20.52-second emulator-owned PCM
+capture had no sustained match to either authored sequence. The two
+successful file opens occurred during enumeration, before Play All.
+Test and controller evidence is in
+`r12-stock-system-music-player-20261212/run17/retention.json`.
+
+The pinned Metro wrapper at `922494F0` submits `FA/7004A` through
+`XMsgStartIORequest` with two stack DWORDs, no separate overlap, and
+an eight-byte payload. XAM dispatches it through the state manager at
+`81705168`, the branch at `817054A8`, and the handler at `81700198`.
+That handler reads the second DWORD, updates manager `+0x1D54` when
+the registration flag at `+0x1D40` is set, and posts `0x8A000007` when the value
+changes. The adjacent `7004B` handler reads the same field into its
+caller's output.
+
+Case 18 traced Play All to the event-`0x13` handler at `922A7CA8`.
+Its call to set player state at `922A70C4` reached the original
+`7004A` import. The emulator fallback returned `0x80004005`,
+the Dashboard wrapper mapped it to `0x65B`, and `922A9D18` converted
+it back to an HRESULT. The negative result reaches the branch at
+`922A7104` before the current-source query and playlist setup. The
+`DASHUSER:\DashPreferences` attempts followed that return. The same
+`xam` lookups also occurred before successful enumeration. Neither
+lookup establishes an earlier blocker than the proved player-state
+failure. The retained replay is
+`r12-stock-system-music-player-20261212/run18/retention.json`.
+
+The control packets across this path are the `7004A/4B` state writer
+and reader, the `70046` current-source record, and the `7004C/4D`
+ownership pair used before opening and during teardown. The stock
+wrappers pass a null public overlap. XAM copies the request, supplies
+its own stack overlap and event, waits, and publishes LastError. The
+adapter authenticates the exact Dashboard import site, keeps output
+backing for the duration of that call, and delegates to original
+`1F7` so the original status and completion remain authoritative.
+The directly executed kernel media filter passed 23 cases and 1,093
+assertions with the installed codec fixture.
+
+Case 19 exercised Play All with that routing. The original XAM task
+entered the state writer, where `81700198` returned `0x8007139F` for
+the clear registration flag. The original synchronous start returned
+zero at `92249520`. The native LastError was `0x139F` at `922A9D30`,
+which the Dashboard converted back to `0x8007139F` at `922A70C8`.
+The player still exited the command before building the playback
+playlist. The receipt and trace are in
+`r12-stock-system-music-player-20261212/run19/retention.json`.
+
+Case 20 instrumented the earlier cold Dashboard startup. The original
+producer at `922A9D88` reached `7002E` (playlist allocation size),
+`7000D` (create), `7002F` (register), and `70044` (workspace).
+All four returned zero through the emulator path. The Xbox 360
+implementation of `7002F` at `817043C0` sets the registration flag,
+keeps the playlist address and rows workspace, and may start its own
+overlapped load. The emulator's `XmpApp` fallback broadcasts a
+notification and returns success without registering with that
+manager. Its `7000D` produces a host playlist number where the
+original `7002F` expects a guest address and dereferences it. Its
+`70044` also returns success without connecting the workspace.
+Case 20 confirmed the mismatch and exited normally after listing the
+two reference tracks. See
+`r12-stock-system-music-player-20261212/run20/retention.json`.
+
+The original launch, transport, and retirement contracts span both
+Dashboard and XAM. The links below are mapped from the supplied
+17559 modules. Only the startup calls, browsing path, and first
+playback control return have runtime witnesses in cases 19 and 20.
+
+| Lifecycle | Dashboard | XAM and ownership |
+| --- | --- | --- |
+| Allocate the registered playlist | `9224A608` submits `7002E` at `9224A688`, allocates with the returned size, then submits `7000D` at `9224A754`. | Original handlers `816FFA40` and `81704C40`. The create result at packet `+0x20` publishes the guest-backed playlist used by subsequent operations. |
+| Register the player | `92248A08` passes Dashboard client zero, rows, their byte capacity and the playlist address in a `0x18`-byte `7002F` request at `92248AD4`. | `817064E0` takes the manager locks and calls `817043C0`. Offsets `+0x1D48/+0x1D4C/+0x1D50` keep the playlist, rows, and their size. Retained backing extends beyond the call. |
+| Install the source workspace | `92248BB8` submits `70044` at `92248C18` with a separate `0x02480000`-byte allocation. | `81700918` validates the four-word packet and forwards the workspace to `818617D0` / `81863688`. |
+| Read playback rows | `922A5A68` uses the registered row storage for up to 9,000 records with stride `0x3D8`. It sends `70014` at `922A5AAC` with option 4 and starts the `70015` read at `922A5B10`. | Reuse the native song provider. Preserve the playback actor's own handle and overlap and its cancel path at `922A5B6C`. The browser actor uses option `0xD` and has different call sites. |
+| Open and release the stream | `922A1DA0` takes `7004C` and calls the native `7002C` wrapper at `922A1F0C`. | The selected source resolves the stream. The consumer releases its ownership through `7004D`. Decoder output and transport still need runtime evidence. |
+| Retire the registered backing | `922A9A58` deletes the playlist through `9224A7B8` / `70013` before freeing rows. It sends workspace type 3 with a null pointer and size through `70044` before freeing the source allocation. | `816FFAB0` consumes the same guest playlist address and clears `+0x1D48` on successful deletion. `81863688` branches on workspace type 3 to retire its registrations. The pending registration load is a separate reader. |
+
+The bootstrap and delete calls above use the original `1FC` extended
+start import at `9293B08C`, with null public overlap and the stock
+two-word local task options `{0x00080002, 0}`. The provider must see
+the original stack, LastError and status contract, and one consistent
+native playlist identity from creation through deletion.
+
+The native XAM retirement message is `0x80000006`. The stock teardown
+at `8169636C` broadcasts it through `816BD420`. FA forwards it through
+`816FF8B8` and `818C97F8`, whose jump table selects `818C98BC`.
+That slot dispatches to `81703620` on the media manager. It calls
+the original cancellation with a wait, clears the registration and
+retained addresses under the manager lock, and retires the source
+workspace. An interrupted Dashboard exit needs this ownership
+accounted for before title memory or the registered backing is
+released. This is mapped behavior. Its delivery under the emulator's
+quit and relaunch paths still requires a runtime witness.
+
+The checkout routes the four stateful extended starts through the
+matched native entry on their original thread. The existing `7002E`
+size calculation stays in place. Its 9,000-row result agrees with the
+original `81709598` formula. Creation publishes the guest playlist
+address, which the register and delete gates require from the same
+Dashboard module generation. The bridge borrows the original backing
+while XAM retains it and passes the original HRESULT and LastError
+back to the stock wrapper.
+
+The native registration can start an asynchronous load at `816F1070`
+before the request returns. While `+0x1D58` is set, `817046C0` can
+consume that load and dereference the registered playlist and rows.
+The emulator's rollback route uses the original `70054` cancellation
+under the manager lock when deletion encounters that real reader.
+On host-initiated shutdown, the SYSTEM media service delivers the
+original FA retirement message while native worker execution and
+memory remain available.
+
+Case 21 verified the stateful startup on the rebuilt Linux executable.
+The real XAM `7000D` Task published a guest-backed playlist,
+`817043C0` registered it, and `81863688` installed the separate
+source workspace. Play All passed the native `7004A` state change and
+`70046` source query. On normal host close, original FA retirement
+reached `8170372C`, and both isolated phases exited normally. The
+installed System and saved reference were unchanged. Rollback during
+a pending registration load and switch to another Dashboard title
+remain separate acceptance cases. The direct kernel media filter on
+this build passed 24 cases and 1,138 assertions.
+
+The first observed Play All failure moved to the playlist reset.
+`922A64D8` calls `922A9BC8`, which reads the actual playlist address
+from `92A42508`. The wrapper at `922488E0` passes that address with
+local client zero in the eight-byte `70028` packet at `92248938`.
+The emulator fallback returned `0x80004005` and the Dashboard
+reported `0x8007065B` at `922A7158`. The native dispatch table
+selects `8170524C` / `816FFEF0`, which stops use of that playlist
+and resets its rows through `81709850` before notifying listeners.
+This operation uses the same playlist created during startup. The
+playback actor did not reach its `70014` initializer or stream
+open. The 8.52-second emulator PCM capture had no authored track
+sequence. See `r12-stock-system-music-player-20261212/run21/retention.json`
+and `run21-pcm-analysis.json`.
+
+The playback actor uses the same counted song provider as the song
+browser, with a different owner and an explicit playback request.
+Its initializer submits option 4, while the browser submits option
+`0xD`. The playback handle is at actor `+0x11E94` and its overlap at
+`+0x11E74`. Its ordinal 250 read accepts the rows and capacity
+already registered with XAM during startup. The failure cancel at
+`922A5B6C` and the close cancel at `922A4D28` both use the original
+wait-1 wrapper. The read and failure cancel share function
+`922A5A68`. The JIT records each linked call's host return separately.
+The checkout connects those calls to the original counted read,
+completion and cancellation lifecycle. The focused Linux kernel
+media filter passed 25 cases and 1,163 assertions.
+
+On a successful read, the stock completion consumer at `922A72D0`
+reads the overlap, closes the cursor and submits the resulting rows
+through `922A5128` / `70011`. XAM resolves the same playlist and
+appends the records at `81704900`. The Dashboard then requests the
+playlist's own `70041/42/43` cursor, whose rows are eight bytes each,
+for the now-playing view. The stock start path uses `70056`, which
+also dereferences the actual playlist address. These downstream
+contracts were mapped from the original code.
+
+Case 22 verified the playlist reset and the playback actor together
+on the private Linux x64 build. Original `70028` completed, the
+`70014` initializer returned zero, and ordinal 250 returned pending
+at `922A5B14` with the registered `0x8721C0`-byte destination. The
+SYSTEM `70015` provider opened Aurora and Orbit again in the separate
+Play All request, advanced through two row positions and returned
+zero. The matching cursor reached the original `70016` close.
+Backing out and closing left the System and reference intact.
+The run did not trigger the failure cancel while a read was pending.
+
+The Dashboard asks for its now-playing playlist before the async
+song rows finish. `70041` returned `0x80004005` from the emulator
+fallback, and the separate `70033` query in `922AB118` also reached
+the fallback. Native `70033` passes its output at `922AB118`'s
+object `+0x54` to the state query at `817067B0`. The trace did not
+reach the row append at `70011`. An 8.52-second PCM sample lacked
+both complete authored track sequences. The next ownership boundary
+is the playlist's counted query and now-playing state, followed by
+queueing and starting the native stream. Case 22 is preserved in
+`r12-stock-system-music-player-20261212/run22/retention.json`.
+
+Case 25 verified the original Now Playing cursor and state on private
+Linux x64 Release build
+`692ff6ccd56fc7f360b60cdea65902eebab1d222665f8e11f7db1ae98591f105`.
+The `24E/24F` pair obtained a counted cursor with a `0x14`-byte
+workspace. The `70041` initializer bound the actual registered
+playlist to that workspace, and `70033` published the original XAM
+state pointer to the Dashboard. The synchronous `922A6668` ordinal
+250 call used the genuine `70042` SYSTEM worker with a null public
+overlap. It returned `0x103` for the empty playlist and the guest
+closed the cursor through `70043`. The cursor only borrows the
+playlist and output storage across the original call and private wait.
+The title's song browser continues to own the separate `70014/15/16`
+file-source cursor.
+
+The second refresh reached the previously unobserved `70011` append
+and then `70056` start. Both returned `0x80004005` from the
+emulator fallback, and the stock Now Playing screen showed `0:00`.
+The 8.52-second PCM capture lacked both complete authored track
+sequences. The append uses `1F7` with its synchronous private wait.
+Start uses the distinct `1F6` queue at `816A2FF8`, which copies
+the four-word packet into an owned envelope and returns after
+submission. Its SYSTEM callback can still dereference the registered
+playlist, so that borrow has to survive the export's return. Queue
+append, asynchronous start ownership, transport, and decoded output
+remain open.
+
+Backing out returned to the two-track list and the isolated guest
+closed normally. The saved media reference and source System hashes
+matched, with a minimum of 21,546,483,712 bytes free on the project
+filesystem. The candidate's focused kernel suite passed 26 cases
+and 1,182 assertions. See `run25/retention.json`,
+`run25-pcm-analysis.json`, and
+`music-now-playing-build/test-receipt.json` in the stock music
+evidence directory.
+
+Case 26 exercised the original queue and decoder on the private Linux
+x64 Release build
+`70bdc70633c590fb39eea37c15d2f1550be4584f784a50f87ae7800f02c5b991`.
+The `70011` append held the native song rows and registered playlist
+through the original null-overlap Start wait. The separate `70056`
+submission used original `1F6` with its Task output at the producer
+stack's `+0x54`. Its copy belongs to the actual XAM envelope. The
+emulator borrows the guest playlist through that submission and the
+matched SYSTEM callback return. The stock manager continues to own
+the playlist and stream after the callback completes.
+
+Both exports returned zero. The original SYSTEM start handler ran,
+and the streaming worker opened Aurora MP3 and then Orbit WMA
+separately from the browser and Play All enumeration. The isolated
+PCM preserves all three four-second MP3 segments in a single capture.
+A later sample captured both initial four-second WMA segments and
+one second of the final segment before recording stopped. These
+signals establish decoded playback in the stock player for both
+formats. The Now Playing time display still showed `0:00`.
+Single-song selection, transport controls, seeking and Guide handoff
+remain unverified.
+
+Both isolated runs closed normally and preserved the source System
+and saved media-reference hashes. The run reached a minimum of
+21,538,586,624 bytes free on the project filesystem. The focused
+kernel executable passed 27 cases and 1,202 assertions.
+The playback file opens, original queue receipts and lossless PCM
+are in `run26/retention.json` and `run26-pcm-analysis.json`.
+
+Case 27 repeated Play All on the same executable with one continuous
+32.52-second capture. Aurora's three four-second tones appeared at
+4.125–16.125 seconds, followed by all three of Orbit's four-second
+tones at 16.500–28.500 seconds. Aurora then started again. The original
+Now Playing list displayed both track names. Back returned to the
+portable track list. The original FA shutdown ran and the emulator
+closed with exit code zero and no remaining guest processes.
+The minimum project free space was 21,525,995,520 bytes. See
+`run27/retention.json` and `run27-pcm-analysis.json`.
+
+Case 28 exercised the clock and transport candidate, Linux x64 Release
+ELF SHA-256 `5c343e4eb165908f04d9d4edefe27b3eea90995b3b5b13d387f3a00862f4d3a2`.
+The focused kernel suite passed 28 cases and 1,279 assertions. The
+verified Dashboard call sites use `70009` for player state, `70052`
+for state, flags, position in milliseconds and current song, and `70031`
+for playlist count. The original `1F6` queue owns `70003/04/05/06/07/49`
+transport command completion. The `7004F` volume operation uses an
+original `1F7` wait and supplies a normalized gain.
+
+The original `70052` reached its native callback and returned zero
+during scene setup. Both audio streams reopened and the captured PCM
+contained fixture tones after the button presses. The clock stayed at
+`0:00`, the elapsed-time format site `922A5704` never ran, and the
+controller actions did not reach a traced transport or volume callback.
+The Guide attempt did not show a visible Guide. Both phases exited
+normally with matching source System and saved reference hashes.
+See `run28/retention.json`, `run28-pcm-analysis.json` and
+`music-controls-build/test-receipt.json`.
+
+The pinned Dashboard creates a SYSTEM listener for area mask `0x20`
+at `922A7040` and reads it at `922A7450`. A received state change
+`0x0A000001` invokes the scene refresh vtable entry that queries
+`70052` and updates the state at scene offset `0x11A90`. The elapsed
+tick requires a nonzero value there. The pinned XAM publisher at
+`817074F4` broadcasts into the original native listener registry.
+
+Case 29 used the same ELF and a focused notification trace. Dashboard
+received HLE listener handle `F80001B0`. Native XAM published
+`0x0A000001` six times across playback, and the Dashboard's
+`XNotifyGetNext` calls returned false. Both streaming files opened.
+The captures still showed `0:00`, and the elapsed-time format call
+did not run. The isolated session exited normally with matching source
+System and saved reference hashes. See `run29/retention.json`.
+
+The next candidate extends the existing native post-unlock notification
+bridge to XMP, including the stock SYSTEM listener and public XMP
+notifications for the current foreground title. HLE listener registration
+ends on the final handle close. The same scene refresh uses the original
+`7000E` null-overlap route to read current-song data. The two optional
+outputs are `0x494` and `0x3E0` bytes. Their writable backing stays live
+through the original wait. The private Release ELF
+`5b25233ef2b13b978c2f14897fa235425e5fc4f47acd952a2933e5af41960093`
+passed 35 focused kernel cases and 1,339 assertions across the media and
+notification suites. See `music-notification-build/test-receipt.json`.
+
+Case 30 confirmed the state event reached the stock listener and the
+elapsed formatter ran. Both tracks appeared as the current track with
+nonzero elapsed time. Pressing the focused Pause button returned zero
+from the original `70005` call. The fixture tones stopped in the paused
+capture. Pressing the same button restored the Pause glyph and fixture
+tones, and playback advanced to the next track. The archived captures
+show Aurora at `0:04`, paused Orbit at `0:07`, and Aurora playing again
+at `0:01`. The original System and reference matched after shutdown,
+and both managed emulator phases exited zero with no remaining processes.
+The outer replay wrapper exited 143 after emitting the completed result.
+See `run30/retention.json` and `run30-pcm-analysis.json`.
+
+The same replay recorded Guide open and close notifications. During the
+open interval, Vulkan submitted native overlay output, the presenter
+accepted image versions, and its visible paints and presents returned
+success. The capture between open and close shows the dimmed Now Playing
+screen without the Guide panel. The remaining boundary is the actual
+Guide pixels and their sampling/composition into the visible frame.
+See `run30-guide-presentation.json` for the sampled image and paint
+identities. Seek, explicit track navigation and Stop remain untested.
+
+Case 31 replayed the same ELF with longer settled observations and a
+one-shot readback of native Source 32. The separate 852×480 BGRA resolve
+decoded to a complete Guide panel over Now Playing. The owned window
+also showed Xbox Guide, Xbox Home, profile actions and the tabs in the
+eight- and fourteen-second observations. The second Guide press closed
+the panel. The next capture showed Orbit advancing in Now Playing and
+the owned PCM contained its fixture tones. PCM also contained music
+while the Guide was open. Both phases exited zero and the System and
+saved reference seals matched. See `run31/retention.json`,
+`run31/controls/cold-video/guide-source32.decode.json` and
+`run31-pcm-analysis.json`. Case 30 establishes the earlier sampling
+failure. Case 31 establishes a visible open and close while music plays.
+The first visible frame and cold-open latency still need measurement.
+
+Case 32 disabled the Guide readback and used the observed green focus
+on Next, Previous and Stop. Next returned zero from `70006` and the
+streaming worker switched from Orbit to Aurora. Previous returned zero
+from `70007` and reopened Aurora at its initial tone band, lowering the
+shown clock from about nine to three seconds across the before and
+after captures. Stop returned zero from `70004`, produced the original
+zero-state broadcast and cleared the elapsed display to `0:00`. Fixture
+audio stopped and remained absent throughout a second three-second
+capture. The harness exited zero and both emulator phases preserved the
+System and saved reference seals. See `run32/retention.json` and
+`run32-pcm-analysis.json`.
+
+The retained `1028_NowPlaying.xur` identifies `progressBar` as an
+`XuiProgressBar` and `sliderVolume` as the `XuiSlider`. Dashboard setup
+binds those objects at offsets `0x8C` and `0x10` respectively. The
+value-change handler at `922A7D98` matches the slider handle and calls
+`9234FAB8` through virtual slot `0x30`. That method reads the slider range,
+normalizes the new volume and sends `7004F` with source selector 1.
+The separate clock path updates the progress bar from the current
+playback position. This corrects the earlier interpretation of the volume
+ratio as a seek position. A live volume adjustment, a supported controller
+gesture for within-track music seeking, and Previous at the beginning
+of a track were still unverified on Case 32. See
+`r12-stock-system-music-player-20261212/stock-music-volume-slider-contract.json`.
+
+The R13 overlay diagnostic separately re-opened the imported music folder
+after a cold start using the exact ELF
+`2ea1f4a6d61029fd4de524ad8ed3c7fcce059866e248ea31d2c9080de2c2e6d6`.
+The ordinary host import and cold native phases exited normally. The
+persisted reference bytes and source System matched. The native playlist
+displayed Aurora MP3 and Orbit WMA, and the streaming worker independently
+opened both files. An isolated two-second PCM sample contains the authored
+523 Hz WMA segment in all four half-second windows. Independent MP3 PCM
+and the effect of a gain change remain unverified on this ELF. The controller
+reached the speaker button at the end of the observation window.
+An earlier short capture on the same ELF shows the unlabeled stock volume
+slider. The run's minimum project free space was 22,034,018,304 bytes. See
+`r13-return-guide-overlay-v1/stock-media-proof/{observations.json,fixture-tone-match.json}`.
+
+The later replay on R13 ELF
+`b7234f2b361eb2aeef17201490c1aaf119cf2504999de6bee26b6c500862b031`
+confirmed the native gain setter. Both fixtures reopened from the persisted
+folder. The original `7004F` wrapper returned zero for two right inputs on
+the stock slider. The owned audio captured Orbit's 523 Hz and 1,046 Hz WMA
+segments and Aurora's 440 Hz MP3 segment. The first right input cut the
+audible level while the slider started near its minimum. The second right
+input raised the sampled 1,046 Hz level before the track changed. This
+verifies the gain setter and exposes an initial slider-to-playback mismatch.
+Both emulator phases exited zero with the System and saved reference seals
+intact. The minimum free space was 22,062,612,480 bytes. See
+`r13-return-guide-overlay-v1/stock-volume-proof-v8/{observations.json,volume-and-fixture-tones.json}`.
+
+The speaker action calls the scene's volume refresh at `0x9234F828` before
+focusing the slider. The refresh sets the range to 0–100, reads the gain
+through `0x922499C0` (`FA/7004E`), then scales the result to the slider range.
+The exact FA dispatcher branches to `0x817000B8`, which reads the selector
+at word 1 and writes the player's float gain through the address at word 2.
+Afterdark's native synchronous status path already owns the original wait
+and writable output backing. The getter joins that path with the stock
+selector and a distinct output span. The playback engine and setter retain
+their existing state and completion flow.
+The getter relink passed 28 direct media tests and 1,299 assertions with the
+installed System fixture and project-backed temporary data. The first direct
+attempt used tmpfs for test data and omitted the System fixture. The passing
+run supplied both prerequisites and reverified the System files afterward.
+The first cold player replay returned zero from `7004E` and placed the
+slider above minimum. Its controller harness assumed full initial gain and
+stopped before recording an adjustment. The follow-up measures the slider
+and audio at the actual loaded gain.
+
+On the follow-up, ELF
+`39f6789d2576db40ce37f56798e164a8b5cba0fcdfcb345f42f6d1d0a2685b25`
+reopened the saved folder and `7004E` returned zero on slider activation.
+Both right inputs advanced the slider and increased the matching tone level
+within their own PCM captures. The first adjustment preserved Orbit's
+1,046 Hz tone and raised its left-channel RMS from about 1,075 to 1,186.
+The second increased Aurora's 440 Hz tone from about 1,127 to 1,249. The
+large first-input drop observed on the setter-only build was absent.
+Both phases exited zero with the System and reference seals intact. The
+minimum free space was 21,970,386,944 bytes. See
+`r13-native-music-volume-get/stock-gain-query-proof-v2/{observations.json,pcm-fixture-analysis.json}`.
+
+Case receipts, the losslessly compressed guest logs and the static FA call
+inventory are under `r12-stock-system-music-player-20261212`. See
+`run05/retention.json` for the first native read failure.
 
 ## R11 stock Avatar Editor asset and render evidence
 
@@ -3398,3 +4682,725 @@ The [Metro avatar lifecycle](17559-metro-avatar-lifecycle.md) records the
 native profile wizard and MiniCreator dispatch, the embedded preset assets,
 and the distinction between the verified signed Editor path and the pending
 fresh-profile handoff.
+
+### Native Format replay and the System mount boundary
+
+The held-input replay uses the retained R12 Release
+`7dade1f51afaea361975e8953e517c7817a75feb599a9f63023299814f9606d7`,
+the matching Format plan and the sealed 174-file System fixture. Seed the
+disposable HDD and USB device with separate sentinels. Open Settings, System,
+Storage, Hard Drive, Device Options, and Format. Cancel once and compare both
+devices. Reopen Format and verify every numeric field prefix before submitting
+the fixture serial. The controller measures each numeric A hold near 300 ms
+and stops if the stock field fails to advance.
+
+The first guest launch in this replay used a narrower test sandbox. Its
+separate writable bind placed the case state on a different mount ID from
+the installed System on the same filesystem. Flash admission failed before
+Dashboard title mount with `0xC0000001`. A read-only descriptor probe
+confirmed the different mount IDs and the common ID under the corrected
+sandbox. Restoring the shared research-cohort mount let the same Release
+boot the stock Dashboard and list both devices. The pinned System is
+provided read-only to the guest and checked by hash. See
+`r12-owned-format-serial-hold-v1/same-mount-bind-observation.json`,
+`r12-format-serial-hold-03` and `r12-format-serial-hold-04` in that directory.
+
+The corrected run confirmed both devices and Format cancellation, then
+entered `012345678` in the stock numeric keyboard. All ten A pulses were
+measured at 300.15–300.24 ms. After the tenth, the captured field remained
+`012345678` with focus on `9`. The native state trace reached its transition
+limit before that boundary, so it cannot attribute the missed input to a
+particular layer. The run stopped before submission and exited normally.
+Both device trees matched their initial state, both epochs stayed at 1 and
+the System seal matched. The minimum observed project free space was
+21,550,448,640 bytes. The replay did not exercise the Format transaction or
+cold reopen.
+
+The successor replay permitted one numeric A retry after two separate
+captures proved the same focused digit and unchanged field. The first press
+on the eleventh digit did not advance the field. The retry entered it, and
+the stock keyboard then showed all twelve digits. The measured Start/Done
+press closed the keyboard, but the Dashboard remained on the Enter Serial
+Number screen. There was no confirmed Format commit. Both device trees and
+epochs still matched after clean exit. The System seal matched and the
+minimum project free space was 21,528,981,504 bytes.
+
+The entered digits match the twelve bytes in the exact Release ELF's
+`key14` symbol. The mapped 17559 Dashboard opens the keyboard at
+`0x923082B4` with the text buffer at scene `+0x24` and the overlap at
+scene `+0x5C`. Its completion event `0x27` reaches `0x923082F0`. The
+callback checks the pending flag and completed overlap before fetching key
+`0x14`, converting it to UTF-16 and comparing twelve characters. Only the
+matching branch opens Operation Progress at `0x923083B8`. The visible
+field and compiled serial establish the input to the test. The callback's
+observed overlap status, buffer contents, compare result and progress
+entry still need a bounded runtime witness. See
+`r12-owned-format-confirm-retry-v1/stock-format-completion-contract.json`
+and `r12-format-confirm-retry-01-controls/qualification.json` in that directory.
+
+A host debugger on the same pinned Release captured the original Dashboard
+call in the keyboard export trampoline. The captured link register is
+`0x923082B8`, the flags are `0x40`, the output capacity is 27 UTF-16 code
+units and the overlap is exactly 56 bytes after the output buffer. These
+match the mapped Format scene fields. The first debugger run stopped on a
+SIGSEGV before the request. After debugger detach, the guest displayed the
+stock keyboard and shut down normally. Passing memory fault signals
+through to the application allowed the next debugger run to capture the
+request and detach before serial input. That replay stopped at a second
+missed direction, after the first digit. Cancellation, normal exit and
+both devices' byte preservation were verified. The received buffer and
+completion values after Done remain unobserved in that replay. See
+`r12-owned-format-overlap-witness-v1/r12-format-overlap-witness-03-controls/overlap-request.json`
+and the corresponding qualification and terminal receipts.
+
+The next replay captured a fresh request with the same flags, capacity and
+field layout. It showed all twelve serial digits. A read of that exact
+Dashboard scene before Start found pending flag 1 and overlap result 997,
+with no committed serial in the caller's output buffer at that point.
+The measured 180 ms Start pulse left the complete keyboard visibly open
+through the observation window. The prior held-input replay had closed
+the keyboard on Start and returned to the serial prompt. These are two
+observed outcomes. A measured controller pulse proves submission to the
+virtual controller. It does not prove that VK handled Done. The latest
+run exited normally with both device trees and System preserved. See
+`r12-owned-format-overlap-witness-v1/r12-format-overlap-witness-04-controls/before-done.json`,
+`controller.jsonl` and `qualification.json` in that directory.
+
+The held-Start replay sampled the same authentic caller scene three times.
+Before Start, the overlap was pending (`997`) and the serial had not been
+copied. The immediate post-Start sample contained all twelve UTF-16
+characters plus the NUL while the overlap still held `997`. The settled
+sample retained the exact string, set the result, extended error and length
+to zero, and cleared the Dashboard's pending flag. The stock keyboard
+closed and the same Dashboard scene remained on Enter Serial Number.
+Both managed devices retained their original byte trees and epochs after
+normal exit. The installed System passed its seal check. This verifies
+native VK copyback and successful async completion for the real Format
+caller. The first unresolved boundary is now the Dashboard's handling
+after that completion, before any observed Format progress or commit.
+See `r12-owned-format-done-witness-v1/stock-format-done-witness.json`.
+
+The exact stock VK image resolves `Key.OK` into its scene object at
+`+0x1C`. Its native input dispatcher recognizes Start (`0x5814`) at
+`0x917DD7AC` and selects that handle on the ordinary path at
+`0x917DD8E8`. Alternate modes have their own action selection. This
+establishes the ordinary code path from Start to Done. A measured
+controller press alone cannot identify the branch a particular run took.
+See `r12-owned-format-done-witness-v1/stock-vk-start-contract.json`.
+
+The next comparison probe targets the real serial-key return and the
+emitted Dashboard instructions for UTF-16 conversion, comparison and
+progress entry. It uses the same pinned ELF with source annotations
+enabled for the isolated run. Its first replay stopped during serial
+entry after two distinct A presses left their fields unchanged. The
+successor allows a retry per separately verified unchanged field and
+requires the original exact prefix and measured pulse receipts.
+
+The successor stopped at a separate presentation boundary before
+serial entry. Slot zero reported A, native `XamShowMessageBoxUI` returned
+`997`, and the native visibility notification arrived. Rendering
+submitted a source, then withdrew publication authority. No native UI
+plane was published during that replay. The profile trace recorded a
+parked frame query with reason 11 and phase 8 before the repeated
+transport context refusal. The owned frame still showed Device Options
+with Format highlighted. The earlier Done-qualified replay published a
+native plane for this same confirmation and allowed cancellation. The
+successor closed normally with both disposable device trees and System
+preserved. See
+`r12-owned-format-compare-witness-v1/format-confirmation-presentation-cut.json`.
+
+The failed warning replay reached the prepared profile render barrier at frame
+3180, then the SYSTEM service reported `identity-step` failure at frame 3187.
+The next source retired and the parked renderer observed the failed step
+before refusing further frame admission at frame 3194. Emulator teardown
+started later, at frame 3873. The successful control with the same ELF also
+withdrew its early source, then published source 3 at frame 3305. The failed
+step localizes the persistent warning failure to SYSTEM identity progress
+after the prepared barrier. The pinned ELF lacks the current checkout's
+final-join stage receipt, so the failed predicate and current-build behavior
+remain unverified. The serial comparison was never reached in this replay.
+See `r12-owned-format-compare-witness-v1/format-warning-identity-stop-sequence.json`.
+
+The profile/avatar integration AppImage's packaged ELF
+`9b996e59c925345352842499c677c01efc8acb1068c737f21f73e8973f344001`
+passed a separate signed-in warning and cancellation replay with the scoped
+managed Format plan. Native visibility opened at frame 2235, the first
+native image reached the presenter at frame 2415, and the warning displayed
+with No focused. B closed the warning and native visibility cleared at
+frame 2668. Both device markers, sentinels and the unselected profile matched
+their pre-operation state after normal exit. The installed System seal passed.
+The control established its baseline after checking that Dashboard startup
+preserved the input GPD records and added only the three observed settings and
+sync records. This replay used the packaged ELF directly and stopped before
+serial entry. See
+`r12-packaged-format-warning-v1/packaged-format-warning-acceptance.json`.
+
+A follow-up with that same payload entered all twelve serial digits, verified
+each prefix, and sent a measured Start action. The keyboard closed and the
+stock scene stayed on Enter Serial Number. Neither managed device changed
+through normal exit, and the installed System seal passed. This reproduces
+the post-keyboard failure on the newer build after clearing the old warning
+failure. See
+`r12-packaged-format-commit-v1/packaged-format-submit-result.json`.
+
+The caller-return replay on the same payload verifies the native serial
+comparison. The Dashboard's local overlapped-result helper returned zero at
+`0x92308328`, key 0x14 returned zero at `0x9230834C`, and the stock
+12-character comparison returned zero at `0x92308388`. The subsequent
+`OperationProgress.xur` loader returned `0x80004005` at `0x923083BC`.
+The exact Format I/O start return at `0x922FE414` had no trace hit.
+The mapped 17559 `memory.xzp` contains the progress resource with root
+class `OperationProgressScene`. Within the loader at `0x922F58D0`,
+scene creation returns at `0x922F595C` and the selected navigation path
+returns at `0x922F5994`. Those two return values are the next boundary
+to inspect. Both disposable device snapshots and the installed System
+remained preserved after normal exit. See
+`r12-packaged-format-post-done-probe-v1/post-done-loader-failure.json`.
+
+The next replay recorded successful `OperationProgressScene` class
+registration, resource-path construction, factory allocation and native object
+construction. The outer create call at `0x922F595C` returned
+`0x80004005` before the navigation site. Between those returns, the guest
+issued XLIVEBASE message `0xFC/0x58072`, which Afterdark currently rejects
+with `E_FAIL`. The serial comparison still passed and both disposable device
+snapshots and installed System were preserved.
+
+The mapped 17559 Dashboard initializes the progress scene through
+`0x92300FE0`. It calls `0x927E2760` to size workspace for saved-game
+descriptors during scene initialization, including for a local Format. Its
+first sizing request uses `XMsgInProcessCall` through `0x9224AD28`. The
+matching XAM sync table dispatches `0x58072` to `0x818E1828`. This handler
+reads an original five-DWORD packet containing three descriptor pointers,
+flags and a size output pointer. It parses the local descriptors and computes
+a workspace byte count. The seven requests from the progress initializer
+use the same Dashboard wrapper and five-DWORD layout. The online saved-game
+operations are separate consumers of that workspace.
+
+The replay used the checkpoint's packaged ELF directly with the scoped
+Format plan. It did not reach the native Format I/O start. See
+`r12-packaged-format-progress-loader-probe-v1/progress-scene-sizing-contract.json`.
+
+The new exact-call route preserves the original Dashboard thread and stack.
+It authenticates the 17559 Dashboard wrapper, the XAM public ordinal and the
+pinned native sizing handler. It retains the packet, read-only descriptor
+strings, computed scratch stack range and writable size output for the
+synchronous call. XAM supplies both the workspace size and the original
+HRESULT. The sizing request does not perform the online saved-game operation.
+
+The focused kernel executable passed 11 cases and 362 assertions covering
+native system content, the workspace message ABI and managed Format. The
+isolated runtime candidate reuses the checkpoint's application link and
+replaces the three changed kernel objects. See
+`r12-format-workspace-source-verification-v1/receipt.json` and
+`r12-format-workspace-source-verification-v1/package-lineage-candidate.json`.
+
+In the isolated replay, Dashboard accepted the serial and the first sizing
+request ran in stock XAM and returned `S_OK`. The second request was refused
+before guest execution. The Progress loader propagated `E_FAIL` before Format
+I/O. The replay closed normally with both disposable devices and installed
+System preserved. The 73,424-byte calculation in the initial investigation
+describes Afterdark's overly conservative admission check. The mapped
+Dashboard declares a 65,536-byte stack in both the XEX and PE headers. See
+`r12-format-workspace-source-verification-v1/format-workspace-live-04-stack-contract.json`.
+
+XAM `0x81A62250` first finds the descriptor terminator, then passes the span
+to `0x81A61DB8` to count fields recursively. It adds one for the root object.
+`0x818E1828` allocates 0x5C bytes per object using the larger of the two
+counts. `0x81A630D0` adds a 0x2E0-byte frame per nested child list. The
+798-byte response has 16 fields and three levels of nested lists. Its object
+array takes 1,568 bytes, and the nested frames add 2,208 bytes to the bound.
+Afterdark now bounds this same stack from fields and nesting inside the
+admitted read-only spans. The stock code still writes the workspace size,
+and the thread retains its original stack and guards. All seven saved-game
+requests were checked against the matching mapped descriptors. See
+`r12-format-workspace-field-budget-v1/mapped-native-descriptor-stack.json`.
+
+The corrected candidate completed all seven original XAM sizing calls with
+`S_OK`. The Progress scene loaded and navigated, and native Format Start
+returned zero at `0x922FE414`. Dashboard then displayed “Can't Perform
+Action”. Neither device changed, and the installed System seal matched
+after normal exit. This separates the completed workspace fix from the
+Format Task's handler and completion boundary. See
+`r12-format-workspace-field-budget-v1/format-workspace-runtime-and-next-boundary.json`.
+
+The worker trace returned `0x800700AA` at `0x81687D28`. Stock Completion
+received `0x65B` with that same extended error at `0x81687F54`. The selected
+HDD was device 1 and the signed-in profile was on USB device 3. The old
+ProfileManager admission refused any active profile regardless of source.
+See `r12-format-workspace-field-budget-v1/format-native-worker-busy-boundary.json`.
+
+Format and recovery now reserve the selected source. The same namespace and
+profile locks cover admission until that source is withdrawn. Active mounts,
+Account owners, GPD owners and deletion reservations are checked against the
+selected device. A preparation whose origin may still be unresolved keeps
+its exclusion. The direct two-device test keeps a real HDD Account mount
+open, verifies same-device refusal, and admits then cancels Format on the
+USB device. The Account stays readable. See
+`r12-format-selected-source-admission-v1/receipt.json`.
+
+The stock Dashboard replay with selected-source admission still returned
+`0x800700AA` through the real Format worker and completion. Both devices
+and installed System matched after normal exit. Several handler and backend
+refusals map to the same HRESULT. The next trace must distinguish the
+worker lock, managed preparation and durable execution before changing
+another guard. See
+`r12-format-selected-source-admission-v1/native-format-still-busy-after-source-admission.json`.
+
+The private host observation placed the remaining refusal before the
+selected-source owner check. The Format worker reached ContentManager, and
+ProfileManager returned `EBUSY` while trying to acquire the profile and
+namespace locks. No durable execution ran. The host reservation now
+acquires both short metadata locks with deadlock avoidance, then checks the
+selected device's actual owners. The regression exercises transient
+namespace contention alongside the same-device and separate-device cases.
+See `r12-format-worker-admission-diagnostic-v1/format-host-refusal-boundary.json`.
+
+The lock-admission candidate passed 14 direct cases and 515 assertions.
+Its stock replay cleared profile and namespace admission. Durable execution
+then returned `EBUSY` before commit. The isolated process still held an
+exclusive lock on the disposable HDD root after the native worker returned.
+The old VFS volume and Content pair share a mount resource that retains the
+managed volume authority and its source lease. Registry withdrawal retires
+their cached source, while those registered nodes can still own the backing.
+The next storage change needs to coordinate the exact VFS graph with the
+registry handoff, preserve genuine open-file conflicts, and rebind the new
+generation after commit or restore. See
+`r12-format-namespace-admission-v1/format-execution-busy-after-namespace-admission.json`.
+
+The mounted Format path now validates the selected volume and its Content
+child against the exact source generation. It checks for open files and
+mounted package descendants before withdrawing the source. In the same
+namespace interval it closes admission to that graph, then retires the
+backings and releases the mount capsules outside the metadata locks. It
+rebuilds both mounts through the normal managed-source mount path after a
+commit or cancellation. A mount-name conflict retains the ready source
+for retry and leaves the completed disk epoch intact. The catalog can
+observe this ready source while VFS rebind is pending. Native Format
+receives the actual rebind error if publication cannot finish.
+
+The isolated Release kernel executable passed 36 cases and 1,699
+assertions. With both devices mounted, the focused case held an open HDD
+Content directory, verified refusal before withdrawal, and checked that
+USB stayed mounted. It then exercised cancellation with the original
+epoch and a durable commit with a foreign mount name temporarily in the
+way. Publication retry restored the `HDD:\Content` alias and kept a file
+written to the new generation after commit. This evidence covers the
+host and VFS contract. See
+`r12-format-mount-handoff-v1/mounted-fixture/receipt.json` and
+`r12-format-mount-handoff-v1/mounted-fixture/package-lineage-candidate.json`.
+
+The stock Dashboard replay on ELF `c04957194bef4c42cd17019152ed80b7959ccf83194e2e8417a5973277bf0921`
+completed the exact HDD transaction. The HDD advanced from epoch 1 to
+epoch 2, committed all five expected journal frames and removed its
+disposable file. The USB device, its signed-in profile and the installed
+System were preserved. The original worker and completion returned zero,
+and the process exited normally with identical committed state at close.
+
+The Dashboard then displayed **Can't Perform Action** over the Format
+progress scene. The next logged call is unhandled XAM `FE/2000D`.
+The pinned Dashboard has two callers at `922FE534` and `92303AA4`. Both
+use `921996F8` to count UTF-16 code units excluding the terminator. The
+original `1F7` wrapper at `92811AF4` passes a 12-byte request with the
+device ID, name pointer and code-unit count, with no overlap. The Format
+caller selects the name based on device type. The second caller submits
+the device-settings name and refreshes its presentation on success.
+The installed XAM dispatch table confirms the shared rename operation.
+Slot `0x0C` at `815F37F8` routes to `81687D2C`, which calls `8167E0E8`.
+That routine resolves the storage row under its device lock and returns
+`0x8007048F` when it cannot find one. The writer `8167DD70` caps the
+request at 26 code units and writes `name.txt` on the selected volume.
+It writes a UTF-16BE BOM followed by the supplied code units. The
+cold reader `8167B1D8` checks that BOM and reads up to 52 bytes into the
+zero-initialized label field. Successful rename updates the stored device
+row and routes through the native storage-change notification helper
+`816E2DF8`. These paths establish the input, backing format and consumer
+handoff. The emulator needs the same persisted name on the host catalog
+and its native storage queries. The nearby `IoDismountVolumeByName` calls
+also remain unimplemented, even though the original Format worker returned
+zero in this run. See `r12-format-mount-handoff-v1/device-name-native-contract.json`
+and `r12-format-mount-handoff-v1/durable-format-with-unhandled-followup.json`.
+
+A separate cold reopen admitted the exact committed, closed storage image
+by its journal, native completion and state seals. The stock Storage
+screen listed Hard Drive and USB Storage again, the same HDD epoch 2 and
+USB epoch 1 persisted, and the process exited normally. The supervisor
+preserved the original System and at least 21,537,308,672 bytes free.
+This replay established restart persistence. The Format operation's
+in-session rename and successful return to Storage remain unverified.
+See `r12-format-mount-handoff-v1/r12-format-mount-handoff-cold-03-controls/qualification.json`.
+
+`FE/2000D` now captures the counted UTF-16 buffer from the synchronous XAM
+request, routes it to the selected registered managed volume, and publishes
+the real BOM-prefixed `name.txt` through the existing storage transaction.
+The writer uses the mounted device's retained directory view so the same
+snapshot token can update its VFS entry. It publishes the shared catalog
+label and broadcasts the storage-change notification after that join.
+Ordinary and localized XAM getters read the persisted label. The localized
+getter retains the existing type-based default for a volume with no label.
+Registration and Format publication read the file when admitting a source
+generation.
+
+The focused Release kernel executable passed 38 cases and 1,875
+assertions. The test invoked `1F7` on a real system thread, verified the
+26-code-unit limit, read the exact UTF-16BE bytes through the mounted VFS,
+and checked both device-data getters and the change notification. It also
+verified an idempotent retry, refusal of invalid input, unchanged USB
+identity and label, and persistence after a fresh runtime setup. See
+`r12-format-volume-label-v1/mounted-label-fixture/receipt.json`.
+
+The stock replay on that candidate submitted the full serial and committed
+the HDD transaction through journal phase 3. The closed state confirmed
+HDD epoch 2, unchanged USB epoch 1, and the original System seal. This time
+the worker's completion returned `0x65B` with extended `0x800700AA` after
+the commit. The Dashboard never issued `FE/2000D`, so this run did not
+exercise the new label writer from the Format scene. That differs from the
+prior replay, where the worker returned zero and the Dashboard issued the
+unhandled label request. Isolate the post-commit guest projection and
+mount publication before retrying the full flow. One remaining candidate
+is the nonwaiting filesystem admission in `AdmitFormatProjection`, which
+runs after the journal records phase 3. The active trace did not identify
+that branch. See `r12-format-volume-label-v1/format-label-retake-postcommit-busy.json`.
+
+Guest projection admission now checks for an inherited same-thread
+filesystem mutation guard without taking that guard speculatively.
+Authenticated backing reads and the projection handoff still use the
+normal storage serialization. The completed identity check also waits
+for its brief record lock, as the current-identity check already does.
+
+A direct regression held the mutation lock on a separate root on the
+same filesystem after the selected volume's Format journal committed.
+The old code returned `EBUSY` before that lock was released. The corrected
+code waited, exposed the volume with the recorded generation and
+preserved a file written after commit. A same-thread inherited guard
+still returned `EBUSY`. The focused base suite passed 24 cases and 3,234
+assertions. The focused kernel suite passed 37 cases and 1,795
+assertions. This reproduces the post-commit refusal independently of
+the Dashboard. The earlier guest trace did not identify its exact
+Busy branch. See `r12-format-postcommit-admission-v1/before/receipt.json`
+and `r12-format-postcommit-admission-v1/after/receipt.json`.
+
+The stock dashboard replay on ELF
+`a0db31464781769f32d795d01936b49f01b9f55b59e800f9fc97894723fe7dd3`
+verified all twelve serial digits, submitted with the native keyboard and
+returned to Storage with both devices visible. Native completion
+`81687F54` reported zero for the status and extended error. HDD reached
+epoch 2 and journal phase 3, and its disposable sentinel was removed. The
+stock follow-up wrote the BOM-prefixed UTF-16BE label `Hard Drive` at the
+managed partition root. The USB epoch, profile bytes and installed System
+matched their baselines after normal exit. The supervisor recorded at
+least 21,521,690,624 bytes free. See
+`r12-format-postcommit-admission-v1/native-format-postcommit-close.json`.
+
+The same ELF cold-opened the exact closed state from that replay. Stock
+Storage displayed Hard Drive and USB Storage again. The persisted label
+matched byte for byte, HDD stayed at epoch 2, and USB stayed at epoch 1
+with its profile and sentinel intact. The process exited normally and the
+installed System seal matched. See
+`r12-format-postcommit-admission-v1/r12-format-postcommit-cold-02-controls/qualification.json`
+and `r12-format-postcommit-admission-v1/r12-format-postcommit-cold-02/result.json`.
+
+### R13 AppImage profile and Avatar Editor qualification
+
+The exact private AppImage
+`bc00cdb2cefb175ae1c02a12007d6c4ec14aed722a5a671e9638cf369edb515f`
+passed the five direct executables and the installed-System kernel subset.
+On fresh isolated HDD state, the 17559 Dashboard and Guide started, the
+native HDD selector and keyboard accepted input, and the local Account
+was committed and signed in.
+
+With the sealed System directly under the state mount, stock MiniCreator
+loaded, accepted the female preset and returned success at the manifest
+store. An independent reader authenticated the signed package and verified
+the selected preset after process exit. Using a separate System bind
+reproduced `D0000022` with both R13 and the earlier AppImage, even though
+the installed XEX opened for reading. R13 also failed with a writable
+separate bind of the identical fixture. The same-mount replay mapped the
+full XEX and reached native import binding and construction. This
+qualifies the ordinary installed layout. The separate-mount failure
+still needs an engine-level explanation. All 174 fixture files matched
+the seal after each run.
+
+On the same AppImage and committed profile, a cold Avatar Editor launch
+rendered the saved model and returned zero from the four observed avatar
+asset calls. Opening Guide showed the stock overlay. It stayed visible
+after B in the recorded test. A separate replay exercised Hair Color and
+Save and Exit without opening Guide. The original settings completion
+carried extended status `0x80070490` at `0x8190B514`. The Editor received
+`0x8007065B` at `0x920C27A8` before the asset-cache writer was selected.
+The selected host slot still named the local profile, with native roster
+alignment pending. The setter was not entered and the signed profile
+remained byte-identical. A repeat confirmed a null guest slot lookup at
+`0x819084A4`, the mapped branch that produces `0x80070490`. The native
+roster handoff is the first unresolved boundary. The asset-cache
+transaction was outside this failure.
+
+The evidence is under `r13-integrated-release-inputs-v1` in the local
+HDD evidence bundle. See `PRIVATE-CANDIDATE.md`,
+`cold-native-onboarding/REPORT.md`,
+`cold-native-r13-state-child-control/acceptance.json`,
+`r13-stock-editor-edit-retry1/acceptance.json` and
+`r13-stock-editor-edit-only/acceptance.json`. The second direct Editor
+trace is in `r13-dashboard-owned-editor/`. That attempt did not carry
+the route flag to the child, so its launch receipt identifies a direct
+Editor launch. A dedicated entry point carries the Dashboard route
+into both private child processes. The corrected route closed and
+reopened Guide on the Dashboard. Edit Profile stayed focused after A,
+before the Avatar choice or launch request. See
+`r13-dashboard-owned-editor-route1/acceptance.json`. The separate
+Editor Guide return, Editor save and reopen, gameplay avatar match
+and stock player acceptance remain open on this exact image.
+
+### Cold roster publication and native Avatar save
+
+The R13 direct Editor control never entered the stock draw Query. Its
+remembered profile had a prepared native roster operation, and the Editor's
+settings provider still received a null slot from `0x819084A4`. The Guide
+control reached a real draw Query and advanced the same roster operation.
+The mapped draw check at `0x816CD70C` branches past drawing on zero and
+still runs the manager body up to the existing retirement cut.
+
+At initial startup the owner can now close unused draw admission under
+the same lock as the real Query. It requires closed old data and Task
+uses, a drained native wake and a quiescent producer. Actual paint
+retirement remains a separate check. Any admitted draw keeps the original
+Query/Poll path. The native roster worker, callback and read-ticket handoff
+still run through the original continuation. The ordinary visual refresh
+and final join remain independent of native data publication.
+
+The first diagnostic linked this change into R13 and passed 266 focused
+kernel cases with 35,697 assertions. The cold guest published and handed
+off the roster before foreground resume. A provider query at `0x816921C8`
+then failed read-scope entry. The original XUI event dispatcher loads
+message `0x7E1` and branches from `0x81693D44` to that query on the same
+provider, passing its two operands from the event. A fresh call from
+that exact unjoined event now acquires the current fixed roster source
+after handoff, when no entered read was inherited. The old operation
+tickets remain closed and entered work retains its original source.
+
+The second diagnostic retained R13's runtime libraries and startup plan
+and replaced the roster owner object. On ELF
+`728368cc3df6dee4726e7448e3654c8ed105af490176f7c4c097d031407d5613`,
+the cold Editor obtained a live guest slot, edited Hair Color and
+completed native Save and Exit. The settings setter, manifest store,
+asset-cache publication and profile-sync worker returned zero. The
+Editor returned to the Dashboard. An independent reader confirmed the
+changed signed Header, GPD and appearance with the same Account and body.
+In a fresh process the stock Editor reopened the saved swatch at
+position `[1,0]`, with RGB `[96,68,22]`. Guide opened, closed with B
+and returned controller focus to the Editor. The profile remained
+byte-identical across that reopen, and the 174-file installed System
+seal matched after both normal exits.
+
+The second diagnostic passed 266 focused kernel tests and 35,697 assertions.
+Its separate Crash Course run signed in as Player1, advanced the timer on
+USA 1: Safety First,
+and captured walking and jumping. The profile's signed appearance was
+unchanged. The race still showed the lighter colors observed in the earlier
+draw comparison. The earlier paired Vulkan material capture verified the
+saved palette before title lighting. Exact retail rendering remains open.
+
+The original Xbox Home confirmation allowed cancellation back into the
+race and then returned to the installed Dashboard in the same process.
+On the next Guide press the new SYSTEM owner received visibility, but its
+first visible Source was rejected at dword 2508. The complete capture
+contains a stock overlay-disable transaction between draws and a later
+final copy and cache flush. The earlier frame checker expected display
+transactions after that copy and flush or in a separate teardown record.
+The open failure belongs to render admission after the handoff. Save,
+profile selection and launching the Dashboard each have separate receipts.
+
+The scoped parser change accepts the observed complete inline disable with
+the same transaction grammar, retaining the real unlock offset and requiring
+the frame's final copy and flush. The old parser rejects the captured source
+at dword 2508. The new parser recognizes 15 draws, the final copy at 3909
+and one display transaction. The focused graphics executable passed 42
+tests and 3,780 assertions. Its relink and the offline parser pair are in
+`r13-return-guide-overlay-v1`. The first game replay on that relink stopped
+at the USA course selection, before it could exercise Xbox Home again.
+
+The held-input replay reached a timed race and repeated Xbox Home. The
+new Dashboard SYSTEM owner received visibility, but its Source 25 failed
+backend admission and the Guide stayed invisible. This time the parser
+recorded no `invalid_overlay_control` refusal. Vulkan's preflight still
+required a prior copy for every display transaction in a drawing frame.
+The executor already reduces the validated display transaction at its
+original offset. Preflight now uses the same immutable program, while
+draw and copy validation and the final state check retain their own gates.
+The diagnostic Vulkan relink is recorded under `r13-return-guide-overlay-v2`.
+The second relink again reached a timed race, confirmed Xbox Home and
+rendered the installed Dashboard. The Guide remained invisible with a
+backend refusal after visibility. The first failure's executor stage and
+packet offset were outside the original success-heavy sample. The existing
+debug result trace now gives backend refusals their own sample budget so the
+next replay can identify the exact failing stage.
+The failed reopen also drove the cumulative Query rejection count past one
+million before shutdown. The preflight change therefore needs qualification
+for both first paint and return to normal renderer pacing.
+
+An offline replay of the Vulkan state preflight used the captured Source 24
+and its inventoried shader offsets. The control refused dword 2508. The
+updated preflight accepted the complete stream through dword 3927. This
+checks the state validator. Request ownership, shader translation and Vulkan
+submission still require the live replay.
+
+The next complete run used the same parser and Vulkan preflight with the
+result sampling change. It passed the timed Crash Course race, canceled
+Xbox Home back to the race, and then confirmed Xbox Home. The Dashboard
+loaded in the same process. The native Guide rendered there and B returned
+Dashboard input. The saved appearance and installed System seals matched,
+and the guest exited normally. The acceptance record identifies executable
+`b7234f2b361eb2aeef17201490c1aaf119cf2504999de6bee26b6c500862b031` under
+`r13-return-guide-backend-receipt/doritos-return-guide-backend-full`.
+This establishes one successful live handoff. The last invisible run used
+the same graphics behavior with the prior debug sampling, so repeatability
+and the exact remaining backend refusal stay open.
+
+See `r13-initial-idle-roster-v1/direct-identity-profile.log` and
+`r13-initial-idle-roster-v2/{build.json,direct-identity-profile/result.json,cold-stock-editor-roster/acceptance.json,cold-stock-editor-restart/acceptance.json,doritos-saved-avatar}`
+under the local HDD evidence bundle. These are verified diagnostic
+AppDir runs. The final integrated AppImage and the remaining gate
+scenarios require their own qualification.
+
+### Packaged storage and media follow-up
+
+The R22 Linux AppImage passed three stock Picture Viewer launches against one
+read-only folder reference. The first saved the reference. The second started
+after the test folder moved and prompted for a connected portable device. The
+third started after the same folder returned to its saved path and rendered
+the expected root and nested JPEGs. The fixture hashes and directory identity
+matched across the moves. All three processes exited normally. See
+`r22-portable-cache-custody/packaged-source-recovery-proof/scenario-acceptance.json`.
+
+R22's bundled startup plan omitted the managed Format bridge and deferred
+Dashboard caller entries. The tested R12 plan included them, which explains
+why its evidence applies to the scoped build. The production plan now declares
+the same byte-checked SYSTEM bridge and retained Dashboard Start and Cancel
+calls. The existing service still requires a selected, eligible managed
+device and verifies the original caller and load generation before admission.
+
+The private R23 AppImage ran that sealed plan against a disposable HDD and
+USB device. The stock keyboard submitted all twelve serial digits, the
+original worker reported zero status and extended error, and the HDD
+committed epoch 2. The HDD sentinel was gone and the USB journal, sentinel
+and signed profile were byte-identical. The Dashboard still displayed
+**Can't Perform Action** over Format progress. The post-format label file
+held the expected UTF-16BE bytes when the process closed. A cold replay
+using the same AppImage returned to the stock Storage screen with both
+devices and the exact committed HDD label and generation. Those observations
+separate durable storage and restart from the failed in-session return.
+See `r23-packaged-native-format/qualification.json`.
+
+The matching Dashboard code calls the synchronous label wrapper at
+`922FE534`, captures its result at `922FE538`, and stores progress state
+8 at `922FE57C` if the call fails. A second R23 run traced zero from the
+Format worker and `0xAA` from the Dashboard label wrapper, with the expected
+label already on disk. The shared label publisher could fail its final VFS
+join on transient namespace contention even after the durable write.
+It now revalidates the same committed snapshot after releasing the filesystem
+guard and handing off the namespace. A renamed or retired mount, a changed
+snapshot, and an active target entry still refuse publication.
+
+The rebuilt private R24 AppImage passed the controller-driven Format and
+cold restart. The original worker, the synchronous `FE/2000D` request,
+and the Dashboard label wrapper each returned zero. Dashboard returned to
+Storage with both devices shown. The HDD label and epoch 2 survived restart,
+and USB stayed at epoch 1 with its profile and sentinel unchanged. The
+isolated runs exited normally and preserved the installed System seal and
+the 20 GiB reserve. All five direct executables for this build passed
+3,152 cases and sections across base, network, kernel, VFS and UI. The
+installed-System kernel subset passed another 37. See
+`r24-stock-volume-label-handoff/qualification.json` for the AppImage,
+plan and replay hashes, and `full-direct-qualification.json` in the same
+directory for the executable and output hashes.
+
+### Stock Content Copy and Move entry points
+
+The 17559 Dashboard's transfer producer calls XAM Move ordinal `26D` at
+`922FF860` and Copy ordinal `26C` at `922FF8B0`. The original XAM wrappers
+set the move bit and converge at `816EEA78`. That helper captures a
+0x228-byte FE/`2000C` request and dispatches it through the existing task
+machinery. The installed dispatcher routes slot 11 to `81686248`.
+
+| Byte offset | Mapped field |
+| --- | --- |
+| `0x000` | Optional destination owner, copied as an eight-byte value |
+| `0x008` | Optional destination device, copied as a four-byte value |
+| `0x010` | Complete 0x200-byte source descriptor |
+| `0x210` | Original overlap pointer |
+| `0x214` | Move bit `1`, specified device bit `2`, specified owner bit `4` |
+| `0x218` | Guest progress callback |
+| `0x21C` | Callback context passed as the ninth argument |
+| `0x220` | Options forwarded by the transfer worker. Supported bit meanings require further tracing. |
+
+The file worker at `8171BA28` calls back with file and stream byte counters,
+an initial stream-switch event followed by chunk updates, and the original
+source and destination handles. Callback return 0 continues and 3 turns off
+further callbacks. Other return values branch to a non-success status and
+destination cleanup. That callback must run with its original guest task
+ownership while both handles are valid. The stock Dashboard callback at
+`922FDB00` uses the original progress object. It resets the per-file byte
+counter on the stream-switch event, adds chunk deltas to the accumulated
+count, and returns the object's cancellation byte as a boolean.
+
+The stock worker resolves the source device from the source descriptor,
+projects the destination device and owner subject to content checks, queries
+destination space, and follows different cleanup paths for Copy and Move.
+Afterdark currently declares both ordinals in its export table and lacks
+an implementation for either ordinal or the native FE/`2000C` consumer.
+The existing package mutation owner provides retained source and Header
+checks, destination staging, and recoverable deletion. Its streamed
+publication can retain the completed destination and re-observe it at
+restart using the destination identity, package, nonce and Done digest.
+The transfer needs one owner coordinating these responsibilities across
+two device generations.
+In particular, destination publication must be durable before Move retires
+the source. Cancellation before publication must preserve the source and
+must not expose a partial target. The mapped call sites and worker windows
+are recorded in `r24-stock-volume-label-handoff/native-transfer-contract.txt`.
+
+### Integrated managed Copy
+
+The current checkout joins the stock request decoder, transfer-permission
+checks and processed-device lookup to the common content catalog. The
+catalog claims the exact source package and destination before I/O. It
+streams a folder's retained members and Header through the existing content
+journal, or stages the exact raw primary for a single-file STFS package.
+The latter keeps the encoded metadata and signed bytes. The same managed
+space admission, cancellation and destination replay handle both forms.
+Native device lookup requires a current XAM processing receipt for each
+selected volume and resolves the source row within that volume.
+
+The integrated build passed focused tests for source withdrawal, a real
+open writer, canceled copies, late source changes, destination collision,
+and replay before and after raw STFS publication. A separate test seeded
+the supplied Doritos Crash Course STFS on a disposable HDD, copied it to
+managed USB through the content manager, and restarted the runtime. It
+reopened the USB catalog record and compared every byte of both managed
+packages to the read-only original. See
+`r25-managed-transfer-integration/focused/result.json` and the linked
+`build.json`. These checks exercised the managed storage layer and decoded
+request contract. Stock Task dispatch, paired Move recovery and SVOD
+companion publication remain open.
+
+### Managed folder Move
+
+Folder Move keeps its source and destination claims through the existing
+streamed Copy. A completed destination provides the exact managed-volume
+identity, package coordinate and Done digest. The source owner records
+that evidence in its retirement intent before it can quarantine the
+original payload or remove its Header. Copy or Move can leave both packages
+if the caller stops before source retirement is prepared.
+
+After a restart, the source waits for the originally selected destination
+volume. A replacement with the same advertised device number and source
+name cannot resume retirement. The source also refuses retirement if
+its payload changed, including a same-size edit whose modification time
+was restored. The original and destination remain on disk for recovery
+when either proof fails. The source package stays reserved while
+retirement is unresolved. The native storage adapter shares this path
+for unchanged-owner, managed folder Move.
+
+Stock Dashboard dispatch through FE/`2000C` still needs the original
+Task, callbacks, and completion wired to that adapter. Packed STFS Move,
+SVOD companion transfers, owner changes and move-only preparation
+remain open. A completed STFS Copy keeps the original package unchanged.

@@ -46,6 +46,13 @@ struct LegacyTitleUpdateName {
            (!media_selector() || media_selector() == executable_media_id);
   }
 
+  // Cache lookup reports a 64-bit revision. A XEX delta can explain that
+  // revision only when its exact 32-bit source and target are represented.
+  bool MatchesDelta(uint32_t source_version, uint32_t target_version) const {
+    return source_version == base_version() && target_version == revision &&
+           target_version > source_version;
+  }
+
   static bool HasPrefix(std::string_view name) {
     return name.size() >= 3 && (name[0] == 'T' || name[0] == 't') &&
            (name[1] == 'U' || name[1] == 'u') && name[2] == '_';

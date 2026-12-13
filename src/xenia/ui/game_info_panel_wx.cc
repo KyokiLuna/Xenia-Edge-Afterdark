@@ -211,6 +211,19 @@ std::vector<ContentItem> ListContentItems(kernel::xam::ContentManager* manager,
       items.push_back(std::move(item));
     }
   }
+  if (xuid == 0 && content_type == XContentType::kInstaller) {
+    for (const auto& update : manager->ListCachedTitleUpdateDetails(title_id)) {
+      const auto display_name = xe::to_utf8(update.descriptor.display_name());
+      ContentItem item;
+      item.name = wxString::Format(
+          _("%s (%s cache)"),
+          wxString::FromUTF8(display_name.empty() ? update.descriptor.file_name()
+                                                 : display_name),
+          wxString::FromUTF8(xe::to_utf8(update.source_name)));
+      item.size_bytes = update.size;
+      items.push_back(std::move(item));
+    }
+  }
   return items;
 }
 

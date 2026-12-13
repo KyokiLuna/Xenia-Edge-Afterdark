@@ -357,8 +357,16 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
     if(start_address==0x81863130 && address==0x818631C4 && code==0x7C7B1B79){
       ContextBarrier();CallExtern(builtins()->native_media_dash_return[0]);
     }
-    if(start_address==0x81706738 && address==0x8170676C && code==0x817F0008){
-      ContextBarrier();CallExtern(builtins()->native_media_dash_return[1]);
+    using SyncMediaProvider = kernel::NativeMediaSyncProvider;
+    using QueuedMediaProvider = kernel::NativeMediaTitleReadProvider;
+    if ((start_address == SyncMediaProvider::kWrapper &&
+         address == SyncMediaProvider::kBackendReturn &&
+         code == SyncMediaProvider::kBackendReturnWord) ||
+        (start_address == QueuedMediaProvider::kWrapper &&
+         address == QueuedMediaProvider::kBackendReturn && code == 0x817F0008)) {
+      ContextBarrier();
+      StoreContext(offsetof(PPCContext, scratch), LoadConstantUint64(address));
+      CallExtern(builtins()->native_media_dash_return[1]);
     }
     if (start_address == kernel::NativeProfileCreationWorker::kCreateCallback &&
         address == kernel::NativeProfileCreationWorker::kStorageReturn &&
@@ -397,7 +405,14 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
                 address == kernel::NativeXmsgProvenance::kDashTitleCancelCall ||
                 address == kernel::NativeXmsgProvenance::kDashTitleCancelLink ||
                 address == kernel::NativeMediaDashVideoQuery::kPublicRead.instruction ||
-                address == kernel::NativeMediaDashVideoQuery::kPublicCancel.instruction)) {
+                address == kernel::NativeMediaDashVideoQuery::kPublicCancel.instruction ||
+                address == kernel::NativeMediaDashMusicQuery::kFirstRead.instruction ||
+                address == kernel::NativeMediaDashMusicQuery::kNextRead.instruction ||
+                address == kernel::NativeMediaDashMusicQuery::kCancel.instruction ||
+                address == kernel::NativeMediaDashMusicQuery::kPlaybackRead.instruction ||
+                address == kernel::NativeMediaDashMusicQuery::kPlaybackCancel.instruction ||
+                address == kernel::NativeMediaDashMusicQuery::kPlaybackClose.instruction ||
+                address == kernel::NativeMediaDashMusicPlaylist::kReadCall.instruction)) {
       auto* call = last_instr();
       if (call->opcode == &OPCODE_CALL_info && !(call->flags & CALL_TAIL)) {
         using Provenance = kernel::NativeXmsgProvenance;
@@ -407,15 +422,26 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
         const bool wrapper_link = behavior == Function::Behavior::kDefault &&
             (Provenance::IsDashTitleReadLink(start_address, address, code, target_address) ||
              Provenance::IsDashTitleCancelCall(start_address, address, code, target_address));
-        const bool cancel_import = behavior == Function::Behavior::kExtern &&
-            Provenance::IsDashTitleCancelLink(start_address, address, code, target_address);
-        if (wrapper_link || cancel_import) call->flags |= CALL_WITNESS_DASH_IMPORT;
+        const bool direct_import = behavior == Function::Behavior::kExtern &&
+            (Provenance::IsDashTitleCancelLink(start_address, address, code, target_address) ||
+             Provenance::IsDashMusicLink(start_address, address, code, target_address));
+        if (wrapper_link || direct_import) {
+          call->flags |= address == kernel::NativeMediaDashMusicQuery::kPlaybackCancel.instruction
+              ? CALL_WITNESS_DASH_IMPORT_SECONDARY : CALL_WITNESS_DASH_IMPORT;
+        }
       }
     } else if (address == kernel::NativeXmsgProvenance::kDashImportInstruction ||
+               kernel::NativeMediaDashMusicControl::ForInstruction(address) ||
+               kernel::NativeMediaDashMusicSetup::ForInstruction(address) ||
                address == kernel::NativeXmsgProvenance::kDashQueryInitSites[0].instruction ||
                address == kernel::NativeXmsgProvenance::kDashQueryInitSites[1].instruction ||
                (kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement &&
                 (address == kernel::NativeMediaDashVideoQuery::kInitImport.instruction ||
+                 address == kernel::NativeMediaDashMusicQuery::kSongInitImport.instruction ||
+                 address == kernel::NativeMediaDashMusicPlaylist::kInitImport.instruction ||
+                 address == kernel::NativeMediaDashMusicPlaylist::kStateImport.instruction ||
+                 kernel::NativeMediaDashMusicTransport::ForInstruction(address) ||
+                 kernel::NativeMediaDashMusicStatus::ForInstruction(address) ||
                  address == kernel::NativeMediaDashVideoStart::kCall))) {
       auto* call = last_instr();
       if (call->opcode == &OPCODE_CALL_info && !(call->flags & CALL_TAIL) &&

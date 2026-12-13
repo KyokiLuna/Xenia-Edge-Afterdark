@@ -141,6 +141,9 @@ class VirtualFileSystem {
   std::unique_ptr<DeviceRetirement> PrepareDeviceRetirement(
       const std::shared_ptr<Device>& root, bool include_root, X_STATUS&,
       DeviceRetirementPolicy policy = DeviceRetirementPolicy::kWithdraw);
+  // Check an exact graph before a caller withdraws its source in the same
+  // namespace lock interval. Idle admission is required for destructive work.
+  X_STATUS ValidateDeviceRetirement(const DeviceRetirement&, bool require_idle);
   // Closes namespace admission atomically, without retiring any busy backend.
   X_STATUS CommitDeviceRetirement(DeviceRetirement&);
   // Children first; success transfers exactly this old device into an empty

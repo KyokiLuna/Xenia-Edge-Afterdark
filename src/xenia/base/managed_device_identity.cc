@@ -845,8 +845,7 @@ std::error_code ManagedDeviceIdentity::CheckCompletedHandoff(const Handoff& hand
       handoff.recovery_source->Projection() != handoff.projection) { return Conflict(); }
   auto error = handoff.identity->CheckCurrent();
   if (error) { return error; }
-  std::unique_lock lock(handoff.identity->state_->mutex, std::try_to_lock);
-  if (!lock.owns_lock()) { return std::make_error_code(std::errc::device_or_resource_busy); }
+  std::lock_guard lock(handoff.identity->state_->mutex);
   const auto& record = handoff.identity->state_->record;
   return record.pending || record.epoch != handoff.old_epoch + 1 || !record.format ||
       record.format->phase != FormatPhase::kCommitted ||

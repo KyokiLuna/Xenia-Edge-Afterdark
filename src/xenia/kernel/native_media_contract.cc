@@ -23,6 +23,14 @@ constexpr NativeMediaQueryFamily kVideoFamily{
     NativeMediaDashVideoQuery::kInit, NativeMediaDashVideoQuery::kRead,
     NativeMediaDashVideoQuery::kClose, NativeMediaDashVideoQuery::kWorkspaceBytes,
     NativeMediaDashVideoQuery::kRowBytes, 7};
+using MusicQuery = NativeMediaDashMusicQuery;
+constexpr NativeMediaQueryFamily kSongFamily{
+    MusicQuery::kSongInit, MusicQuery::kSongRead, MusicQuery::kSongClose,
+    MusicQuery::kSongWorkspaceBytes, MusicQuery::kSongRowBytes, 7};
+using MusicPlaylist = NativeMediaDashMusicPlaylist;
+constexpr NativeMediaQueryFamily kMusicPlaylistFamily{
+    MusicPlaylist::kInit, MusicPlaylist::kRead, MusicPlaylist::kClose,
+    MusicPlaylist::kWorkspaceBytes, MusicPlaylist::kRowBytes, 3};
 constexpr NativeMediaCodeProfile kCode[]={
     {0x819CF4A0,12,"b626c3d67264c6d5eeb83b7ce2777211415982a7c53e0b883e43eb1e9ae1ee67"},
     {0x819CF4D8,124,"87cf2614d7cfc68f9a85a38358b3fbb7d2b4771a24c5f146feff01ccbd1c303d"},
@@ -86,6 +94,51 @@ constexpr NativeMediaCodeProfile kCode[]={
 };
 // Additional original bodies used only by the gated TITLE read path.
 constexpr NativeMediaCodeProfile kTitleReadCode[] = {
+    {0x81705168, 0x3BC, "72d4e0c074e30ecb076316280d52b74611818c67e3ce8904e1b9674eb283607b"},
+    {0x816FFC20, 0xD8, "4910255ec0ec2896f9057a3f8fa2b817d466899b3bd7c5cf7ae79bf596b53cc5"},
+    {0x81701D48, 0x138, "6d41b63f5d56bb0cc6bc0d0fd436207cb7b2957f8de129f0bbd588a550931c0d"},
+    {0x817067B0, 0x14, "b4a8afde1ad96c6c32c4814a4dc3539cce9cef761e07e5e4c663e981a8800259"},
+    {0x81704D90, 0x50, "f3cba5c7983a9dda8d6aa97b85fd2c108bbf943b325c698610317c53a789a939"},
+    {0x81704900, 0x340, "082b4ede07618d092d02707ac291052f87e1e0e45a909623adace6177d3bee77"},
+    {0x817031B0, 0x78, "6d0ed48069ed6ce87e63344c27c6dad244c9bb7b1fa7e65b13e6a87d14c96cc6"},
+    {0x81703EB0, 0x58, "5699a341d753a071c2b6306c8a811d49fca4b53876bcef89d3d723086328cbf2"},
+    {0x81704010, 0x70, "5bb41334d4d34941b4e584e7682ae1b592abb6e833b749e2519c82e5c09ab34c"},
+    {0x81703F10, 0x60, "34b7eb943d5d5f585b6d0020865b2f4588c586ea1aa57bd9982efee35f613d46"},
+    {0x81703F70, 0x50, "8751c778c52c5a2629cc358f0e4b5860ec9609c97adcf15297d4ef1ff35a94c7"},
+    {0x81703FC0, 0x50, "354a0497acf04b0858b22c7b7be82905bde781f2108fe4b4c8c91d6f59f4cfef"},
+    {0x81703E58, 0x58, "0d98d79661aac863890315c628e4f72da015fd45057903c112d3f56a7982d809"},
+    {0x817004C8, 0x68, "34b2d8b90842f48834ebea1d18b53900b195a88a318450ddfae52f83141c0e0c"},
+    {0x81706090, 0x3E8, "32ac9c748ee605914e982f3466d84cdebc7f736db954bd092327ea4db8f16d85"},
+    {0x81706FE0, 0xB8, "24a40e42b0751b4873f0fe73dfaa076e1437f661bd390f1ac9ded42288de8de3"},
+    {0x817000B8, 0x8C, "f49620ff7942e01c979c465629fe80118d65da370774f57bc83f1f80a6553eda"},
+    {0x81707438, 0x88, "410e01fe71dcf8ea8453103d5348e6e1449d2c6d9d12d0a374e689e322da98cf"},
+    {0x816FFF58, 0x60, "bb78750b3bdca74a1666576bb464c7f0ea53d68d3dd94060ab9837e1ff6de19b"},
+    {0x81704220, 0x138, "583b3b78efbbdc47d981c9cbdaee1406b9961f318bb2bf0f65a67e03f2bf5264"},
+    {0x81700198, 0x7C, "2ca17de83209c471d38438f75c307983f51d431d5a1cba63cfa9793def2c53a4"},
+    {0x81700148, 0x48, "e2170e197a863f5c7781a38dd8c60fc4df5d914d495814de04c9b435a5db994a"},
+    {0x81702080, 0xA0, "4cbb6033d337c60e2aed5877154b0901265630041bdbfcc43577cf048ca0a0e3"},
+    {0x81702120, 0x4C, "d1337ec2e4cbf0ba99829e2779414182f062503be5a15a95cb202f0da90df26c"},
+    {0x81861420, 0x18, "495de49f07e776ea13001a669b794e9ae4b3eb133469c0ee09abce0de4f8107e"},
+    {0x81704C40, 0x14C, "40a615176c070ac34dc4d4ec9db946675f8e308546102471111da85c04d5b48c"},
+    {0x817043C0, 0x148, "968fcade1cb8c79a5dab28a1282b63aedab6156bb15a9e579fd8350ddc29f5f0"},
+    {0x81700918, 0x70, "993ce811a473379eff4c9fe30b77bf66fb9045993491899403e9afbc35727e07"},
+    {0x81863688, 0x2D4, "90349133aeb8a16c51fddce954aeebe82410efebbbc1119f951b8958e17a4c80"},
+    {0x816FFAB0, 0x8C, "fd9a1274a5392a8d48326205b0458ef25643bc9dfbcddd4fedf1a3ca7b799e95"},
+    {0x816FFEF0, 0x68, "ecef8b0205fd3f68bb59db3cf385d5eab82a4411429889dc5f5ec6296f5f8f13"},
+    {0x81703620, 0x118, "75a61debcac9fb3d97fe920ac0af8d78aa7bbe57d951e3b9732e9dd9711007d4"},
+    {0x81702170, 0x50, "8ae8c601df354fb0d1eb1801a5f2b7292f378ccd0fde3c047aff407ba4b6e558"},
+    {0x817012B0, 0x78, "20c48e37e8c3d670c5125bf71c8fd58dec7d534113498eab6b9f52f4bd0070db"},
+    {0x81863080, 0xB0, "e5c2b10495afcd6e2e3c2e1f846aa3e720be14e07f01081333b308ef6b2cd483"},
+    {0x816FFCF8, 0x58, "87ebf5e0ddaed2a5c8e2790721da20b9ef9cc78936bb74717034c5c2c9b6521e"},
+    {0x81861570, 0x28, "bc80eea444ab8b013178b853b0ce7acd3fbdc8bc99d4263910e5d6fb54b64aa7"},
+    {0x81863330, 0x48, "b62fc0e9ad614ee49a709c9af420b65aa08a000655deb71292076c3239d3a203"},
+    {0x818615C0, 0x10, "2e820131892d0ecfad54045844dc9cd7e22044d04f89bfa655454a9ac697afcc"},
+    {0x81863378, 0x0C, "de7d408ec89fd143fe1d29d46f928cebb92af04fc2045ff2c1d62e7c6939cadc"},
+    {0x81701E80, 0xD8, "7e893e2bc9773663d7bde10431e5ffdd4ee84d6de18f1d25b1b4033b7e986b5e"},
+    {0x81861598, 0x28, "4c9b1b3b888315cc1d107e1ba2f6e7ae09be9152ce4b8cd3c32f8ce2a8e8e7a6"},
+    {0x81867BE0, 0x20, "128d4354f1fd81c5f8a4f42cf1f33aa3a745535d0c79364e195e6311074fdc82"},
+    {0x81866B18, 0xC0, "626ee1e1a74251eefe08975c2d561b09c65e11b954fd5869e8fca45e0de33ff0"},
+    {0x81862C20, 0xA0, "2e7a2ef8ccb1ea644a7069476008724370c2f4fe1e3808497ec5a0d1ec70e4be"},
     {0x818617B0, 0x20, "45c26241257d9ac3e89a0f6dfc260ad80674881dbc1c806c49858c65b82c4cc7"},
     {0x81863628, 0x60, "e9bfbf326a66b27bba18ded14a267ebe4701d93fe16835c5f37dddf2eb8d4fc8"},
     {0x8187A6A0, 0xC4, "00cab06b621e981d0883f41d4ba79136672da8dfc8019db75744bb372240b1d6"},
@@ -216,6 +269,48 @@ bool NativeMediaDashVideoQuery::MatchesInit(uint32_t workspace,
          uint64_t(source) + source_bytes <= address_limit && !words[3] && words[4] == 1 &&
          (words[5] == 4 || words[5] == 5) && workspace && !(workspace & 3) &&
          words[6] == workspace && uint64_t(workspace) + kWorkspaceBytes <= address_limit;
+}
+
+const NativeMediaQueryFamily& MusicQuery::SongFamily() noexcept {
+  return kSongFamily;
+}
+const NativeMediaQueryFamily& MusicPlaylist::Family() noexcept {
+  return kMusicPlaylistFamily;
+}
+
+std::optional<NativeMediaQueryMessage> MusicQuery::ForMessage(uint32_t message) noexcept {
+  switch (message) {
+    case kSongInit: return NativeMediaQueryMessage{&kSongFamily, NativeMediaQueryOperation::kInit};
+    case kSongRead: return NativeMediaQueryMessage{&kSongFamily, NativeMediaQueryOperation::kRead};
+    case kSongClose: return NativeMediaQueryMessage{&kSongFamily, NativeMediaQueryOperation::kClose};
+    default: return {};
+  }
+}
+
+bool MusicQuery::MatchesSongCreate(std::span<const uint32_t, 8> args) noexcept {
+  return args[0] == UINT32_MAX && args[1] == kNativeMediaApp && args[2] == kSongRead &&
+         args[3] == kSongClose && args[4] == kSongWorkspaceBytes && args[5] &&
+         args[5] <= UINT32_MAX / kSongRowBytes && args[6] == 0x20000001 &&
+         args[7] && !(args[7] & 3);
+}
+
+bool MusicQuery::MatchesSongInit(uint32_t workspace, std::span<const uint32_t, 7> words,
+                                Phase phase) noexcept {
+  constexpr uint64_t address_limit = uint64_t{1} << 32;
+  const NativeMediaQueryMessage query{&kSongFamily, NativeMediaQueryOperation::kInit};
+  const auto source_bytes = query.InitDescriptorBytes(words);
+  const auto source = words[1] ? words[1] : words[2];
+  // The root caller supplies 1. The native folder selector at 92350148
+  // can also supply 4, 6 or 7 when enumerating a nested descriptor.
+  const auto selector = words[4];
+  const bool valid_selector = selector == 1 ||
+      (phase == Phase::kPlaybackSongs && !words[2] && selector == 6) ||
+      (words[2] && (selector == 4 || selector == 6 || selector == 7));
+  return IsSongPhase(phase) && !words[0] && source_bytes && !(source & 3) &&
+         uint64_t(source) + source_bytes <= address_limit && !words[3] && valid_selector &&
+         words[5] == (phase == Phase::kPlaybackSongs ? 4u : 0xDu) &&
+         workspace && !(workspace & 3) && words[6] == workspace &&
+         uint64_t(workspace) + kSongWorkspaceBytes <= address_limit;
 }
 
 std::optional<NativeMediaDashVideoQuery::RowFields> NativeMediaDashVideoQuery::ReadLocalRow(
@@ -362,8 +457,9 @@ NativeMediaTitleReadRequest::FromCountedBody(
     std::span<const uint32_t, 6> header,
     std::span<const uint32_t, 8> factory_arguments,
     std::span<const uint32_t, 6> enumerate_args) noexcept {
-  const auto read = &family == &kVideoFamily ? NativeMediaDashVideoQuery::ForMessage(family.read)
-                                            : NativeMediaQueryForMessage(family.read);
+  auto read = NativeMediaQueryForMessage(family.read);
+  if (&family == &kVideoFamily) read = NativeMediaDashVideoQuery::ForMessage(family.read);
+  if (&family == &kSongFamily) read = MusicQuery::ForMessage(family.read);
   constexpr uint64_t address_limit = uint64_t{1} << 32;
   // XAM stores these factory arguments in the CountedBody and copies
   // its client and requested items into the queued read unchanged.
@@ -378,7 +474,7 @@ NativeMediaTitleReadRequest::FromCountedBody(
       !read->ReadRowExtent(header[4])) {
     return {};
   }
-  // The two exact browser branches both use flags 0 and a null separate count.
+  // The exact browser branches use flags 0 and a null separate count.
   // Preserve a representable short output for native ERROR_INSUFFICIENT_BUFFER.
   if (!enumerate_args[0] || enumerate_args[1] || !enumerate_args[2] ||
       !enumerate_args[3] || enumerate_args[4] || !enumerate_args[5] ||

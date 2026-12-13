@@ -127,6 +127,7 @@ bool X64Emitter::Emit(GuestFunction* function, HIRBuilder* builder,
   guest_module_ = dynamic_cast<XexModule*>(function->module());
   current_guest_function_ = function->address();
   dash_import_return_offset_ = 0;
+  dash_import_secondary_return_offset_ = 0;
   // Reset.
   debug_info_ = debug_info;
   debug_info_flags_ = debug_info_flags;
@@ -151,6 +152,8 @@ bool X64Emitter::Emit(GuestFunction* function, HIRBuilder* builder,
   *out_code_size = getSize();
   *out_code_address = Emplace(func_info, function);
   function->set_dash_import_return_offset(dash_import_return_offset_);
+  function->set_dash_import_secondary_return_offset(
+      dash_import_secondary_return_offset_);
 
   // Stash source map.
   source_map_arena_.CloneContents(out_source_map);
@@ -1330,7 +1333,9 @@ void X64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
       mov(rcx, qword[rsp + StackLayout::GUEST_CALL_RET_ADDR]);
 
       call((void*)fn->machine_code());
-      if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
+      if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT_SECONDARY) {
+        dash_import_secondary_return_offset_ = static_cast<uint32_t>(getSize());
+      } else if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
         dash_import_return_offset_ = static_cast<uint32_t>(getSize());
       }
       synchronize_stack_on_next_instruction_ = true;
@@ -1404,7 +1409,9 @@ void X64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
     mov(rcx, qword[rsp + StackLayout::GUEST_CALL_RET_ADDR]);
 
     call(rax);
-    if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
+    if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT_SECONDARY) {
+      dash_import_secondary_return_offset_ = static_cast<uint32_t>(getSize());
+    } else if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
       dash_import_return_offset_ = static_cast<uint32_t>(getSize());
     }
     synchronize_stack_on_next_instruction_ = true;

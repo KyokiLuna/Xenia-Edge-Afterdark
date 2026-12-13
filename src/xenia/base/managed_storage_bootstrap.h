@@ -109,6 +109,7 @@ class ManagedBootstrapGuestAdmissionPermit final {
 class ManagedFormatGuestAdmissionPermit final {
  private:
   friend class ManagedVolumeAuthority;
+  friend class ManagedVolumeAuthorityTestAccess;
   friend class CacheStorageOwner;
   friend class HostStorageRoot;
   ManagedFormatGuestAdmissionPermit(const ManagedDeviceIdentity::Handoff&,

@@ -871,3 +871,50 @@ code_sha256 = "ef40a4e1184a2f8726b03756fc5a6033df8ca7ff4105ed3b5f824ad0d515054d"
 arguments = [0, 0]
 result = "any"
 caller = "original"
+
+# FC/58072 is the synchronous local descriptor workspace query also used
+# before the stock Dashboard starts a managed storage operation.
+[[phase]]
+identity = "native-local-request-workspace-original"
+deferred = true
+
+[[phase.call]]
+identity = "native-xlive-request-workspace-size"
+rva = 0x2F1828
+code_size = 764
+code_sha256 = "2b09351fdd613deddcaedabd8ce69357556d570ddc459c32a99ac42e83b1c776"
+arguments = [0, 0]
+result = "any"
+caller = "original"
+
+# Stock Dashboard Format passes its selected managed device through the owned
+# SYSTEM request. Start and Cancel run in the retained Dashboard caller.
+[[bridge]]
+rva = 0x94578
+code_size = 268
+code_sha256 = "72b85802c32d4c9ddfb4d535ddde60aee77fc4b13b9b0419dbd1c20dbafd22d8"
+service = "managed_format_owned_request"
+arguments = ["uint32"]
+result = "uint32"
+
+[[phase]]
+identity = "owned managed format original caller"
+deferred = true
+
+[[phase.call]]
+identity = "native-managed-format-start-original"
+rva = 0xB2CF0
+code_size = 656
+code_sha256 = "e00dfeaa77f3f52c68a5f89f5bea3f6a259c38f2fb3e15ae02f922803f75339a"
+arguments = [0, 0, 0, 0, 0, 0]
+caller = "original"
+result = "any"
+
+[[phase.call]]
+identity = "native-managed-format-cancel-original"
+rva = 0xB26F8
+code_size = 352
+code_sha256 = "b1af64f353766148e34db02ed938743371561d2ff3d694bb5a8209e5c205051a"
+arguments = [0, 0]
+caller = "original"
+result = "any"

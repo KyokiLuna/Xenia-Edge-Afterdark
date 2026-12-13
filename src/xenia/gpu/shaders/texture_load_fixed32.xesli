@@ -1,0 +1,41 @@
+/**
+ ******************************************************************************
+ * Xenia : Xbox 360 Emulator Research Project                                 *
+ ******************************************************************************
+ * Released under the BSD license - see LICENSE in the root for more details. *
+ ******************************************************************************
+ */
+
+#include "texture_load.xesli"
+
+uint4_xe XeTextureLoadFixed32Fraction(uint4_xe magnitude, float power_of_two_reciprocal) {
+  // An exact division by the all-ones maximum is slightly larger than a
+  // division by the next power of two. For the integer magnitudes in range,
+  // this only changes binary32 rounding at a midpoint rounded down by the
+  // initial conversion to float.
+  uint4_xe shift = uint4_xe(max(int4_xe(firstbithigh(magnitude)) - 23, 0));
+  uint4_xe step = 1u << shift;
+  uint4_xe round_up = uint4_xe(shift != 0u) &
+                     uint4_xe((magnitude & (step - 1u)) == (step >> 1u)) &
+                     uint4_xe((magnitude & step) == 0u);
+  return asuint(float4_xe(magnitude) * power_of_two_reciprocal) + round_up;
+}
+
+uint4_xe XeTextureLoadFixed32(uint4_xe blocks, bool is_integer) {
+#ifdef XE_TEXTURE_LOAD_FIXED32_SIGNED
+  if (is_integer) {
+    return asuint(float4_xe(asint(blocks)));
+  }
+  uint4_xe negative = 0u - (blocks >> 31u);
+  uint4_xe magnitude = (blocks ^ negative) - negative;
+  return XeTextureLoadFixed32Fraction(magnitude, 1.0f / 2147483648.0f) |
+         (blocks & 0x80000000u);
+#else
+  return is_integer ? asuint(float4_xe(blocks))
+                    : XeTextureLoadFixed32Fraction(blocks, 1.0f / 4294967296.0f);
+#endif
+}
+
+#define XE_TEXTURE_LOAD_32BPB_TRANSFORM(blocks) \
+  XeTextureLoadFixed32(blocks, load_info.fixed32_integer)
+#include "texture_load_32bpb.xesli"

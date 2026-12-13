@@ -86,6 +86,69 @@ Writing this checklist did not launch the emulator or perform these tests.
 - [ ] Delete only a disposable copy through the visible Delete confirmation.
   Reopen both devices and restart; verify the remaining items and save ownership.
 
+## Native HDD Format and restart
+
+- [ ] Use two disposable managed folders, with different recognizable
+  files on the HDD and USB. Sign in a disposable USB profile. In Settings
+  → System → Storage, verify both devices are present and open Hard Drive →
+  Format. Cancel the warning with B. Confirm both files still exist.
+- [ ] Open Format again, choose Yes, and enter the isolated console's
+  serial in the native numeric keyboard. Verify every digit before
+  submitting. Wait for the dashboard to return to Storage.
+- [ ] Confirm the HDD file is gone, the USB file and profile still work,
+  and both devices appear in Storage. Exit normally. Reopen the same
+  isolated data and check the device names and state again.
+
+## Native music playback and volume
+
+- [ ] In isolated data, use File → Media Sources to add a folder with
+  authored MP3 and WMA fixtures. Open Apps → My Apps → System Music
+  Player → Portable Device. Select Play All and confirm the clock
+  advances and both tracks produce their expected audio.
+- [ ] Use the visible Now Playing controls to pause, resume, select Next
+  or Previous, and Stop. Check both audible output and elapsed time.
+- [ ] During playback, focus the speaker button and open the stock volume
+  slider. Change its level while capturing audio, then restore the prior
+  level. Confirm the amplitude follows the slider and the current track
+  continues advancing. Record any within-track seek separately.
+
+## Native video playback and transport
+
+- [ ] In isolated data, install the Optional Media Update through Tools →
+  Install Content and add the authored MP4 folder through File → Media
+  Sources. In the installed dashboard open Apps → My Apps → System Video
+  Player → Portable Device. Select the fixture. Choose Restart if the
+  player presents a saved position.
+- [ ] Confirm the authored timecode advances and the three reference tones
+  play in order. Measure from the first sustained tone to include the
+  end of the clip. Keep the emulator's heavy diagnostic captures disabled
+  for the playback acceptance run.
+- [ ] Press Start and confirm Pause with a held timecode. Press Start again
+  and confirm the same clip resumes from that position.
+- [ ] While playing, tap the left trigger and observe Rewind 2X with a
+  decreasing timecode. At the intended position press Start and confirm
+  Pause at that timecode. Press Start a second time. Confirm forward playback
+  from the earlier position.
+- [ ] Open and close the native Guide while the clip is playing. Verify the
+  Guide is visible and that control and playback return to the same clip.
+  Repeat on the finished AppImage after a cold restart. Record whether the
+  saved media source and bookmark still open.
+
+## Stock Picture Viewer
+
+- [ ] In isolated data, add the authored photo folder through File → Media
+  Sources → Add read-only folder. Close and relaunch Afterdark. Verify the
+  saved source is active and start the installed Dashboard.
+- [ ] Open Apps → My Apps → Picture Viewer. In Select Source, highlight
+  Portable Device and press A. Confirm the stock gallery opens and shows
+  the root JPEG and its subfolder. Record a return to the source screen as
+  a gallery launch failure.
+- [ ] Open the root JPEG and match the full-size image to the reference.
+  Press B, enter the subfolder and open the other valid JPEG. Confirm the
+  malformed file produces a failure and that the valid image reopens.
+- [ ] Reopen the source after a cold restart. Check the same gallery and
+  image path on the finished AppImage, then repeat with a managed copy.
+
 ## Shared keyboard during the guide phase
 
 These checks cover the named Xenia host fallback. The installed native `vk.xex`

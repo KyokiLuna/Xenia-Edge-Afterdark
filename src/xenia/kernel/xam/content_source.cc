@@ -13,6 +13,7 @@
 #include "xenia/vfs/devices/host_path_device.h"
 #include "xenia/vfs/devices/media_reference_device.h"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -23,12 +24,40 @@
 #include "xenia/base/filesystem.h"
 #include "xenia/base/mutex.h"
 #include "xenia/base/host_storage.h"
+#include "xenia/base/memory.h"
 #include "xenia/base/string.h"
 #include "xenia/kernel/native_content_storage_source.h"
 #include "xenia/base/managed_device_identity.h"
 
 namespace xe::kernel::xam {
 namespace {
+
+constexpr auto kManagedVolumeLabelPath = "name.txt";
+constexpr size_t kMaximumVolumeLabelBytes =
+    2 + 2 * ContentSourceRegistry::kMaximumManagedVolumeLabel;
+constexpr size_t kMaximumExistingVolumeLabelBytes = 4096;
+
+std::optional<std::u16string> ReadManagedVolumeLabel(
+    const filesystem::ManagedVolumeAuthority& volume) {
+  const auto& root = volume.public_root();
+  if (!root) { return std::nullopt; }
+  std::error_code error;
+  const auto token = root->CaptureSnapshot(kManagedVolumeLabelPath,
+      kMaximumExistingVolumeLabelBytes, error, true);
+  if (!token || error || !token->exists()) { return std::nullopt; }
+  const auto bytes = token->bytes();
+  if (bytes.size() < 2 || xe::load_and_swap<uint16_t>(bytes.data()) != 0xFEFF) {
+    return std::nullopt;
+  }
+  std::u16string label;
+  const auto limit = std::min(bytes.size(), kMaximumVolumeLabelBytes);
+  for (size_t offset = 2; offset + 1 < limit; offset += 2) {
+    const auto code_unit = xe::load_and_swap<uint16_t>(bytes.data() + offset);
+    if (!code_unit) { break; }
+    label.push_back(static_cast<char16_t>(code_unit));
+  }
+  return label;
+}
 
 bool ParticipatesInContentDevices(const ContentSource& source) {
   return source.kind!=ContentSourceKind::kCache;
@@ -190,6 +219,8 @@ struct ContentSourceRegistry::State : public std::enable_shared_from_this<State>
     std::weak_ptr<filesystem::CacheStorageOwner> cache_owner;
     filesystem::CacheStorageOwner::Role cache_role=filesystem::CacheStorageOwner::Role::kLegacy;
     std::weak_ptr<vfs::Device> cache_device;
+    // Presentation only. Never change source registration/format identity.
+    std::optional<std::u16string> volume_label;
   };
   State(Access access_value, SpaceQuery value)
       : access(access_value), query(std::move(value)) {
@@ -472,6 +503,7 @@ struct ContentSourceRegistry::State : public std::enable_shared_from_this<State>
     result.volume = volume;
     filesystem::HostStorageSnapshot space;
     auto& capability = capabilities[source.id];
+    if (capability.volume_label) { result.source.name = *capability.volume_label; }
     if (capability.root) {
       space = capability.root->Observe();
       if (!space.available) {
@@ -1758,6 +1790,7 @@ bool ContentSourceRegistry::RegisterImpl(
       return false;
     }
   }
+  auto volume_label = volume ? ReadManagedVolumeLabel(*volume) : std::nullopt;
   const auto queries = state->SampleQueries({source});
   NativeContentStorageSnapshot snapshot;
   std::shared_ptr<filesystem::HostStorageRoot> retired;
@@ -1826,6 +1859,7 @@ bool ContentSourceRegistry::RegisterImpl(
         state->capabilities[source.id] = {std::move(view), generation, fixed,
                                           std::move(managed),
                                           std::move(authority), std::move(volume)};
+        state->capabilities[source.id].volume_label = std::move(volume_label);
       }
     }
     state->ObserveLocked(source, queries);
@@ -1989,6 +2023,7 @@ std::error_code ContentSourceRegistry::ManagedTransition::Publish(
   if (error) { return error; }
   auto view = volume->content()->GuestView(error);
   if (!view) { return error; }
+  auto volume_label = ReadManagedVolumeLabel(*volume);
   const auto queries = impl_->state->SampleQueries({impl_->source});
   NativeContentStorageSnapshot snapshot;
   {
@@ -2004,6 +2039,7 @@ std::error_code ContentSourceRegistry::ManagedTransition::Publish(
     }
     found->second = {std::move(view), impl_->next_generation, false,
                     volume->identity(), volume->content(), std::move(volume), false};
+    found->second.volume_label = std::move(volume_label);
     impl_->state->ObserveLocked(impl_->source, queries);
     impl_->state->ProjectLocked(); snapshot = impl_->state->snapshot;
     impl_->finished = true;
@@ -2093,6 +2129,103 @@ std::optional<ContentSourceState> ContentSourceRegistry::WritableSource(
     }
   }
   return std::nullopt;
+}
+
+std::optional<std::u16string> ContentSourceRegistry::CachedManagedVolumeLabel(
+    const std::shared_ptr<const filesystem::ConsoleStorageVolume>& volume) const {
+  std::lock_guard lock(state_->mutex);
+  const auto* row = state_->CachedVolumeLocked(volume);
+  if (!row || !row->volume) { return std::nullopt; }
+  return state_->capabilities.at(row->source.id).volume_label;
+}
+
+std::error_code ContentSourceRegistry::RenameManagedVolume(
+    const ContentSourceState& source, std::u16string_view name,
+    const std::shared_ptr<vfs::HostPathDevice>& mount) {
+  if (!source.volume || !source.volume->recovery() ||
+      !source.volume->public_root() || !CaptureStorageVolume(source) ||
+      (mount && (mount->storage_volume() != source.storage_volume ||
+                 mount->control_role() != vfs::HostPathDevice::ControlRole::kFolderVolume ||
+                 mount->namespace_retiring()))) {
+    return std::make_error_code(std::errc::no_such_device);
+  }
+  name = name.substr(0, kMaximumManagedVolumeLabel);
+  std::u16string label(name.substr(0, name.find(u'\0')));
+  std::u16string observed_label(label);
+  std::array<uint8_t, kMaximumVolumeLabelBytes> wire{};
+  xe::store_and_swap<uint16_t>(wire.data(), 0xFEFF);
+  for (size_t i = 0; i < name.size(); ++i) {
+    xe::store_and_swap<uint16_t>(wire.data() + 2 + i * 2, name[i]);
+  }
+  const std::span<const uint8_t> intended(wire.data(), 2 + name.size() * 2);
+  std::error_code error;
+  const auto& public_root = source.volume->public_root();
+  // The VFS mount owns an independent guest view of the same directory.
+  // Both the file transaction and the Entry publisher must use that view's
+  // exact snapshot tokens, including after a Format or a mount replacement.
+  const auto& root = mount ? mount->storage() : public_root;
+  if (!root || !root->directory_identity()->SameEntry(
+                   {}, *public_root->directory_identity(), {})) {
+    return std::make_error_code(std::errc::no_such_device);
+  }
+  auto current = root->CaptureSnapshot(kManagedVolumeLabelPath,
+      kMaximumExistingVolumeLabelBytes, error, true);
+  if (error) { return error; }
+  if (!current) { return std::make_error_code(std::errc::io_error); }
+  if (!current->exists() || !std::ranges::equal(current->bytes(), intended)) {
+    auto receipt = filesystem::SnapshotPublisher::Publish(
+        *source.volume->recovery(), current, intended);
+    if (receipt.error) { return receipt.error; }
+    if (!receipt.durable || !receipt.current) {
+      return std::make_error_code(std::errc::io_error);
+    }
+    current = std::move(receipt.current);
+  }
+
+  if (mount) {
+    // Host publication does not create an Entry in an already mounted VFS.
+    // Stage the entry before taking the filesystem guard. The final join
+    // reserves namespace capacity and verifies the exact committed snapshot.
+    auto prepared = mount->PrepareSnapshotCache(
+        {current}, error,
+        vfs::HostPathDevice::SnapshotCachePreparation::kDeferNamespace);
+    if (!prepared) { return error; }
+    using CacheRefusal = vfs::HostPathDevice::SnapshotCacheRefusal;
+    std::optional<std::chrono::steady_clock::time_point> namespace_deadline;
+    for (;;) {
+      auto checked = root->ValidateSnapshotBatch({current}, error);
+      if (!checked) { return error; }
+      CacheRefusal refusal;
+      auto commit = mount->TryCommitSnapshotCache(
+          prepared, std::move(checked), error, &refusal);
+      if (commit) {
+        commit->Apply();
+        break;
+      }
+      if (refusal != CacheRefusal::kNamespaceBusy) { return error; }
+      if (!namespace_deadline) {
+        namespace_deadline = std::chrono::steady_clock::now() +
+                             std::chrono::milliseconds(250);
+      }
+      // The failed join released the filesystem guard. Hand off to the
+      // namespace owner before revalidating the label already on disk.
+      {
+        auto namespace_turn = global_critical_region::AcquireDirect();
+      }
+      if (std::chrono::steady_clock::now() >= *namespace_deadline) {
+        return error;
+      }
+    }
+  }
+
+  std::lock_guard lock(state_->mutex);
+  const auto* row = state_->CachedVolumeLocked(source.storage_volume);
+  if (!row || row->volume != source.volume) {
+    return std::make_error_code(std::errc::no_such_device);
+  }
+  state_->capabilities.at(source.source.id).volume_label = std::move(label);
+  state_->observed.at(source.source.id).source.name = std::move(observed_label);
+  return {};
 }
 
 std::shared_ptr<const filesystem::ConsoleStorageVolume>

@@ -31,6 +31,7 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/kernel/xevent.h"
+#include "xenia/kernel/xnotifylistener.h"
 #include "xenia/cpu/thread_state.h"
 #include "xenia/base/threading.h"
 #include "xenia/kernel/testing/isolated_kernel_runtime_settings.h"
@@ -50,6 +51,7 @@
 #include "xenia/kernel/xam/profile_account_snapshot.h"
 #include "xenia/vfs/virtual_file_system.h"
 #include "xenia/vfs/devices/host_path_device.h"
+#include "xenia/vfs/devices/null_device.h"
 #include "xenia/vfs/file.h"
 #include "xenia/memory.h"
 
@@ -80,10 +82,14 @@ struct ProfileAbiRuntime {
   xe::kernel::test::IsolatedKernelRuntimeSettings settings;
   ProfileAbiRoot root;
   std::unique_ptr<Emulator> emulator;
-  ProfileAbiRuntime() {
+  explicit ProfileAbiRuntime(bool mount_memory_unit = false) {
     REQUIRE(KernelState::shared() == nullptr);
     REQUIRE(std::filesystem::create_directory(root.path / "content"));
     REQUIRE(std::filesystem::create_directory(root.path / "cache"));
+    if (mount_memory_unit) {
+      REQUIRE(std::filesystem::create_directories(root.path / "mu" / "Content"));
+      cvars::mount_memory_unit = true;
+    }
     emulator = std::make_unique<Emulator>(
         "", root.path, root.path / "content", root.path / "cache");
     REQUIRE(emulator->Setup(nullptr, nullptr, false, {}, {}, {}) ==
@@ -700,9 +706,106 @@ TEST_CASE("Registered ANSI append supports self and overlapping payloads",
 
 
 #if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+TEST_CASE("Managed format hands off the actual selected VFS mount graph",
+          "[kernel][managed_format][admission][mount_graph]") {
+  ProfileAbiRuntime runtime(true);
+  auto* kernel = runtime.emulator->kernel_state();
+  auto* manager = kernel->content_manager();
+  auto* fs = kernel->file_system();
+  REQUIRE(manager->MountManagedSourceDevices("hdd") == X_STATUS_SUCCESS);
+  REQUIRE(manager->MountManagedSourceDevices("memory-unit") == X_STATUS_SUCCESS);
+  REQUIRE(fs->RegisterSymbolicLink("MU:", "\\Device\\Mass0"));
+  auto initial = manager->sources().Source("hdd");
+  REQUIRE(initial);
+  const auto volume_path = initial->source.guest_volume_root;
+  const auto content_path = initial->source.guest_root;
+  const auto identity = initial->storage_volume;
+  const auto epoch = initial->managed_identity->content_epoch();
+  REQUIRE(identity);
+  // Keep only identity metadata, without a source-flock owner in this witness.
+  const auto format_proof = initial->managed_format_proof;
+  REQUIRE(format_proof);
+  initial.reset();
+  auto open_content = [&] {
+    vfs::File* raw = nullptr;
+    vfs::FileAction action;
+    const auto close = [](vfs::File* file) { file->Destroy(); };
+    REQUIRE(fs->OpenFile(nullptr, content_path, vfs::FileDisposition::kOpen,
+                         filesystem::FileAccess::kFileReadData, true, false,
+                         &raw, &action) == X_STATUS_SUCCESS);
+    return std::unique_ptr<vfs::File, decltype(close)>(raw, close);
+  };
+  // The snapshot's generation and epoch are sufficient from here.
+  const auto marker = runtime.root.path / "content" / "format-fixture.bin";
+  std::ofstream(marker) << "selected";
+  auto* usb = fs->AcquirePathDevice("MU:\\Content").get();
+  REQUIRE(usb);
+  REQUIRE(fs->RegisterSymbolicLink("HDD:", volume_path));
+  std::error_code error;
+  {
+    const auto open = open_content();
+    REQUIRE(open);
+    REQUIRE_FALSE(manager->BeginIdleManagedFormat(format_proof, error));
+    CHECK(error == std::errc::device_or_resource_busy);
+    CHECK(identity->available_cached());
+    REQUIRE(fs->AcquireDevice(content_path));
+  }
+
+  auto format = manager->BeginIdleManagedFormat(format_proof, error);
+  REQUIRE(format);
+  REQUIRE_FALSE(error);
+  CHECK_FALSE(identity->available_cached());
+  CHECK_FALSE(fs->AcquireDevice(volume_path));
+  CHECK_FALSE(fs->AcquireDevice(content_path));
+  CHECK(fs->AcquirePathDevice("MU:\\Content").get() == usb);
+
+  SECTION("Cancellation remounts the unchanged epoch") {
+    format->Cancel();
+    const auto receipt = format->Execute();
+    REQUIRE(receipt.error == std::errc::operation_canceled);
+    CHECK_FALSE(receipt.complete);
+    CHECK(std::filesystem::exists(marker));
+    REQUIRE(manager->sources().Source("hdd")->managed_identity->content_epoch() == epoch);
+  }
+  SECTION("A mount name conflict keeps the completed epoch available for retry") {
+    auto foreign = std::make_unique<vfs::NullDevice>(
+        volume_path, std::initializer_list<std::string>{});
+    const auto* foreign_identity = foreign.get();
+    REQUIRE(foreign->Initialize());
+    REQUIRE(fs->RegisterDevice(std::move(foreign)));
+    const auto receipt = format->Execute();
+    REQUIRE(receipt.error);
+    REQUIRE(receipt.epoch_durable);
+    CHECK_FALSE(std::filesystem::exists(marker));
+    REQUIRE(fs->AcquireDevice(volume_path).get() == foreign_identity);
+    REQUIRE(fs->UnregisterDevice(volume_path, foreign_identity));
+    const auto new_marker = runtime.root.path / "content" / "retry-preserves.bin";
+    std::ofstream(new_marker) << "new generation";
+    REQUIRE_FALSE(format->Resume());
+    CHECK(std::filesystem::exists(new_marker));
+    const auto completed = format->Execute();
+    REQUIRE_FALSE(completed.error);
+    REQUIRE(completed.complete);
+    CHECK(completed.content_epoch == epoch + 1);
+  }
+  const auto parent = fs->AcquireDevice(volume_path);
+  const auto child = fs->AcquirePathDevice("HDD:\\Content");
+  REQUIRE(parent);
+  REQUIRE(child);
+  REQUIRE(child->mount_parent() == parent);
+  CHECK(child->storage_volume() == parent->storage_volume());
+  CHECK(child->storage_volume() != identity);
+  CHECK(child->storage_volume()->available_cached());
+  CHECK(fs->AcquirePathDevice("MU:\\Content").get() == usb);
+  CHECK(manager->managed_sources_ready());
+  CHECK_FALSE(manager->CapturePendingManagedFormat("hdd", error));
+  const auto open = open_content();
+  CHECK(open->entry()->device() == child.get());
+}
+
 TEST_CASE("Managed format refuses actual owning-runtime profile mount before retirement",
           "[kernel][profile][managed_format][admission]") {
-  ProfileAbiRuntime runtime;
+  ProfileAbiRuntime runtime(true);
   auto* kernel = runtime.emulator->kernel_state();
   auto* manager = kernel->xam_state()->content_manager();
   auto* profiles = kernel->xam_state()->profile_manager();
@@ -776,11 +879,39 @@ TEST_CASE("Managed format refuses actual owning-runtime profile mount before ret
   const std::vector<uint8_t> marker_after{std::istreambuf_iterator<char>(final_marker), {}};
   REQUIRE(marker_after == marker_before);
   REQUIRE_FALSE(manager->CapturePendingManagedFormat("hdd", error));
+  std::promise<void> started;
+  auto entered = started.get_future();
+  std::future<bool> admitted;
+  {
+    auto namespace_owner = global_critical_region::AcquireDirect();
+    admitted = std::async(std::launch::async, [&] {
+      started.set_value();
+      return bool(profiles->TryReserveIdleForManagedFormat("memory-unit", error));
+    });
+    REQUIRE(entered.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    CHECK(admitted.wait_for(std::chrono::milliseconds(100)) ==
+          std::future_status::timeout);
+  }
+  REQUIRE(admitted.get());
+  REQUIRE_FALSE(error);
+  {
+    const auto other = manager->sources().Source("memory-unit");
+    REQUIRE(other);
+    REQUIRE(other->format_eligible);
+  }
+  auto format_other = manager->BeginIdleManagedFormat("memory-unit", error);
+  REQUIRE(format_other);
+  REQUIRE_FALSE(error);
+  format_other->Cancel();
+  CHECK(format_other->Execute().error == std::errc::operation_canceled);
+  REQUIRE(manager->sources().Source("hdd"));
+  CHECK(manager->sources().Source("hdd")->generation == source->generation);
+  CHECK_FALSE(lease->CheckAvailable());
   REQUIRE(profiles->DismountProfile(xuid));
   REQUIRE(lease->retiring());
   // Real dismount removes the active profile reservation. The idle guard now
   // succeeds without signout, model forgery, native Task or any disk reset.
-  auto idle = profiles->TryReserveIdleForManagedFormat(error);
+  auto idle = profiles->TryReserveIdleForManagedFormat("hdd", error);
   REQUIRE(idle);
   REQUIRE_FALSE(error);
 }
@@ -838,6 +969,137 @@ TEST_CASE("Registered device enumeration writes exact owned rows without a fake 
   REQUIRE(kernel->object_table()->RemoveHandle(handle) == X_STATUS_SUCCESS);
 }
 
+
+TEST_CASE("Stock storage rename publishes the selected native label and survives restart",
+          "[kernel][content][abi][managed_volume_label]") {
+  ProfileAbiRuntime runtime(true);
+  const std::u16string requested = u"Test \u03A9 0123456789 ABCDEFGHIJKLMN";
+  const auto expected = requested.substr(0, 26);
+  std::filesystem::path backing;
+  std::string guest_label;
+  uint32_t hdd_id = 0, usb_id = 0;
+  std::u16string usb_name;
+  {
+    auto* kernel = runtime.emulator->kernel_state();
+    auto* manager = kernel->content_manager();
+    REQUIRE(manager->MountManagedSourceDevices("hdd") == X_STATUS_SUCCESS);
+    REQUIRE(manager->MountManagedSourceDevices("memory-unit") == X_STATUS_SUCCESS);
+    const auto hdd = manager->sources().Source("hdd");
+    const auto usb = manager->sources().Source("memory-unit");
+    REQUIRE(hdd);
+    REQUIRE(usb);
+    hdd_id = hdd->source.device_id;
+    usb_id = usb->source.device_id;
+    usb_name = usb->source.name;
+    backing = hdd->volume->public_root()->path() / "name.txt";
+    guest_label = hdd->source.guest_volume_root + "\\name.txt";
+    REQUIRE_FALSE(std::filesystem::exists(backing));
+
+    auto& memory = *kernel->memory();
+    const uint32_t page = memory.SystemHeapAlloc(0x1000, 0x1000);
+    REQUIRE(page);
+    auto* bytes = memory.TranslateVirtual<uint8_t*>(page);
+    auto* resolver = runtime.emulator->export_resolver();
+    auto call = [&](uint16_t ordinal, std::array<uint32_t, 5> args) {
+      const auto* entry = resolver->GetExportByOrdinal("xam.xex", ordinal);
+      REQUIRE(entry);
+      REQUIRE(entry->function_data.trampoline);
+      PPCContext context{};
+      context.kernel_state = kernel;
+      context.processor = kernel->processor();
+      context.virtual_membase = memory.virtual_membase();
+      context.r[1] = page + 0xF00;
+      for (size_t i = 0; i < args.size(); ++i) { context.r[i + 3] = args[i]; }
+      entry->function_data.trampoline(&context);
+      return uint32_t(context.r[3]);
+    };
+    xe::store_and_swap<uint32_t>(bytes, hdd_id);
+    xe::store_and_swap<uint32_t>(bytes + 4, page + 0x100);
+    xe::store_and_swap<uint32_t>(bytes + 8, uint32_t(requested.size()));
+    for (size_t i = 0; i < requested.size(); ++i) {
+      xe::store_and_swap<uint16_t>(bytes + 0x100 + 2 * i, requested[i]);
+    }
+    auto rename = [&](uint32_t length, uint32_t overlap = 0) {
+      return call(0x1F7, {0xFE, 0x2000D, overlap, page, length});
+    };
+    CHECK(rename(8) == X_E_INVALIDARG);
+    CHECK(rename(12, page + 0x500) == X_E_NOT_SUPPORTED);
+    xe::store_and_swap<uint32_t>(bytes, UINT32_MAX);
+    CHECK(rename(12) == X_HRESULT_FROM_WIN32(X_ERROR_DEVICE_NOT_CONNECTED));
+    xe::store_and_swap<uint32_t>(bytes, hdd_id);
+    xe::store_and_swap<uint32_t>(bytes + 4, 0);
+    CHECK(rename(12) == X_E_INVALIDARG);
+    xe::store_and_swap<uint32_t>(bytes + 4, page + 0x100);
+    REQUIRE_FALSE(std::filesystem::exists(backing));
+    object_ref<XNotifyListener> listener(new XNotifyListener(kernel));
+    listener->Initialize(kXNotifySystem, false, 0);
+    uint32_t notification_data = UINT32_MAX;
+    CHECK_FALSE(listener->DequeueNotification(kXNotificationSystemStorageDevicesChanged,
+                                               &notification_data));
+    const auto* start = resolver->GetExportByOrdinal("xam.xex", 0x1F7);
+    REQUIRE(start);
+    REQUIRE(start->function_data.trampoline);
+    std::array<uint32_t, 2> results{};
+    object_ref<XHostThread> caller(new XHostThread(kernel, 128 * 1024, 0, [&] {
+      auto* context = XThread::GetCurrentThread()->thread_state()->context();
+      for (auto& result : results) {
+        context->r[3] = 0xFE;
+        context->r[4] = 0x2000D;
+        context->r[5] = 0;
+        context->r[6] = page;
+        context->r[7] = 12;
+        start->function_data.trampoline(context);
+        result = uint32_t(context->r[3]);
+      }
+      return 0;
+    }, kernel->GetSystemProcess()));
+    REQUIRE(caller->Create() == X_STATUS_SUCCESS);
+    REQUIRE(xe::threading::Wait(caller->thread(), false, std::chrono::seconds(10)) ==
+            xe::threading::WaitResult::kSuccess);
+    REQUIRE(results[0] == X_ERROR_SUCCESS);
+    CHECK(results[1] == X_ERROR_SUCCESS);  // Exact retry is idempotent.
+    CHECK(listener->DequeueNotification(kXNotificationSystemStorageDevicesChanged,
+                                         &notification_data));
+    CHECK(notification_data == 0);
+    kernel->UnregisterNotifyListener(listener.get());
+
+    for (const uint16_t ordinal : {0x25E, 0x639}) {
+      REQUIRE(call(ordinal, {hdd_id, page + 0x200, 0, 0, 0}) == X_ERROR_SUCCESS);
+      for (size_t i = 0; i < expected.size(); ++i) {
+        CHECK(xe::load_and_swap<uint16_t>(bytes + 0x218 + 2 * i) == expected[i]);
+      }
+      CHECK(xe::load_and_swap<uint16_t>(bytes + 0x218 + 2 * expected.size()) == 0);
+    }
+    CHECK(GetStorageDeviceInfo(kernel, hdd_id)->name == expected);
+    CHECK(GetStorageDeviceInfo(kernel, usb_id)->name == usb_name);
+    CHECK(manager->sources().Source("hdd")->storage_volume == hdd->storage_volume);
+
+    vfs::File* raw = nullptr;
+    vfs::FileAction action;
+    REQUIRE(kernel->file_system()->OpenFile(nullptr, guest_label,
+                vfs::FileDisposition::kOpen, filesystem::FileAccess::kFileReadData,
+                false, true, &raw, &action) == X_STATUS_SUCCESS);
+    const auto close = [](vfs::File* file) { file->Destroy(); };
+    const std::unique_ptr<vfs::File, decltype(close)> file(raw, close);
+    std::array<uint8_t, 54> wire{};
+    size_t read = 0;
+    REQUIRE(file->ReadSync(wire, 0, &read) == X_STATUS_SUCCESS);
+    REQUIRE(read == 54);
+    CHECK(xe::load_and_swap<uint16_t>(wire.data()) == 0xFEFF);
+    for (size_t i = 0; i < expected.size(); ++i) {
+      CHECK(xe::load_and_swap<uint16_t>(wire.data() + 2 + 2 * i) == expected[i]);
+    }
+    memory.SystemHeapFree(page);
+  }
+  REQUIRE(std::filesystem::file_size(backing) == 54);
+  runtime.emulator.reset();
+  runtime.emulator = std::make_unique<Emulator>(
+      "", runtime.root.path, runtime.root.path / "content", runtime.root.path / "cache");
+  REQUIRE(runtime.emulator->Setup(nullptr, nullptr, false, {}, {}, {}) == X_STATUS_SUCCESS);
+  auto* kernel = runtime.emulator->kernel_state();
+  CHECK(GetStorageDeviceInfo(kernel, hdd_id)->name == expected);
+  CHECK(GetStorageDeviceInfo(kernel, usb_id)->name == usb_name);
+}
 
 TEST_CASE("Registered639 localizes an actual managed source without changing its capability",
           "[kernel][content][abi][localized_receipt]") {
@@ -1868,7 +2130,7 @@ TEST_CASE("Profile read pins have independent normal references and exact retire
   REQUIRE(pm->MountProfile(p.xuid));
   REQUIRE(pm->DismountProfile(p.xuid));
   CHECK(fs->AcquireDevice(alias) == device);
-  auto idle = pm->TryReserveIdleForManagedFormat(error);
+  auto idle = pm->TryReserveIdleForManagedFormat("hdd", error);
   CHECK_FALSE(idle); CHECK(error == std::errc::device_or_resource_busy);
   // A genuine signed-out observation cannot mint the signed-in writer/model.
   auto writer = pm->CaptureGpdWriter(p.xuid, error);
@@ -1925,7 +2187,7 @@ TEST_CASE("Profile read pins have independent normal references and exact retire
   REQUIRE(pm->DismountProfile(p.xuid));
   CHECK_FALSE(fs->AcquireDevice(mixed_alias));
   CHECK(mixed_device->namespace_retiring());
-  idle = pm->TryReserveIdleForManagedFormat(error);
+  idle = pm->TryReserveIdleForManagedFormat("hdd", error);
   REQUIRE(idle); REQUIRE_FALSE(error);
   idle.reset();
   p.Unchanged();

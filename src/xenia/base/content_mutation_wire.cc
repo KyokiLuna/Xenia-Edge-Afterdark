@@ -80,12 +80,15 @@ bool PackageParts(const std::filesystem::path& path,
 }
 bool ValidKind(Kind kind) {
   return kind == Kind::kHeader || kind == Kind::kThumbnail ||
-      kind == Kind::kCreate;
+         kind == Kind::kCreate || kind == Kind::kCreatePacked;
 }
 std::filesystem::path TargetParts(Kind kind,
                                   const std::array<std::string, 4>& p) {
   if (kind == Kind::kThumbnail) {
     return std::filesystem::path(p[0]) / p[1] / p[2] / p[3] / "__thumbnail.png";
+  }
+  if (kind == Kind::kCreatePacked) {
+    return std::filesystem::path(p[0]) / p[1] / p[2] / (p[3] + ".data");
   }
   return std::filesystem::path(p[0]) / p[1] / "Headers" / p[2] /
       (p[3] + ".header");
@@ -101,9 +104,10 @@ bool PhysicalTarget(const Record& record) {
   std::array<std::string, 4> parts;
   std::string target, semantic;
   return ValidKind(record.kind) && PackageParts(record.package, parts) &&
-      PathText(record.target, target) &&
-      PathText(TargetParts(record.kind, parts), semantic) &&
-      FoldEqual(target, semantic);
+         PathText(record.target, target) &&
+         PathText(TargetParts(record.kind, parts), semantic) &&
+         (record.kind == Kind::kCreatePacked ? target == semantic
+                                             : FoldEqual(target, semantic));
 }
 bool ValidInitialRecord(const Record&);
 bool ValidRecord(const Record& r, uint64_t before_length,
@@ -111,14 +115,34 @@ bool ValidRecord(const Record& r, uint64_t before_length,
   std::array<std::string, 4> parts;
   if (!ValidKind(r.kind) || !PackageParts(r.package, parts) ||
       !PhysicalTarget(r) || !ValidNonce(r.nonce) || !r.identity.epoch ||
-      !r.identity.content_directory || !r.identity.device || r.identity.source.empty() ||
-      r.identity.source.size() > kMaximumSource ||
+      !r.identity.content_directory || !r.identity.device ||
+      r.identity.source.empty() || r.identity.source.size() > kMaximumSource ||
       r.identity.source.find('\0') != std::string::npos ||
       std::all_of(r.identity.uuid.begin(), r.identity.uuid.end(),
                   [](uint8_t v) { return !v; }) ||
       before_length > kMaximumMetadataBytes ||
-      intended_length > kMaximumMetadataBytes || !r.stage_file ||
-      (r.kind == Kind::kCreate) != bool(r.directory_stage)) {
+      intended_length > kMaximumMetadataBytes) {
+    return false;
+  }
+  if (r.kind == Kind::kCreatePacked) {
+    if (before_length || intended_length || r.before_exists || r.before_file ||
+        r.stage_file || r.recovery_file || !r.stage.empty() ||
+        !r.recovery.empty() || !r.directory_stage || !r.streamed ||
+        std::any_of(r.preparation_digest.begin(), r.preparation_digest.end(),
+                    [](uint8_t byte) { return byte != 0; }) ||
+        r.initial_tree.size() != 2) {
+      return false;
+    }
+    const auto& payload = r.initial_tree.back();
+    const auto& primary = payload.entry;
+    return !primary.directory && primary.relative == kPackedStageMember &&
+           primary.bytes != 0 &&
+           (r.stream_pending ||
+            std::any_of(payload.digest.begin(), payload.digest.end(),
+                        [](uint8_t byte) { return byte != 0; })) &&
+           ValidInitialRecord(r);
+  }
+  if (!r.stage_file || (r.kind == Kind::kCreate) != bool(r.directory_stage)) {
     return false;
   }
   std::string stage, expected_stage, recovery;
@@ -224,10 +248,13 @@ std::string InitialFold(std::string text) {
   return text;
 }
 bool ValidInitialRecord(const Record& r) {
-  if (r.kind != Kind::kCreate || r.before_exists || r.initial_tree.empty() ||
+  if ((r.kind != Kind::kCreate && r.kind != Kind::kCreatePacked) ||
+      r.before_exists || r.initial_tree.empty() ||
       r.initial_tree.size() > content_package_mutation_wire::kMaximumEntries ||
       !r.initial_tree.front().entry.directory ||
-      r.initial_tree.front().entry.file != r.directory_stage) { return false; }
+      r.initial_tree.front().entry.file != r.directory_stage) {
+    return false;
+  }
   std::set<uint64_t> ids;
   for (auto id : {r.identity.content_directory,r.before_file,r.stage_file,r.recovery_file}) {
     if (id) { ids.insert(id); }
@@ -317,7 +344,9 @@ bool Inspect(std::span<const uint8_t> wire, Parsed& parsed,
   if (error || !Equal(checksum,wire.last(size_t(kDigestBytes)))) { return fail(); }
   Reader in{wire.first(wire.size() - size_t(kDigestBytes))};
   const auto magic=in.Take(8); const auto version=in.Integer(4);
-  if (!Equal(magic, Bytes(kMagic)) || (version != kVersion && version != 3 && version != 4 && version != 5)) {
+  if (!Equal(magic, Bytes(kMagic)) ||
+      (version != kVersion && version != 3 && version != 4 && version != 5 &&
+       version != 6)) {
     return fail();
   }
 #if !(XE_PLATFORM_LINUX || XE_PLATFORM_MAC)
@@ -325,16 +354,22 @@ bool Inspect(std::span<const uint8_t> wire, Parsed& parsed,
 #endif
   auto& r = parsed.record;
   r.kind = Kind(uint32_t(in.Integer(4)));
-  if (in.Integer(8) != wire.size()) { return fail(); }
+  if ((version == 6) != (r.kind == Kind::kCreatePacked) ||
+      in.Integer(8) != wire.size()) {
+    return fail();
+  }
   const auto uuid = in.Take(16);
   std::copy(uuid.begin(), uuid.end(), r.identity.uuid.begin());
   r.identity.epoch = in.Integer(8);
   r.identity.content_directory = in.Integer(8);
   r.identity.device = uint32_t(in.Integer(4));
   const uint64_t flags = in.Integer(4);
-  if (flags > (version == 5 ? 7u : version == 4 ? 3u : 1u)) { return fail(); }
+  if (flags > (version == 5 ? 7u : version == 4 || version == 6 ? 3u : 1u)) {
+    return fail();
+  }
   r.before_exists = (flags & 1) != 0;
-  r.streamed = version == 4 || (version == 5 && (flags & 4)); r.stream_pending = (flags & 2) != 0;
+  r.streamed = version == 4 || version == 6 || (version == 5 && (flags & 4));
+  r.stream_pending = (flags & 2) != 0;
   r.before_file = in.Integer(8);
   r.stage_file = in.Integer(8);
   r.recovery_file = in.Integer(8);
@@ -597,7 +632,13 @@ std::vector<uint8_t> Encode(const Record& record, std::error_code& error) {
   std::vector<uint8_t> wire;
   wire.reserve(size_t(total));
   Raw(wire, Bytes(kMagic));
-  U32(wire, preparation ? 5 : record.streamed ? 4 : initial.empty() ? kVersion : 3); U32(wire, uint32_t(record.kind)); U64(wire, total);
+  U32(wire, record.kind == Kind::kCreatePacked ? 6
+            : preparation                      ? 5
+            : record.streamed                  ? 4
+            : initial.empty()                  ? kVersion
+                                               : 3);
+  U32(wire, uint32_t(record.kind));
+  U64(wire, total);
   Raw(wire, record.identity.uuid);
   U64(wire, record.identity.epoch); U64(wire, record.identity.content_directory);
   U32(wire, record.identity.device);

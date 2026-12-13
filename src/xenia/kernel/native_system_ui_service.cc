@@ -313,7 +313,7 @@ bool ValidPublicFunction(const GuestRuntimeCallExecutor& calls,
           ValidatedGuestRuntimePlan::CallerPolicy::kOriginalTitleOrSystem ||
       !contract->second.before.empty() || !contract->second.after.empty() ||
       module->GetProcAddressByOrdinal(uint16_t(profile.call)) !=
-          profile.address) {
+          profile.ExportAddress()) {
     return false;
   }
   for (const auto& phase : plan.plan.phases) {
@@ -350,6 +350,104 @@ bool ValidPublicFunction(const GuestRuntimeCallExecutor& calls,
     }
   }
   return true;
+}
+
+// The supplied 17559 Dashboard sends this packet from a single native
+// wrapper used across its storage operations. Its templates are immutable
+// title data. The sizing body uses its parsed field count for the guest
+// object array and can recurse through each descriptor's nested lists.
+std::vector<NativeServiceBackingRange> RequestWorkspaceRanges(
+    Memory& memory, XThread& thread, UserModule& caller, uint32_t packet) {
+  constexpr uint32_t kWrapper = 0x9224AD28;
+  constexpr uint32_t kWrapperReturn = 0x9224AD7C;
+  constexpr uint32_t kWrapperSize = 100;
+  constexpr std::array<uint8_t, 32> kWrapperHash{
+      0x2d, 0x8e, 0xbf, 0xf7, 0x32, 0xa4, 0xe9, 0x0b,
+      0xc6, 0x0f, 0x13, 0x39, 0x1e, 0xbb, 0x01, 0xb7,
+      0x91, 0xb6, 0x13, 0xdf, 0x31, 0xc8, 0xfa, 0x6c,
+      0x77, 0x22, 0x2c, 0xe9, 0x05, 0xf4, 0x14, 0x4f};
+  constexpr uint32_t kPacketBytes = 20;
+  // Separate the descriptor-dependent frame from the fixed parser frames
+  // and the host-to-guest call's ABI padding.
+  constexpr uint32_t kFixedStack =
+      0x1000 + 0xD0 + cpu::kGuestCallExecuteStackPadding;
+  const auto* context = thread.thread_state()->context();
+  const uint64_t sp = context->r[1];
+  if (caller.title_id() != 0xFFFE07D1 || context->lr != kWrapperReturn ||
+      (sp & 15) || sp > thread.stack_base() ||
+      sp < uint64_t(thread.stack_limit()) + kFixedStack ||
+      packet != sp + 0x50 || uint64_t(packet) + kPacketBytes > thread.stack_base()) {
+    return {};
+  }
+  std::array<uint8_t, kWrapperSize> code;
+  std::array<uint8_t, 32> hash;
+  if (!XSUCCEEDED(util::ReadGuestIoBuffer(memory, kWrapper, code))) {
+    return {};
+  }
+  mbedtls_sha256(code.data(), code.size(), hash.data(), 0);
+  if (hash != kWrapperHash) {
+    return {};
+  }
+  std::array<uint8_t, kPacketBytes> request;
+  if (!XSUCCEEDED(util::ReadGuestIoBuffer(memory, packet, request))) {
+    return {};
+  }
+  const uint32_t output = load_and_swap<uint32_t>(request.data() + 16);
+  if (!output || (output & 3)) {
+    return {};
+  }
+  std::vector<NativeServiceBackingRange> ranges{{packet, kPacketBytes, false},
+                                                {output, 4, true}};
+  uint64_t stack_bytes = kFixedStack;
+  {
+    auto lock = global_critical_region::AcquireDirect();
+    std::array<std::optional<std::string_view>, 2> descriptors;
+    for (size_t index = 0; index < 3; ++index) {
+      const uint32_t start = load_and_swap<uint32_t>(request.data() + 4 * index);
+      if (!start) {
+        if (index == 0) return {};  // The URI template is required.
+        continue;                 // Either descriptor can be absent.
+      }
+      uint64_t count = 0;
+      for (;;) {
+        const uint64_t address = uint64_t(start) + count;
+        if (address > UINT32_MAX) return {};
+        const uint32_t length = 0x1000 - (uint32_t(address) & 0xFFF);
+        xex2_section_type type;
+        if (!caller.xex_module()->GetPageSectionType(uint32_t(address), &type) ||
+            type != XEX_SECTION_READONLY_DATA ||
+            memory.QueryRangeAccess(uint32_t(address), length) !=
+                memory::PageAccess::kReadOnly) {
+          return {};
+        }
+        const auto* bytes = memory.TranslateVirtual<const uint8_t*>(uint32_t(address));
+        const auto* end = static_cast<const uint8_t*>(std::memchr(bytes, 0, length));
+        if (end) {
+          count += size_t(end - bytes);
+          if (count >= UINT32_MAX) return {};
+          ranges.push_back({start, uint32_t(count + 1), false});
+          if (index != 0) {
+            descriptors[index - 1] = std::string_view(
+                memory.TranslateVirtual<const char*>(start), size_t(count));
+          }
+          break;
+        }
+        count += length;
+      }
+    }
+    const auto variable_stack = NativeRequestWorkspaceVariableStackBytes(
+        descriptors[0], descriptors[1]);
+    if (!variable_stack) return {};
+    stack_bytes += *variable_stack;
+  }
+  if (stack_bytes > sp - thread.stack_limit()) return {};
+  const uint32_t stack = uint32_t(sp - stack_bytes);
+  if (util::GuestIoRangesOverlap(memory, output, 4, stack,
+                                 uint32_t(stack_bytes))) {
+    return {};
+  }
+  ranges.push_back({stack, uint32_t(stack_bytes), true});
+  return ranges;
 }
 // Independent fixed scalar storage. It retains no native owner, State,
 // Kernel, PM, code/domain or provider backing across a failed stop/CPU stop.
@@ -623,7 +721,7 @@ struct NativeSystemUiService::State {
     std::shared_ptr<NativeProfileIdentityOwner> profile_sync_owner;
     std::shared_ptr<const NativeSystemContent> content;
     std::shared_ptr<const NativeAvatarBackingLease> package_mode_output;
-    std::shared_ptr<const NativeServiceBackingLease> image_backing;
+    std::shared_ptr<const NativeServiceBackingLease> service_backing;
     Memory* image_scratch_memory = nullptr;
     uint32_t image_scratch = 0;
     NativeImportDomain::Operation domain_operation;
@@ -4326,10 +4424,13 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
   const bool png_decode = call == NativeSystemUiPublicCall::kPngDecode;
   const bool png_encode = call == NativeSystemUiPublicCall::kPngEncodeEx;
   const bool image_codec = png_decode || png_encode;
+  const bool request_workspace =
+      call == NativeSystemUiPublicCall::kSizeRequestWorkspace;
+  const bool buffered_service = image_codec || request_workspace;
   // These original calls can wait on native services. An inherited global
   // critical region would prevent work on another guest thread from joining.
   if ((call == NativeSystemUiPublicCall::kLaunchAvatarEditor || package_mode ||
-       image_codec || profile_sync) &&
+       buffered_service || profile_sync) &&
       global_critical_region::is_held_by_current_thread()) {
     return denied;
   }
@@ -4424,7 +4525,8 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
           thread->kernel_state() != kernel || state->IsStopping() ||
           state->retired || !state->status.boot_admitted ||
           !state->status.title_heap_ready || state->config.kernel != kernel ||
-          (!state->prepared && !package_mode && !profile_sync) ||
+          (!state->prepared && !package_mode && !profile_sync &&
+           !request_workspace) ||
           !state->allocation ||
           !state->allocation->IsAccepting() || state->backend_stop.stopped() ||
           state->public_uncertain || state->public_calls >= 64 ||
@@ -4505,6 +4607,16 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
                 invocation->content->BorrowPackageModeOutput(
                     uint32_t(arguments[0]));
           }
+        } else if (request_workspace) {
+          if (invocation->caller_code) {
+            auto& memory = *kernel->memory();
+            const auto ranges = RequestWorkspaceRanges(
+                memory, *thread, *caller, uint32_t(arguments[1]));
+            if (!ranges.empty()) {
+              invocation->service_backing =
+                  memory.BorrowNativeServiceBacking(ranges);
+            }
+          }
         } else if (image_codec) {
           if (invocation->caller_code) {
             auto& memory = *kernel->memory();
@@ -4513,7 +4625,7 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
                   {uint32_t(arguments[0]), uint32_t(arguments[1]), false},
                   {uint32_t(arguments[2]), uint32_t(arguments[3]), true},
               }};
-              invocation->image_backing = memory.BorrowNativeServiceBacking(buffers);
+              invocation->service_backing = memory.BorrowNativeServiceBacking(buffers);
             } else {
               const uint32_t input = uint32_t(arguments[0]);
               const uint32_t output = uint32_t(arguments[4]);
@@ -4533,16 +4645,16 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
                       {output, encode_capacity, true},
                       {count, 4, true},
                   }};
-                  invocation->image_backing = memory.BorrowNativeServiceBacking(buffers);
-                  if (invocation->image_backing &&
+                  invocation->service_backing = memory.BorrowNativeServiceBacking(buffers);
+                  if (invocation->service_backing &&
                       (util::GuestIoRangesOverlap(memory, output, encode_capacity, input, input_bytes) ||
                        util::GuestIoRangesOverlap(memory, output, encode_capacity, count, 4) ||
                        util::GuestIoRangesOverlap(memory, input, input_bytes, count, 4))) {
-                    invocation->image_backing.reset();
+                    invocation->service_backing.reset();
                   }
                 }
               }
-              if (invocation->image_backing) {
+              if (invocation->service_backing) {
                 // The native worker reads capacity after Title yields. Lend a
                 // private word so that read cannot enlarge the admitted buffer.
                 invocation->image_scratch_memory = &memory;
@@ -4554,7 +4666,7 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
                   encode_arguments[5] = invocation->image_scratch;
                   native_arguments = encode_arguments;
                 } else {
-                  invocation->image_backing.reset();
+                  invocation->service_backing.reset();
                 }
               }
             }
@@ -4573,7 +4685,7 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
       if (accepting && invocation->caller_code &&
           (invocation->transport_operation || invocation->package_mode_output ||
            (title_matches && invocation->profile_sync_owner) ||
-           (invocation->image_backing && invocation->image_backing->current())) &&
+           (invocation->service_backing && invocation->service_backing->current())) &&
           ValidPublicFunction(*invocation->calls, *profile) &&
           (call != NativeSystemUiPublicCall::kLaunchAvatarEditor ||
            ValidEditorLoaderSource(*invocation->calls))) {
@@ -4591,10 +4703,10 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
         // Snapshot host ownership at ENTRY, before actual input PPC. Its CPU
         // lease also keeps a modal that closes concurrently from switching the
         // route before this call's native cached transition is filtered.
-        if (!package_mode && !image_codec && !profile_sync) {
+        if (!package_mode && !buffered_service && !profile_sync) {
           invocation->host_input = invocation->prepared->CurrentHostUi();
         }
-        if (!image_codec && !profile_sync) {
+        if (!buffered_service && !profile_sync) {
           const auto* host_input = kernel->emulator()->input_system();
           invocation->host_input_blocked =
               title_caller && host_input && host_input->IsUIInputBlocked();
@@ -4693,8 +4805,8 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
               : invocation->calls->ExecuteDeferredPublicRegistersOnOriginalCaller(
                     *thread, call, native_arguments);
           healthy = native.succeeded;
-          if (image_codec &&
-              (!invocation->image_backing->current() ||
+          if (buffered_service &&
+              (!invocation->service_backing->current() ||
                uint32_t(native.return_value) ==
                    X_HRESULT_FROM_WIN32(X_ERROR_IO_PENDING))) {
             healthy = false;
@@ -4743,7 +4855,7 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
               }else healthy=false; // Exact returned bits preserved; ownership HOLD.
             }else ingress->Finish(!healthy || !uint32_t(native.return_value));
           }
-          result = native.succeeded && (!image_codec || healthy)
+          result = native.succeeded && (!buffered_service || healthy)
                        ? Result{Disposition::kReturned,
                                     uint32_t(native.return_value)}
                            : Result{Disposition::kExecutionFailed,

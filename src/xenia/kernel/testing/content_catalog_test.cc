@@ -14,9 +14,15 @@
 #include "xenia/base/math.h"
 #include <thread>
 #include "xenia/emulator.h"
+#include "xenia/cpu/export_resolver.h"
+#include "xenia/cpu/ppc/ppc_context.h"
+#include "xenia/cpu/thread_state.h"
 #include "xenia/kernel/kernel_state.h"
+#include "xenia/kernel/xthread.h"
+#include "xenia/memory.h"
 #include "xenia/kernel/xenumerator.h"
 #include "xenia/kernel/testing/isolated_kernel_runtime_settings.h"
+#include "xenia/kernel/native_content_transfer_storage.h"
 #include "xenia/vfs/file.h"
 
 #include <algorithm>
@@ -34,6 +40,7 @@
 #include "third_party/catch/include/catch.hpp"
 #include "xenia/kernel/native_content_storage_source.h"
 #include "xenia/kernel/native_managed_format_frontdoor.h"
+#include "xenia/kernel/util/xex2_info.h"
 #include "xenia/base/byte_order.h"
 #include "xenia/vfs/devices/host_path_device.h"
 #include "xenia/vfs/devices/xcontent_container_device.h"
@@ -2668,6 +2675,225 @@ TEST_CASE("Retained catalog rows release source flocks and reject a new registry
   ReadRestartPayload(runtime, "ReloadRow", payload);
 }
 
+TEST_CASE("Managed copy honors the captured catalog row and selected device",
+          "[kernel][content][catalog][managed_copy]") {
+  ContentRestartRuntime runtime;
+  const auto usb_root = runtime.scratch.root / "transfer-usb";
+  REQUIRE(std::filesystem::create_directory(usb_root));
+  const ContentSource usb_definition{
+      "transfer-usb", 3, DeviceType::USBMASS, ContentSourceKind::kManaged,
+      usb_root, "\\TransferUsbContent", u"Transfer USB", false, 0,
+      "\\TransferUsb", {}, runtime.scratch.root};
+  REQUIRE(runtime.content().RegisterManagedSource(usb_definition));
+  auto selected = runtime.content().sources().Source("transfer-usb");
+  REQUIRE(selected);
+
+  const auto save = runtime.Save("transfer-record");
+  REQUIRE(runtime.content().CreateContent("Original", 1, save) == X_ERROR_SUCCESS);
+  const std::array<uint8_t, 4> payload{0xB3, 0, 0x17, 0x90};
+  WriteRestartPayload(runtime, "Original", payload);
+  REQUIRE(runtime.content().CloseContent("Original") == X_ERROR_SUCCESS);
+  ContentCatalogLocation row;
+  REQUIRE(runtime.content().CaptureContentLocation(1, save, row) == X_ERROR_SUCCESS);
+  REQUIRE(row.directory);
+  auto original = runtime.content().sources().Source("hdd");
+  REQUIRE(original);
+  ContentCatalogLocation exact;
+  REQUIRE(runtime.content().CaptureRegisteredContentLocation(
+      *original, row.descriptor, exact) == X_ERROR_SUCCESS);
+  CHECK(exact.package_path == row.package_path);
+  CHECK(exact.source_generation == row.source_generation);
+  CHECK(runtime.content().CaptureRegisteredContentLocation(
+      *selected, row.descriptor, exact) == X_ERROR_INVALID_PARAMETER);
+  original.reset();
+  const auto relative = row.package_path.lexically_relative(
+      runtime.scratch.root / "content");
+  const auto destination = usb_root / relative;
+
+  SECTION("A successful copy and a duplicate preserve both packages") {
+    std::atomic<uint64_t> progress{0};
+    REQUIRE(runtime.content().CopyManagedContent(row, *selected, nullptr,
+                                                  &progress) == X_ERROR_SUCCESS);
+    CHECK(progress.load() == payload.size());
+    CHECK(runtime.content().CopyManagedContent(row, *selected) ==
+          X_ERROR_ALREADY_EXISTS);
+    auto usb_save = save;
+    usb_save.device_id = 3;
+    const auto copy = runtime.content().ListContent(
+        3, 1, 0x12345678, XContentType::kSavedGame);
+    REQUIRE(copy.size() == 1);
+    CHECK(copy.front().file_name() == save.file_name());
+    CHECK(copy.front().device_id == 3);
+    CHECK(runtime.content().IsContentLocationCurrent(row));
+    selected.reset();
+    runtime.emulator->Shutdown();
+    runtime.Setup();
+    REQUIRE(runtime.content().RegisterManagedSource(usb_definition));
+
+    uint32_t license = 0;
+    REQUIRE(runtime.content().OpenContent("AfterCopy", 1, usb_save,
+                                           license) == X_ERROR_SUCCESS);
+    ReadRestartPayload(runtime, "AfterCopy", payload);
+    REQUIRE(runtime.content().OpenContent("AfterOrigin", 1, save,
+                                           license) == X_ERROR_SUCCESS);
+    ReadRestartPayload(runtime, "AfterOrigin", payload);
+  }
+  SECTION("Retired selection cannot copy to the old device") {
+    selected->storage->Retire();
+    CHECK(runtime.content().CopyManagedContent(row, *selected) ==
+          X_ERROR_DEVICE_NOT_CONNECTED);
+    CHECK_FALSE(std::filesystem::exists(destination));
+    auto stale_row = row.descriptor;
+    stale_row.device_id = selected->source.device_id;
+    CHECK(runtime.content().CaptureRegisteredContentLocation(
+        *selected, stale_row, exact) == X_ERROR_DEVICE_NOT_CONNECTED);
+  }
+  SECTION("Move publishes USB before retiring the exact managed HDD save") {
+    std::atomic<uint64_t> progress{0};
+    REQUIRE(runtime.content().MoveManagedContent(row, *selected, nullptr,
+                                                  &progress) == X_ERROR_SUCCESS);
+    CHECK(progress.load() == payload.size());
+    CHECK_FALSE(std::filesystem::exists(row.package_path));
+    REQUIRE(std::filesystem::is_directory(destination));
+    selected.reset();
+    runtime.emulator->Shutdown();
+    runtime.Setup();
+    REQUIRE(runtime.content().RegisterManagedSource(usb_definition));
+    auto usb_save = save;
+    usb_save.device_id = 3;
+    uint32_t license = 0;
+    REQUIRE(runtime.content().OpenContent("Moved", 1, usb_save, license) ==
+            X_ERROR_SUCCESS);
+    ReadRestartPayload(runtime, "Moved", payload);
+    CHECK_FALSE(runtime.content().ContentExists(1, save));
+  }
+  SECTION("Cancellation cannot allocate a destination") {
+    const std::atomic<bool> canceled{true};
+    CHECK(runtime.content().CopyManagedContent(row, *selected, &canceled) ==
+          X_ERROR_CANCELLED);
+    CHECK_FALSE(std::filesystem::exists(destination));
+  }
+  SECTION("A retained guest writer conflicts and releases cleanly") {
+    uint32_t license = 0;
+    REQUIRE(runtime.content().OpenContent("Writer", 1, save,
+                                           license) == X_ERROR_SUCCESS);
+    RestartFile opened;
+    vfs::FileAction action{};
+    REQUIRE(runtime.emulator->file_system()->OpenFile(
+        nullptr, "Writer:\\marker.bin", vfs::FileDisposition::kOpen,
+        vfs::FileAccess::kGenericWrite, false, true, &opened.file,
+        &action) == X_STATUS_SUCCESS);
+    REQUIRE(opened.file);
+    CHECK(runtime.content().CopyManagedContent(row, *selected) ==
+          X_ERROR_SHARING_VIOLATION);
+    CHECK_FALSE(std::filesystem::exists(destination));
+    opened.Reset();
+    REQUIRE(runtime.content().CloseContent("Writer") == X_ERROR_SUCCESS);
+    REQUIRE(runtime.content().CopyManagedContent(row, *selected) == X_ERROR_SUCCESS);
+  }
+  SECTION("A normal device number cannot substitute for native processing") {
+    xam::XCONTENT_DATA_INTERNAL stock{};
+    static_cast<XCONTENT_DATA&>(stock) = row.descriptor;
+    stock.xuid = row.descriptor.xuid;
+    stock.title_id = row.descriptor.title_id;
+    NativeContentTransferRequest request{};
+    request.kind = NativeContentTransferKind::kCopy;
+    request.destination_device = selected->source.device_id;
+    std::memcpy(request.source_row.data(), &stock, sizeof(stock));
+    const auto driver =
+        NativeContentStorageDriver::Lookup(runtime.emulator->kernel_state());
+    REQUIRE_FALSE(driver);
+    X_RESULT result = X_ERROR_SUCCESS;
+    CHECK_FALSE(NativeContentTransferStorage::Capture(
+        driver, runtime.content(), request, 0x40, result));
+    CHECK(result == X_ERROR_DEVICE_NOT_CONNECTED);
+    CHECK_FALSE(std::filesystem::exists(destination));
+  }
+}
+
+TEST_CASE("Managed Copy preserves a supplied packed STFS package across restart",
+          "[.][kernel][content][catalog][managed_copy_supplied]") {
+  const auto* path = std::getenv("XENIA_TEST_MANAGED_STFS_PACKAGE");
+  REQUIRE(path);
+  const auto input = xe::to_path(path);
+  REQUIRE(input.is_absolute());
+  REQUIRE(std::filesystem::is_regular_file(input));
+  const auto header = vfs::XContentContainerDevice::ReadContainerHeader(input);
+  REQUIRE(header);
+  REQUIRE(header->content_header.is_magic_valid());
+  const auto& metadata = header->content_metadata;
+  REQUIRE(metadata.volume_type == vfs::XContentVolumeType::kStfs);
+
+  ContentRestartRuntime runtime;
+  const auto usb_root = runtime.scratch.root / "transfer-usb";
+  REQUIRE(std::filesystem::create_directory(usb_root));
+  const ContentSource usb_definition{
+      "transfer-usb", 3, DeviceType::USBMASS, ContentSourceKind::kManaged,
+      usb_root, "\\TransferUsbContent", u"Transfer USB", false, 0,
+      "\\TransferUsb", {}, runtime.scratch.root};
+  XCONTENT_AGGREGATE_DATA descriptor{};
+  descriptor.device_id = 1;
+  descriptor.xuid = metadata.profile_id.get();
+  descriptor.title_id = metadata.execution_info.title_id.get();
+  descriptor.content_type = XContentType(metadata.content_type.get());
+  descriptor.set_file_name(xe::path_to_utf8(input.filename()));
+  const auto relative = xe::to_path(fmt::format(
+      "{:016X}/{:08X}/{:08X}/{}", descriptor.xuid.get(),
+      descriptor.title_id.get(), uint32_t(descriptor.content_type.get()),
+      descriptor.file_name()));
+  const auto original_path = runtime.scratch.root / "content" / relative;
+  REQUIRE(std::filesystem::create_directories(original_path.parent_path()));
+  REQUIRE(std::filesystem::copy_file(input, original_path));
+  REQUIRE(runtime.content().RegisterManagedSource(usb_definition));
+  {
+    const auto hdd = runtime.content().sources().Source("hdd");
+    const auto usb = runtime.content().sources().Source("transfer-usb");
+    REQUIRE(hdd);
+    REQUIRE(usb);
+    ContentCatalogLocation location;
+    REQUIRE(runtime.content().CaptureRegisteredContentLocation(
+                *hdd, descriptor, location) == X_ERROR_SUCCESS);
+    REQUIRE(location.package_path == original_path);
+    REQUIRE_FALSE(location.directory);
+    std::atomic<uint64_t> progress{0};
+    REQUIRE(runtime.content().CopyManagedContent(location, *usb, nullptr,
+                                                 &progress) == X_ERROR_SUCCESS);
+    CHECK(progress == std::filesystem::file_size(input));
+    CHECK(runtime.content().IsContentLocationCurrent(location));
+  }
+
+  runtime.emulator->Shutdown();
+  runtime.Setup();
+  REQUIRE(runtime.content().RegisterManagedSource(usb_definition));
+  const auto usb = runtime.content().sources().Source("transfer-usb");
+  REQUIRE(usb);
+  descriptor.device_id = usb->source.device_id;
+  ContentCatalogLocation copied;
+  REQUIRE(runtime.content().CaptureRegisteredContentLocation(
+              *usb, descriptor, copied) == X_ERROR_SUCCESS);
+  REQUIRE(copied.package_path == usb_root / relative);
+  REQUIRE_FALSE(copied.directory);
+  const auto bytes = std::filesystem::file_size(input);
+  REQUIRE(std::filesystem::file_size(original_path) == bytes);
+  REQUIRE(std::filesystem::file_size(copied.package_path) == bytes);
+  std::ifstream supplied(input, std::ios::binary);
+  std::ifstream original(original_path, std::ios::binary);
+  std::ifstream destination(copied.package_path, std::ios::binary);
+  REQUIRE(supplied.good());
+  REQUIRE(original.good());
+  REQUIRE(destination.good());
+  std::vector<char> expected(1 << 20), from(1 << 20), to(1 << 20);
+  for (uintmax_t offset = 0; offset < bytes;) {
+    const auto count = size_t(std::min<uintmax_t>(expected.size(), bytes - offset));
+    REQUIRE(supplied.read(expected.data(), count));
+    REQUIRE(original.read(from.data(), count));
+    REQUIRE(destination.read(to.data(), count));
+    REQUIRE(std::equal(expected.begin(), expected.begin() + count, from.begin()));
+    REQUIRE(std::equal(expected.begin(), expected.begin() + count, to.begin()));
+    offset += count;
+  }
+}
+
 TEST_CASE("Host catalog rows retain exact devices and overlays without changing guest device zero",
           "[kernel][content][catalog][storage][devices]") {
   ContentRestartRuntime runtime;
@@ -2722,6 +2948,14 @@ TEST_CASE("Host catalog rows retain exact devices and overlays without changing 
   REQUIRE(runtime.content().IsContentLocationCurrent(hdd_row));
   REQUIRE(runtime.content().IsContentLocationCurrent(usb_row));
   REQUIRE(runtime.content().IsContentLocationCurrent(system_row));
+  const auto physical_hdd = runtime.content().sources().Source("hdd");
+  REQUIRE(physical_hdd);
+  ContentCatalogLocation exact;
+  CHECK(runtime.content().CaptureRegisteredContentLocation(
+      *physical_hdd, system_row.descriptor, exact) == X_ERROR_FILE_NOT_FOUND);
+  REQUIRE(runtime.content().CaptureRegisteredContentLocation(
+      *physical_hdd, hdd_row.descriptor, exact) == X_ERROR_SUCCESS);
+  CHECK(exact.package_path == hdd_row.package_path);
   // The overlay remains a reference; it was never copied into managed Content.
   REQUIRE_FALSE(std::filesystem::exists(runtime.scratch.root / "content" / relative / "system-only"));
 }
@@ -2733,7 +2967,8 @@ namespace {
 std::filesystem::path WriteHostImportPackage(ContentRestartRuntime& runtime,
     std::string_view leaf, std::span<const uint8_t> payload,
     XContentType type = XContentType::kMarketplaceContent, uint32_t version = 0,
-    bool malformed_name = false, bool nonzero_alignment = false) {
+    bool malformed_name = false, bool nonzero_alignment = false,
+    std::string_view member = "payload.bin") {
   constexpr size_t block = 0x1000;
   auto header = std::make_unique<vfs::XContentContainerHeader>();
   header->content_header.magic = vfs::XContentPackageType::kPirs;
@@ -2763,7 +2998,7 @@ std::filesystem::path WriteHostImportPackage(ContentRestartRuntime& runtime,
     hash.entries[i].set_level0_next_block(0xFFFFFF);
   }
   auto& entry = directory.entries[0];
-  constexpr std::string_view member = "payload.bin";
+  REQUIRE(member.size() <= sizeof(entry.name));
   std::memcpy(entry.name, member.data(), member.size());
   entry.flags.name_length = uint8_t(member.size());
   entry.flags.contiguous = true;
@@ -2789,6 +3024,27 @@ std::filesystem::path WriteHostImportPackage(ContentRestartRuntime& runtime,
   output.close();
   return path;
 }
+
+auto HostImportCacheDelta(uint32_t source_version, uint32_t target_version) {
+  using Header = xex2_header;
+  using Delta = xex2_opt_delta_patch_descriptor;
+  std::array<uint8_t, sizeof(Header) + sizeof(Delta)> bytes{};
+  Header header{};
+  header.magic = 0x58455832;
+  header.module_flags = XEX_MODULE_PATCH_DELTA;
+  header.header_size = uint32_t(bytes.size());
+  header.header_count = 1;
+  header.headers[0].key = XEX_HEADER_DELTA_PATCH_DESCRIPTOR;
+  header.headers[0].offset = sizeof(Header);
+  Delta delta{};
+  delta.size = sizeof(Delta);
+  delta.source_version_value = source_version;
+  delta.target_version_value = target_version;
+  std::memcpy(bytes.data(), &header, sizeof(header));
+  std::memcpy(bytes.data() + sizeof(header), &delta, sizeof(delta));
+  return bytes;
+}
+
 XCONTENT_AGGREGATE_DATA HostImportDescriptor(std::string_view leaf,
                                             uint32_t device = 1) {
   XCONTENT_AGGREGATE_DATA data{};
@@ -2976,30 +3232,80 @@ TEST_CASE("Host import validates original header destination and commits retaine
 TEST_CASE("Installed cache-named title update is private until mounted",
           "[kernel][content][host_import][title_update][restart]") {
   ContentRestartRuntime runtime;
+  runtime.emulator->MountStandardDrives();
   constexpr std::string_view name = "TU_0938LJO_0000008000000.0000000000182";
-  const std::array<uint8_t, 5> payload{1, 0, 0x80, 0xFF, 7};
+  constexpr std::string_view member_name = "default.xexp";
+  const auto payload = HostImportCacheDelta(2, 0x502);
   const auto input = WriteHostImportPackage(runtime, name, payload,
-                                            XContentType::kInstaller, 2);
+                                            XContentType::kInstaller, 2,
+                                            false, false, member_name);
+  const auto original = filesystem::ReadAllBytes(input);
+  const auto normal = WriteHostImportPackage(runtime, "tu00000002_00000000", payload,
+      XContentType::kInstaller, 2, false, false, member_name);
   std::error_code error;
   auto operation = runtime.emulator->TryBeginHostContentImport(error);
   REQUIRE(operation);
   Emulator::ContentInstallEntry entry(input);
   REQUIRE(operation->Prepare(input, entry) == X_STATUS_SUCCESS);
+  const auto installed = entry.data_installation_path_;
+  CHECK(installed.parent_path().filename() == "Cache");
+  CHECK(entry.header_installation_path_.empty());
   REQUIRE(operation->Install(entry) == X_STATUS_SUCCESS);
+  REQUIRE(filesystem::ReadAllBytes(installed) == original);
+  REQUIRE(runtime.content().ListCachedTitleUpdates(1).size() == 1);
+  Emulator::ContentInstallEntry duplicate(input);
+  REQUIRE(XFAILED(operation->Prepare(input, duplicate)));
+  Emulator::ContentInstallEntry ordinary(normal);
+  REQUIRE(operation->Prepare(normal, ordinary) == X_STATUS_SUCCESS);
+  REQUIRE(operation->Install(ordinary) == X_STATUS_SUCCESS);
   operation.reset();
   runtime.emulator->Shutdown();
   runtime.Setup();
+  runtime.emulator->MountStandardDrives();
 
   auto& content = runtime.content();
   auto* file_system = runtime.emulator->kernel_state()->file_system();
   const auto list =
       content.ListContent(1, 0, 0x12345678, XContentType::kInstaller);
   REQUIRE(list.size() == 1);
-  REQUIRE(list.front().file_name() == name);
-  auto update = content.PrepareTitleUpdate(list.front(), uint32_t(-1));
+  REQUIRE(list.front().file_name() == "tu00000002_00000000");
+  const auto cached = content.ListCachedTitleUpdates(1);
+  REQUIRE(cached.size() == 1);
+  REQUIRE(std::string_view(cached.front()).ends_with(name));
+
+  constexpr uint32_t title = 0x12345678;
+  constexpr uint64_t key = uint64_t{2} << 32;
+  constexpr uint32_t owner = 0x1000, other = 0x2000, descriptor = 0x3000;
+  const auto details = content.ListCachedTitleUpdateDetails(title);
+  REQUIRE(details.size() == 1);
+  CHECK(details.front().descriptor.file_name() == name);
+  CHECK(details.front().guest_path == cached.front());
+  CHECK(details.front().size == original.size());
+  CHECK(details.front().revision == 0x502);
+  CHECK(content.ListCachedTitleUpdateDetails(title + 1).empty());
+
+  ContentManager::CachedTitleUpdate selection{};
+  CHECK(content.OpenCachedTitleUpdate(owner, descriptor, title, key + 1,
+                                    selection) == X_ERROR_FILE_NOT_FOUND);
+  REQUIRE(content.OpenCachedTitleUpdate(owner, descriptor, title, key,
+                                       selection) == X_ERROR_SUCCESS);
+  CHECK(selection.guest_path == cached.front());
+  CHECK(selection.revision == 0x502);
+  CHECK(selection.size == original.size());
+  CHECK(content.OpenCachedTitleUpdate(owner, descriptor, title, key,
+                                    selection) == X_ERROR_ALREADY_EXISTS);
+  CHECK(content.CloseCachedTitleUpdate(other, descriptor, true) ==
+        X_ERROR_INVALID_HANDLE);
+  CHECK_FALSE(content.ResetCachedTitleUpdates(false));
+  CHECK(filesystem::ReadAllBytes(installed) == original);
+  REQUIRE(content.CloseCachedTitleUpdate(owner, descriptor, false) ==
+          X_ERROR_SUCCESS);
+  CHECK(filesystem::ReadAllBytes(installed) == original);
+
+  auto update = content.PrepareCachedTitleUpdate(cached.front(), uint32_t(-1));
   REQUIRE(update);
-  REQUIRE(update->ResolveMember("payload.bin"));
-  REQUIRE(update->ResolveMember("payload.bin")->size() == payload.size());
+  REQUIRE(update->ResolveMember(member_name));
+  REQUIRE(update->ResolveMember(member_name)->size() == payload.size());
   REQUIRE_FALSE(file_system->IsSymbolicLinkRegistered("UPDATE:"));
 
   std::shared_ptr<vfs::Device> mounted;
@@ -3008,7 +3314,7 @@ TEST_CASE("Installed cache-named title update is private until mounted",
           X_ERROR_SUCCESS);
   REQUIRE(mounted);
   REQUIRE(mount_root.empty());
-  const auto* member = file_system->ResolvePath("UPDATE:\\payload.bin");
+  const auto* member = file_system->ResolvePath("UPDATE:\\default.xexp");
   REQUIRE(member);
   REQUIRE(member->device() == mounted.get());
 
@@ -3019,10 +3325,118 @@ TEST_CASE("Installed cache-named title update is private until mounted",
   REQUIRE(content.MountTitleUpdate(std::move(competing_update), competing_mount,
                                    mount_root) == X_ERROR_ALREADY_EXISTS);
   REQUIRE_FALSE(competing_mount);
-  REQUIRE(file_system->ResolvePath("UPDATE:\\payload.bin") == member);
+  REQUIRE(file_system->ResolvePath("UPDATE:\\default.xexp") == member);
+  REQUIRE(content.OpenCachedTitleUpdate(owner, descriptor, title, key,
+                                       selection) == X_ERROR_SUCCESS);
+  CHECK(content.CloseCachedTitleUpdate(owner, descriptor, true) !=
+        X_ERROR_SUCCESS);
+  CHECK(filesystem::ReadAllBytes(installed) == original);
   REQUIRE(content.CloseContent("UPDATE", mounted.get()) == X_ERROR_SUCCESS);
   REQUIRE_FALSE(file_system->IsSymbolicLinkRegistered("UPDATE:"));
-  REQUIRE(std::filesystem::exists(input));
+  mounted.reset();
+  REQUIRE(filesystem::ReadAllBytes(input) == original);
+  REQUIRE(filesystem::ReadAllBytes(installed) == original);
+
+  SECTION("Explicit invalidation removes only its record") {
+    REQUIRE(content.OpenCachedTitleUpdate(owner, descriptor, title, key,
+                                         selection) == X_ERROR_SUCCESS);
+    REQUIRE(content.CloseCachedTitleUpdate(owner, descriptor, true) ==
+            X_ERROR_SUCCESS);
+  }
+  SECTION("Typed reset removes only validated title updates") {
+    REQUIRE(content.ResetCachedTitleUpdates(false));
+  }
+  SECTION("The XAM exports transfer the 17559 descriptor and close its record") {
+    auto* state = runtime.emulator->kernel_state();
+    auto* resolver = runtime.emulator->export_resolver();
+    auto* open = resolver->GetExportByOrdinal("xam.xex", 0x2B4);
+    auto* close = resolver->GetExportByOrdinal("xam.xex", 0x2B5);
+    REQUIRE(open);
+    REQUIRE(open->function_data.trampoline);
+    REQUIRE(close);
+    REQUIRE(close->function_data.trampoline);
+    auto* memory = state->memory();
+    const auto address = memory->SystemHeapAlloc(0x1000, 0x1000);
+    REQUIRE(address);
+    auto* wire = memory->TranslateVirtual(address);
+    std::memset(wire, 0xA5, 0x248);
+    xe::store_and_swap<uint32_t>(wire, 0x1000);
+    xe::store_and_swap<uint32_t>(wire + 4, 0x0B);
+    xe::store_and_swap<uint32_t>(wire + 8, title);
+    xe::store_and_swap<uint64_t>(wire + 0x10, key);
+    uint32_t open_result = UINT32_MAX;
+    auto thread = object_ref<XHostThread>(new XHostThread(state, 128 * 1024, 0, [&] {
+      auto* context = XThread::GetCurrentThread()->thread_state()->context();
+      context->r[3] = address;
+      open->function_data.trampoline(context);
+      open_result = uint32_t(context->r[3]);
+      if (open_result == X_ERROR_SUCCESS) {
+        context->r[3] = address;
+        context->r[4] = 1;
+        close->function_data.trampoline(context);
+      }
+      return 0;
+    }, state->GetSystemProcess()));
+    REQUIRE(thread->Create() == X_STATUS_SUCCESS);
+    if (xe::threading::Wait(thread->thread(), false, std::chrono::seconds(10)) !=
+        xe::threading::WaitResult::kSuccess) {
+      std::terminate();
+    }
+    CHECK(open_result == X_ERROR_SUCCESS);
+    CHECK(xe::load_and_swap<uint32_t>(wire) == 0x1000);
+    CHECK(xe::load_and_swap<uint64_t>(wire + 0x18) == 0x502);
+    CHECK(xe::load_and_swap<uint32_t>(wire + 0x20) == original.size());
+    CHECK(xe::load_and_swap<uint32_t>(wire + 0x24) == UINT32_MAX);
+    const auto path = std::string_view(reinterpret_cast<const char*>(wire + 0x28), 0x10C);
+    CHECK(path.substr(0, path.find('\0')) == cached.front());
+    CHECK(wire[0x134] == 0xA5);
+    memory->SystemHeapFree(address);
+  }
+  SECTION("An unclosed descriptor retires at shutdown without invalidation") {
+    REQUIRE(content.OpenCachedTitleUpdate(owner, descriptor, title, key,
+                                         selection) == X_ERROR_SUCCESS);
+    runtime.emulator->Shutdown();
+    runtime.Setup();
+    runtime.emulator->MountStandardDrives();
+    CHECK(runtime.content().CloseCachedTitleUpdate(owner, descriptor, true) ==
+          X_ERROR_INVALID_HANDLE);
+    CHECK(runtime.content().ListCachedTitleUpdates(1) == cached);
+    CHECK(filesystem::ReadAllBytes(installed) == original);
+    return;
+  }
+  CHECK_FALSE(std::filesystem::exists(installed));
+  CHECK_FALSE(file_system->ResolvePath(cached.front()));
+  CHECK(content.ListCachedTitleUpdateDetails(title).empty());
+  CHECK(content.ContentExists(0, list.front()));
+  CHECK(filesystem::ReadAllBytes(input) == original);
+}
+
+TEST_CASE("Legacy cache import binds the revision to the opened XEX delta",
+          "[kernel][content][host_import][title_update][legacy_cache]") {
+  ContentRestartRuntime runtime;
+  constexpr std::string_view name = "TU_0938LJO_0000008000000.0000000000182";
+  std::error_code error;
+  auto operation = runtime.emulator->TryBeginHostContentImport(error);
+  REQUIRE(operation);
+  auto payload = HostImportCacheDelta(2, 0x502);
+  SECTION("A different target cannot explain the cache revision") {
+    payload = HostImportCacheDelta(2, 0x602);
+  }
+  SECTION("A different base cannot explain the cache key") {
+    payload = HostImportCacheDelta(3, 0x502);
+  }
+  SECTION("A delta descriptor outside its header grants no admission") {
+    payload[offsetof(xex2_header, headers) + offsetof(xex2_opt_header, offset)] =
+        0x80;
+  }
+  const auto input = WriteHostImportPackage(runtime, name, payload,
+      XContentType::kInstaller, 2, false, false, "default.xexp");
+  const auto original = filesystem::ReadAllBytes(input);
+  Emulator::ContentInstallEntry entry(input);
+  CHECK(XFAILED(operation->Prepare(input, entry)));
+  CHECK(runtime.content().ListContent(1, 0, 0x12345678,
+                                     XContentType::kInstaller).empty());
+  CHECK(filesystem::ReadAllBytes(input) == original);
 }
 
 TEST_CASE("Normal installer rejects a contradictory cache title update name",

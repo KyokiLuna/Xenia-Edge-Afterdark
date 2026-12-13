@@ -180,10 +180,13 @@ class HostPathDevice : public Device {
   std::shared_ptr<CanonicalNamespace> canonical_namespace_;
   bool canonical_mount_=false;
   void ApplySnapshotCache(SnapshotCacheCommit&) noexcept;
-  // Called after the Content owner's durable create and under its package
-  // claim. Prepare only that path, then join it to the current mount in place.
-  X_STATUS PublishCreatedPackage(const std::filesystem::path& relative,
-      const std::shared_ptr<ManagedFileService>& raw_policy);
+  // Publish a committed managed path without replacing the mount or any
+  // existing entries. The packed leaf has no signed-folder projection.
+  X_STATUS PublishCreatedPath(const std::filesystem::path& relative,
+      const std::shared_ptr<ManagedFileService>& raw_policy,
+      bool packed_leaf = false);
+  X_STATUS RemoveRetainedFile(const std::filesystem::path&,
+      const std::shared_ptr<const filesystem::HostStorageFileLease>&);
   std::unique_ptr<HostPathEntry> PopulateChild(HostPathEntry& parent,
       const filesystem::FileInfo& info, bool& descend);
   void PopulateEntry(HostPathEntry* parent_entry);

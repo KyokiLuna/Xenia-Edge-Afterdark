@@ -1242,7 +1242,7 @@ X_STATUS Emulator::SetupInternal(
     XELOGE("Console settings unavailable: {} ({}). Existing bytes preserved.",
            console_data_owner_->error().message(),
            console_data_owner_->error().value());
-#if XE_PLATFORM_LINUX
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
     // A corrupt store with proven protection can report errors through XConfig.
     // An unprotected or unknown directory is a prerequisite failure; never
     // proceed into guest mounts that could expose the preserved console data.
@@ -1278,7 +1278,7 @@ X_STATUS Emulator::SetupInternal(
     XELOGE("Snapshot recovery unavailable: {} ({}). Existing bytes preserved.",
            snapshot_recovery_owner_->error().message(),
            snapshot_recovery_owner_->error().value());
-#if XE_PLATFORM_LINUX
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
     if (!snapshot_recovery_owner_->root()) {
       return X_STATUS_UNSUCCESSFUL;
     }

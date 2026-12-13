@@ -116,6 +116,8 @@ const TextureCache::LoadShaderInfo
         {2, 2},   // kCTX1
         {4, 3},   // kDepthUnorm
         {4, 3},   // kDepthFloat
+        {4, 3},   // kFixed32Unsigned
+        {4, 3},   // kFixed32Signed
 };
 
 TextureCache::TextureCache(const RegisterFile& register_file,
@@ -906,7 +908,8 @@ uint32_t TextureCache::GetIntegerScaleBits(
                        fetch.aniso_filter == xenos::AnisoFilter::kDisabled;
   uint32_t scale_bits = point_sampled ? UINT32_C(1) << 26 : 0;
 
-  if (!format_info.fixed) {
+  // The fixed32 upload already stores the guest's requested numeric values.
+  if (!format_info.fixed || fetch.format == xenos::TextureFormat::k_32) {
     return scale_bits;
   }
 
@@ -1276,6 +1279,14 @@ void TextureCache::BindingInfoFromFetchConstant(
   }
 
   xenos::TextureFormat format = GetBaseFormat(fetch.format);
+  const uint8_t swizzled_signs =
+      swizzled_signs_out || format == xenos::TextureFormat::k_32
+          ? texture_util::SwizzleSigns(fetch)
+          : kSwizzledSignsUnsigned;
+  if (format == xenos::TextureFormat::k_32 && (swizzled_signs & 0xAA)) {
+    // The fixed32 loader handles ordinary unsigned and signed components.
+    return;
+  }
 
   key_out.base_page = base_page;
   key_out.mip_page = mip_page;
@@ -1289,11 +1300,13 @@ void TextureCache::BindingInfoFromFetchConstant(
   key_out.packed_mips = fetch.packed_mips;
   key_out.format = format;
   key_out.endianness = fetch.endianness;
+  key_out.fixed32_integer = format == xenos::TextureFormat::k_32 &&
+                            fetch.num_format != 0;
 
   key_out.is_valid = 1;
 
   if (swizzled_signs_out != nullptr) {
-    *swizzled_signs_out = texture_util::SwizzleSigns(fetch);
+    *swizzled_signs_out = swizzled_signs;
   }
 }
 

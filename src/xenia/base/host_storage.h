@@ -21,6 +21,7 @@
 #include "xenia/base/filesystem.h"
 #include "xenia/base/retained_file_metadata.h"
 #include "xenia/base/mapped_memory.h"
+namespace xe::kernel { class ConsoleDataOwner; }
 namespace xe::kernel::xam { class FreshProfileConEpoch; }
 namespace xe::vfs { class HostPathEntry; }
 namespace xe::filesystem {
@@ -237,6 +238,8 @@ class HostStorageSpace : public std::enable_shared_from_this<HostStorageSpace> {
   ~HostStorageSpace();
 
  private:
+  friend class HostStorageRoot;
+  bool MutationOwnedByCurrentThread() const noexcept;
   struct State;
   explicit HostStorageSpace(std::unique_ptr<State>);
   std::unique_ptr<State> state_;
@@ -397,8 +400,22 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
   // this owned handle trims, flushes and closes. Old clusters remain reusable.
   std::unique_ptr<FileHandle> ReserveOverwrite(const std::filesystem::path&,
                                                std::error_code&) const;
+  // On filesystems that support it, stage bytes on this volume without a
+  // directory entry. Loss of the writer closes the inode without recovery I/O.
+  std::unique_ptr<FileHandle> OpenUnlinkedStage(
+      const std::filesystem::path& leaf, std::error_code&) const;
+  // Publish at the exact same leaf, honoring the guest's case-insensitive
+  // namespace. A successful link consumes the writer. The caller flushes the
+  // parent directory and reports any failure after publication separately.
+  std::error_code PublishUnlinkedStage(const std::filesystem::path& leaf,
+                                      std::unique_ptr<FileHandle>&) const;
   std::error_code Create(const std::filesystem::path&, bool directory) const;
   std::error_code Remove(const std::filesystem::path&, bool recursive) const;
+  // Remove a regular file only while its exact admitted leaf is still held.
+  // Other readers and writers retain the ordinary removal conflict rules.
+  std::error_code RemoveRetainedFile(
+      const std::filesystem::path&,
+      const std::shared_ptr<const HostStorageFileLease>&) const;
   // Reset one existing package leaf to an empty directory under the same
   // admission and lease guard. An existing directory keeps its identity and
   // the optional exact flat child name; a regular file becomes a directory.
@@ -524,6 +541,7 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
   friend class ProfileIntentOwner;
   friend class SnapshotRecoveryOwner;
   friend class SnapshotPublisher;
+  friend class xe::kernel::ConsoleDataOwner;
   friend class ContentMutationOwner;
   friend class xe::vfs::HostPathEntry;
   // Bound only to a read-only regular member opened by the signed VFS view.
@@ -560,6 +578,7 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
   friend class HostStorageManagedMetadata;
   friend class ManagedDeviceIdentity;
   friend class ManagedVolumeAuthority;
+  friend class ManagedVolumeAuthorityTestAccess;
   friend class ManagedStorageContext;
   friend class ManagedStorageBootstrap;
   friend class HostStorageBootstrapDirectory;
@@ -574,6 +593,9 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
       std::vector<std::shared_ptr<const HostStorageSnapshotToken>> projected,
       std::error_code&);
   friend class HostStorageContentLayout;
+  std::error_code RemoveInternal(
+      const std::filesystem::path&, bool recursive,
+      const std::shared_ptr<const HostStorageFileLease>& permitted) const;
   // Exact CM/profile scope only: metadata/FD observation through the SAME
   // existing member permits. Returned layout is rebound to this ordinary CM
   // source and retains NO publication namespace permits or payload rights.
@@ -746,6 +768,14 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
       const HostStorageSnapshotToken&) const;
   std::unique_ptr<HostStorageContentTree> CaptureContentTree(
       const std::filesystem::path&, std::error_code&) const;
+  // Read through the exclusive namespace for this exact retained tree.
+  // The whole-tree check brackets staging. Each regular file opens against
+  // its original descriptor and metadata without a second namespace scan
+  // or an independent copy of the payload. Neither API gives delete rights.
+  std::error_code CheckTransferSource(const HostStorageContentTree&) const;
+  std::unique_ptr<FileHandle> OpenTransferSourceFile(
+      const HostStorageContentTree&, size_t member, std::error_code&) const;
+  std::error_code CheckTransferSourceAdmission(const HostStorageContentTree&) const;
   // Private content-owner phases. Records are admitted by the actual managed
   // owner/journal, never by guest paths or caller-filled wire structures.
   std::error_code QuarantineContentPackage(
@@ -775,9 +805,16 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
       bool allow_retained_snapshot_readers = false) const;
   std::shared_ptr<HostStorageRoot> ReserveContentIo(
       const std::filesystem::path&, std::error_code&) const;
+  // Read-only, parent-aware confirmation for an already held raw source.
+  // This never opens the raw primary or claims a second source.
+  std::error_code CheckReservedRawPackage(const std::filesystem::path& package,
+                                          const FileHandleInfo& expected) const;
   void ReleaseContentNamespace() const;
   std::vector<ContentPackageInitialEntry> CaptureInitialContentTree(
       const std::filesystem::path&, std::error_code&) const;
+  std::vector<ContentPackageInitialEntry> CaptureInitialContentTree(
+      const std::filesystem::path&, std::error_code&,
+      std::vector<ContentPackageChangeTime>* change_times) const;
   // Only an authenticated stream-start record from ContentMutationOwner may
   // authorize this cleanup. Unknown/replaced members are preserved/refused.
   std::error_code DiscardStreamContentDirectory(
@@ -788,12 +825,23 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
   HostStorageDurableObservation ObserveInitialContentDirectory(
       const std::filesystem::path&, uint64_t,
       std::span<const ContentPackageInitialEntry>) const;
+  HostStorageDurableObservation ObserveInitialContentDirectory(
+      const std::filesystem::path&, uint64_t,
+      std::span<const ContentPackageInitialEntry>,
+      std::vector<ContentPackageChangeTime>* change_times) const;
   std::error_code PublishInitialContentDirectory(
       const HostStorageRoot&, uint64_t, const std::filesystem::path&, bool&,
       std::span<const ContentPackageInitialEntry>) const;
   std::error_code PublishContentDirectoryImpl(
       const HostStorageRoot&, uint64_t, const std::filesystem::path&, bool&,
       std::span<const ContentPackageInitialEntry>) const;
+  // For a packed create, publish the original regular stage child or reobserve
+  // an already published exact file. The companion permit remains absent.
+  HostStorageDurableObservation CommitPackedContent(
+      const HostStorageRoot& companion, const HostStorageRoot& staged,
+      const std::filesystem::path& package,
+      std::span<const ContentPackageInitialEntry> initial, bool allow_publish,
+      bool& published) const;
   HostStorageDurableObservation ObserveContentDirectory(
       const std::filesystem::path&, uint64_t directory,
       bool require_empty = true) const;
@@ -812,6 +860,15 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
       std::span<const uint8_t>, std::string_view temporary_nonce,
       unsigned stop_boundary = 0) const;
   std::error_code CheckContentPreparationPeer(const HostStorageRoot&) const;
+  static bool IsCacheImportStage(std::string_view leaf);
+  std::error_code MarkCacheImportStage(const FileHandle&,
+                                      std::span<const uint8_t>) const;
+  std::error_code RecoverCacheImportStage(const std::filesystem::path&,
+      uint64_t file, std::span<const uint8_t> marker) const;
+  std::error_code RenameTo(const HostStorageRoot& destination,
+      const std::filesystem::path& from, const std::filesystem::path& to,
+      bool replace_existing, std::shared_ptr<const HostStorageFileLease>,
+      bool* mutation_entered, RenameDestinationPolicy) const;
   // Exact no-follow observations and preservation-only CAS rename. These
   // private methods never unlink, edit payloads or grant publication authority.
   std::optional<FileHandleInfo> ObservePreparationArtifact(
@@ -839,7 +896,7 @@ class HostStorageRoot : public std::enable_shared_from_this<HostStorageRoot> {
       bool* created = nullptr,
       HostStorageFailureObservation* diagnostic = nullptr,
       HostStoragePreparationWait* preparation = nullptr,
-      bool retained_snapshot_reader = false) const;
+      bool retained_snapshot_reader = false, bool unlinked_stage = false) const;
   std::error_code Validate() const;
   void RetainHandle() const;
   void ReleaseHandle() const;

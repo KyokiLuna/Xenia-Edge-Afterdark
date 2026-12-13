@@ -7,12 +7,17 @@
  ******************************************************************************
  */
 #include "xenia/kernel/native_system_ui_public_calls.h"
+#include <algorithm>
 #include "xenia/kernel/guest_runtime_plan.h"
 #include <string>
 #include <vector>
 namespace xe::kernel {
 namespace {
 constexpr NativeSystemUiPublicCallProfile profiles[] = {
+    {NativeSystemUiPublicCall::kSizeRequestWorkspace,
+     "native-xlive-request-workspace-size", 0x818E1828, 764,
+     "2b09351fdd613deddcaedabd8ce69357556d570ddc459c32a99ac42e83b1c776", 2, 0,
+     NativeSystemPublicFamily::kRequestWorkspace, kOwnedSystemRuntime},
     {NativeSystemUiPublicCall::kManagedFormatStart,
      "native-managed-format-start-original", 0x816A2CF0, 656,
      "e00dfeaa77f3f52c68a5f89f5bea3f6a259c38f2fb3e15ae02f922803f75339a", 6, 0,
@@ -234,6 +239,10 @@ constexpr NativeSystemUiPublicCallProfile profiles[] = {
          kSystemContentIndexAndOpen | kNativeTitleHandoff},
 };
 }  // namespace
+uint32_t NativeSystemUiPublicCallProfile::ExportAddress() const {
+  return call == NativeSystemUiPublicCall::kSizeRequestWorkspace ? 0x816A2F88
+                                                                 : address;
+}
 std::span<const NativeSystemUiPublicCallProfile>
 NativeSystemUiPublicProfiles() {
   return profiles;
@@ -243,7 +252,8 @@ bool NativeSystemPublicFamilyRouteEnabled(NativeSystemPublicFamily family) {
          family == NativeSystemPublicFamily::kPackageManager ||
          family == NativeSystemPublicFamily::kProfileCreation ||
          family == NativeSystemPublicFamily::kProfileSync ||
-         family == NativeSystemPublicFamily::kImageCodec;
+         family == NativeSystemPublicFamily::kImageCodec ||
+         family == NativeSystemPublicFamily::kRequestWorkspace;
 }
 const NativeSystemUiPublicCallProfile* NativeSystemUiPublicProfile(
     NativeSystemUiPublicCall call) {
@@ -254,6 +264,54 @@ const NativeSystemUiPublicCallProfile* NativeSystemUiPublicProfile(
   }
   return nullptr;
 }
+
+std::optional<uint64_t> NativeRequestWorkspaceVariableStackBytes(
+    std::optional<std::string_view> request,
+    std::optional<std::string_view> response) {
+  uint64_t max_objects = 0;
+  uint64_t max_depth = 0;
+  for (const auto& descriptor : {request, response}) {
+    if (!descriptor) {
+      continue;
+    }
+    if (descriptor->size() > UINT32_MAX) {
+      return std::nullopt;
+    }
+    uint64_t objects = 1;  // Native 81A62250 adds the root to the field count.
+    uint64_t braces = 0;
+    uint64_t depth = 0;
+    for (const char ch : *descriptor) {
+      switch (ch) {
+        case '{':
+          ++braces;
+          break;
+        case '}':
+          if (!braces) return std::nullopt;
+          --braces;
+          // Each field consumes a closing brace. Descendants count only
+          // within the parent's following bracketed span.
+          ++objects;
+          break;
+        case '[':
+          max_depth = std::max(max_depth, ++depth);
+          break;
+        case ']':
+          if (!depth) return std::nullopt;
+          --depth;
+          break;
+      }
+    }
+    if (braces || depth || (!descriptor->empty() && objects == 1)) {
+      return std::nullopt;
+    }
+    max_objects = std::max(max_objects, objects);
+  }
+  // 818E1828 keeps the larger descriptor's object area in its frame while
+  // either descriptor is parsed. 81A630D0 adds a 0x2E0 frame per nested list.
+  const uint64_t object_bytes = (max_objects * 0x5C + 15) & ~uint64_t{15};
+  return object_bytes + max_depth * 0x2E0;
+}
+
 NativeSigninCreationDecision DecideNativeSigninCreation(
     const NativeSigninCreationFacts& f,bool normal_return,bool exact_withdrawal,
     uint32_t value) noexcept {
@@ -338,6 +396,12 @@ bool NativeSystemUiPublicArgumentsValid(NativeSystemUiPublicCall call,
            arguments[1] - 1 <= UINT32_MAX - arguments[0] &&
            arguments[3] - 1 <= UINT32_MAX - arguments[2] &&
            !arguments[4] && !arguments[5] && !arguments[6];
+  }
+  if (call == NativeSystemUiPublicCall::kSizeRequestWorkspace) {
+    // The stock message handler's object register is unused. Its second
+    // register is the address of the original five-DWORD request.
+    return !arguments[0] && arguments[1] && !(arguments[1] & 3) &&
+           arguments[1] <= UINT32_MAX - 19;
   }
   if (call == NativeSystemUiPublicCall::kPngEncodeEx) {
     const auto bytes = NativePngEncodeInputBytes(uint32_t(arguments[1]),

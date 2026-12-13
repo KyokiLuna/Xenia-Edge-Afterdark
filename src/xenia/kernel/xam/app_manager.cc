@@ -558,6 +558,11 @@ X_HRESULT AppManager::DispatchMessageAsync(uint32_t app_id, uint32_t message,
   if (!overlapped_ptr) {
     return app->DispatchMessageSync(message, buffer_ptr, buffer_length);
   }
+  if (app_id == 0xFE && message == apps::XamApp::kSetStorageDeviceName) {
+    // The native device-name caller submits synchronously. The generic
+    // deferred copy below cannot own this request's nested name buffer.
+    return X_E_NOT_SUPPORTED;
+  }
 
   if (app_id == 0xFB && message == 0xB0008) {
     X_HRESULT captured_status;

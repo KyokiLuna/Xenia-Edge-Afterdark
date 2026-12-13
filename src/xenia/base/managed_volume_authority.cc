@@ -2635,6 +2635,7 @@ bool ManagedVolumeAuthority::profile_writable() const {
          !identity_->retiring() && !intents_->error() && !recovery_->error();
 }
 bool ManagedVolumeAuthority::format_eligible() const {
-  return profile_writable() && mutations_->idle() && content_->format_eligible();
+  return profile_writable() && mutations_->idle() &&
+         !mutations_->has_pending_move() && content_->format_eligible();
 }
 }  // namespace xe::filesystem

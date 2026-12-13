@@ -30,12 +30,9 @@ uint32_t xeXamNotifyCreateListener(uint64_t mask, uint32_t is_system,
 
   auto listener =
       object_ref<XNotifyListener>(new XNotifyListener(kernel_state()));
+  if (listener->handles().empty()) return 0;
   listener->Initialize(mask, is_system, max_version);
-
-  // Handle ref is incremented, so return that.
-  uint32_t handle = listener->handle();
-
-  return handle;
+  return listener->handle();
 }
 
 dword_result_t XamNotifyCreateListener_entry(qword_t mask,

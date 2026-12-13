@@ -15,7 +15,15 @@ namespace xe::filesystem::content_mutation_wire {
 inline constexpr uint64_t kMaximumMetadataBytes = 128ull << 20;
 inline constexpr uint64_t kMaximumRecordBytes =
     2 * kMaximumMetadataBytes + 65536;
-enum class Kind : uint32_t { kHeader = 1, kThumbnail = 2, kCreate = 3 };
+enum class Kind : uint32_t {
+  kHeader = 1,
+  kThumbnail = 2,
+  kCreate = 3,
+  kCreatePacked = 4,
+};
+// V6 regular primary stream. The private payload child becomes the real
+// package at commit, while the exact target companion coordinate stays absent.
+inline constexpr std::string_view kPackedStageMember = "payload";
 // Persisted directory/file IDs are stable source-local IDs. Volatile st_dev,
 // mount IDs and live registry generations must never become restart identity.
 struct Identity {
@@ -31,7 +39,8 @@ struct Record {
   std::string nonce;  // Exactly32 lowercase hexadecimal characters.
   // Exactly physical XUID16/TITLE8/TYPE8/FATX package leaf, never an alias.
   std::filesystem::path package;
-  // Exact retained physical spelling of the header/thumbnail. It must be
+  // Packed create records the absent .data sibling. Otherwise this is the
+  // exact retained physical spelling of the header/thumbnail. It must be
   // ASCII-fold equivalent to the derived semantic slot, never an arbitrary
   // alternate path. Existing Headers/thumbnail case is significant on host FS.
   std::filesystem::path target;

@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -21,6 +22,7 @@
 
 #include "xenia/base/byte_order.h"
 #include "xenia/base/host_storage.h"
+#include "xenia/base/managed_volume_authority.h"
 #include "xenia/base/math.h"
 #include "xenia/vfs/devices/host_path_device.h"
 #include "xenia/vfs/devices/null_device.h"
@@ -29,6 +31,7 @@
 #include "xenia/vfs/entry.h"
 #include "xenia/vfs/file.h"
 #include "xenia/vfs/gdfx_util.h"
+#include "xenia/vfs/stfs_transfer_source.h"
 #include "xenia/vfs/virtual_file_system.h"
 #include "xenia/vfs/xbe_metadata.h"
 #include "xenia/vfs/xbox_original_data.h"
@@ -740,6 +743,200 @@ static StfsTestPackage MakeStfsPackage() {
         package.data.size() - kStfsBlockSize);
   return package;
 }
+
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+TEST_CASE("Raw managed STFS transfer reads the original reserved primary",
+          "[stfs][managed_stfs_transfer]") {
+  struct Scratch {
+    std::filesystem::path path =
+        std::filesystem::temp_directory_path() /
+        ("xenia-vfs-stfs-transfer-" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()));
+    ~Scratch() {
+      std::error_code error;
+      std::filesystem::remove_all(path, error);
+    }
+  } scratch;
+  REQUIRE(std::filesystem::create_directory(scratch.path));
+  std::error_code error;
+  auto root = filesystem::HostStorageRoot::Open(scratch.path, false, error, 0);
+  REQUIRE(root);
+  REQUIRE_FALSE(error);
+  filesystem::ManagedVolumeAuthority::Options options;
+  options.content = root;
+  options.state_parent_override = root;
+  options.source_id = "stfs-transfer";
+  options.device_id = 1;
+  auto volume = filesystem::ManagedVolumeAuthority::Open(std::move(options));
+  REQUIRE(volume);
+  REQUIRE_FALSE(volume->error());
+  auto owner = volume->mutations();
+  auto selected = volume->content()->GuestView(error);
+  REQUIRE(selected);
+  REQUIRE_FALSE(error);
+
+  const std::filesystem::path package =
+      "0000000000000000/12345678/00000002/transfer";
+  const auto primary = scratch.path / package;
+  auto companion = primary;
+  companion += ".data";
+  REQUIRE(std::filesystem::create_directories(primary.parent_path()));
+  auto fixture = MakeStfsPackage();
+  auto header = std::make_unique<XContentContainerHeader>();
+  std::memcpy(header.get(), fixture.bytes.data(), sizeof(*header));
+  header->content_metadata.content_type = XContentType::kMarketplaceContent;
+  header->content_metadata.execution_info.title_id = 0x12345678;
+
+  // Admission failure sections only change validation inputs. The retained
+  // source and all successful reads exercise the real managed owner and FD.
+  std::error_code expected_error;
+  SECTION("Valid one-file STFS") {}
+  SECTION("Header names a different physical title") {
+    header->content_metadata.execution_info.title_id = 0x12345679;
+    expected_error = std::make_error_code(std::errc::bad_message);
+  }
+  SECTION("Volume claims companion files") {
+    header->content_metadata.data_file_count = 1;
+    expected_error = std::make_error_code(std::errc::operation_not_supported);
+  }
+  SECTION("SVOD requires a different source authority") {
+    header->content_metadata.volume_type = XContentVolumeType::kSvod;
+    expected_error = std::make_error_code(std::errc::operation_not_supported);
+  }
+  SECTION("Unexpected physical companion is preserved") {
+    REQUIRE(std::filesystem::create_directory(companion));
+    const auto original = companion / "Data0000";
+    std::ofstream(original, std::ios::binary) << "original";
+    REQUIRE(std::filesystem::file_size(original) == 8);
+    expected_error = std::make_error_code(std::errc::operation_not_supported);
+  }
+  SECTION("Declared extent is malformed") {
+    header->content_header.header_size = uint32_t(fixture.bytes.size());
+    expected_error = std::make_error_code(std::errc::bad_message);
+  }
+  std::memcpy(fixture.bytes.data(), header.get(), sizeof(*header));
+  {
+    std::ofstream raw(primary, std::ios::binary);
+    REQUIRE(raw);
+    raw.write(reinterpret_cast<const char*>(fixture.bytes.data()),
+              fixture.bytes.size());
+    REQUIRE(raw.good());
+  }
+  auto source = StfsTransferSource::Open(*owner, selected, package, error);
+  if (expected_error) {
+    CHECK_FALSE(source);
+    CHECK(error == expected_error);
+    CHECK(owner->idle());
+    CHECK(std::filesystem::file_size(primary) == fixture.bytes.size());
+    if (std::filesystem::exists(companion)) {
+      CHECK(std::filesystem::file_size(companion / "Data0000") == 8);
+    }
+    return;
+  }
+
+  REQUIRE_FALSE(error);
+  REQUIRE(source);
+  CHECK(source->source_identity().uuid == volume->identity()->uuid());
+  CHECK(source->source_identity().epoch == volume->identity()->content_epoch());
+  CHECK(source->package() == package);
+  CHECK(source->source_file());
+  CHECK(source->size() == fixture.bytes.size());
+  CHECK_FALSE(volume->format_eligible());
+  CHECK_FALSE(source->CheckCurrent());
+  std::vector<uint8_t> copied(fixture.bytes.size());
+  const auto complete = source->Read(0, copied);
+  REQUIRE_FALSE(complete.error);
+  CHECK(complete.bytes == fixture.bytes.size());
+  CHECK(copied == fixture.bytes);
+  const auto beyond = source->Read(source->size(), std::span(copied).first(1));
+  CHECK(beyond.error == std::errc::invalid_argument);
+  CHECK(beyond.bytes == 0);
+
+  SECTION("Copy publishes the unchanged raw primary on another managed device") {
+    Scratch second;
+    REQUIRE(std::filesystem::create_directory(second.path));
+    auto another = filesystem::HostStorageRoot::Open(second.path, false, error, 0);
+    REQUIRE(another);
+    REQUIRE_FALSE(error);
+    filesystem::ManagedVolumeAuthority::Options settings;
+    settings.content = another;
+    settings.state_parent_override = another;
+    settings.source_id = "packed-destination";
+    settings.device_id = 2;
+    auto attached = filesystem::ManagedVolumeAuthority::Open(std::move(settings));
+    REQUIRE(attached);
+    REQUIRE_FALSE(attached->error());
+    auto destination = attached->mutations();
+    const auto same = source->CopyTo(*owner, selected);
+    CHECK(same.receipt.error == std::errc::file_exists);
+    CHECK_FALSE(same.custody);
+    std::atomic<bool> canceled{true};
+    const auto stopped = source->CopyTo(*destination, attached->content(), &canceled);
+    CHECK(stopped.receipt.error == std::errc::operation_canceled);
+    CHECK_FALSE(stopped.custody);
+    CHECK_FALSE(std::filesystem::exists(second.path / package));
+
+    auto result = source->CopyTo(*destination, attached->content());
+    REQUIRE_FALSE(result.receipt.error);
+    REQUIRE(result.receipt.complete);
+    REQUIRE(result.custody);
+    CHECK(result.receipt.packed_file_published);
+    CHECK_FALSE(result.custody->CheckCurrent(result.custody->key()));
+    CHECK(std::filesystem::is_regular_file(second.path / package));
+    CHECK(filesystem::ReadAllBytes(second.path / package) == fixture.bytes);
+    CHECK(filesystem::ReadAllBytes(primary) == fixture.bytes);
+    CHECK_FALSE(source->CheckCurrent());
+  }
+  SECTION("Managed writers cannot replace either retained name") {
+    const auto conflict = volume->content()->OpenFile(
+        package, filesystem::FileAccess::kFileWriteData, error);
+    CHECK_FALSE(conflict);
+    CHECK(error == std::errc::device_or_resource_busy);
+    auto sibling = package;
+    sibling += ".data";
+    CHECK(volume->content()->Create(sibling, true) ==
+          std::errc::device_or_resource_busy);
+  }
+  SECTION("A new path entry cannot redirect the retained reader") {
+    auto original = primary;
+    original += ".original";
+    std::filesystem::rename(primary, original);
+    std::ofstream(primary, std::ios::binary) << "replacement";
+    std::array<uint8_t, 4> magic{};
+    const auto read = source->Read(0, magic);
+    REQUIRE_FALSE(read.error);
+    REQUIRE(read.bytes == magic.size());
+    CHECK(std::equal(magic.begin(), magic.end(), fixture.bytes.begin()));
+    CHECK(source->CheckCurrent() == std::errc::state_not_recoverable);
+    CHECK(std::filesystem::file_size(original) == fixture.bytes.size());
+    CHECK(std::filesystem::file_size(primary) == 11);
+  }
+  SECTION("Same-size external modification invalidates commit admission") {
+    const auto stamp = std::filesystem::last_write_time(primary);
+    {
+      std::fstream external(primary,
+                            std::ios::in | std::ios::out | std::ios::binary);
+      REQUIRE(external.good());
+      external.seekp(std::streamoff(fixture.bytes.size() - 1));
+      external.put(char(fixture.bytes.back() ^ 0xFF));
+      external.flush();
+      REQUIRE(external.good());
+    }
+    std::filesystem::last_write_time(primary, stamp);
+    CHECK(source->CheckCurrent() == std::errc::state_not_recoverable);
+  }
+  SECTION("Logical withdrawal revokes reads without selecting a new root") {
+    selected->Retire();
+    const auto refused = source->Read(0, copied);
+    CHECK(refused.error == std::errc::no_such_device);
+    CHECK(refused.bytes == 0);
+    CHECK(source->CheckCurrent() == std::errc::no_such_device);
+  }
+  source.reset();
+  CHECK(owner->idle());
+}
+#endif  // XE_PLATFORM_LINUX || XE_PLATFORM_MAC
 
 TEST_CASE("STFS package mounted from its host file or another device",
           "[stfs]") {

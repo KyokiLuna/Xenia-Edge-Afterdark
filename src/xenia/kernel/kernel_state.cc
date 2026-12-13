@@ -12,6 +12,7 @@
 #include <chrono>
 #include <ranges>
 #include <string_view>
+#include <tuple>
 
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/xam/host_ui_fallback.h"
@@ -254,6 +255,7 @@ KernelState::~KernelState() {
   for (const auto& device : native_stfs_devices_) { device->Dismount(); }
 
   // Delete all objects.
+  notify_listeners_.clear();
   object_table_.Reset();
 
   xam_state_.reset();
@@ -967,11 +969,25 @@ object_ref<XThread> KernelState::LaunchModule(object_ref<UserModule> module) {
     return thread;
   }
 
-  // Create a thread to run in.
-  // We start suspended so we can run the debugger prep.
+  uint32_t creation_flags = X_CREATE_SUSPENDED;
+  const auto* execution_info = module->module_format() == UserModule::kModuleFormatXex
+                                   ? module->xex_module()->opt_execution_info()
+                                   : nullptr;
+  if (execution_info && execution_info->title_id == kDashboardID) {
+    const auto version = execution_info->version();
+    if (version.major == 2 && version.minor == 0 && version.build == 17559 &&
+        version.qfe == 0) {
+      // Picture Viewer's child inherits the Dashboard's CPU. Its stock
+      // initialization treats the previous CPU index after reassignment as a
+      // status, so start this Dashboard on CPU 0 and preserve actual inheritance.
+      creation_flags |= xboxkrnl::AffinityCpu0;
+    }
+  }
+
+  // Start suspended for debugger preparation.
   auto thread = object_ref<XThread>(
       new XThread(kernel_state(), module->stack_size(), 0,
-                  module->entry_point(), 0, X_CREATE_SUSPENDED, true, true));
+                  module->entry_point(), 0, creation_flags, true, true));
 
   // We know this is the 'main thread'.
   thread->set_name("Main XThread");
@@ -1436,12 +1452,55 @@ X_RESULT KernelState::ApplyTitleUpdate(const object_ref<UserModule> module) {
 
   std::unique_ptr<xam::ContentManager::PreparedTitleUpdate> selected;
   object_ref<UserModule> selected_patch;
-  std::pair<bool, uint32_t> rank{};
+  std::tuple<bool, bool, bool, uint32_t> rank{};
+  const auto consider = [&](std::unique_ptr<xam::ContentManager::PreparedTitleUpdate> candidate,
+                            const std::optional<xam::LegacyTitleUpdateName>& cache_name,
+                            bool packed_cache) {
+    if (!candidate || (candidate->media_id() &&
+                       candidate->media_id() != execution->media_id)) {
+      return;
+    }
+    auto patch = LoadTitleUpdate(candidate->ResolveMember(member));
+    if (!patch) { return; }
+    const auto* delta = ApplicableDelta(*module, *patch);
+    if (!delta || (cache_name &&
+                   !cache_name->MatchesDelta(delta->source_version_value,
+                                             delta->target_version_value))) {
+      return;
+    }
+    const bool exact = IsPatchSignatureProper(module, patch);
+    // 17559 checks the cache before the registered update volumes, looking
+    // up the media-specific key before the all-media key. Keep exact source
+    // signatures ahead of an explicitly allowed incompatible patch.
+    const auto candidate_rank = std::tuple{
+        exact, packed_cache, packed_cache && cache_name && cache_name->media_selector() != 0,
+        uint32_t(delta->target_version_value)};
+    if ((!exact && !cvars::allow_incompatible_title_update) ||
+        (selected && candidate_rank <= rank)) {
+      return;
+    }
+    rank = candidate_rank;
+    selected_patch = std::move(patch);
+    selected = std::move(candidate);
+  };
+  const auto matches_base = [&](const xam::LegacyTitleUpdateName& name) {
+    return name.MatchesBase(execution->title_id, execution->version_value,
+                            execution->media_id);
+  };
   const uint32_t disc =
       module->is_multi_disc_title() ? module->disc_number() : -1;
   auto devices = content->sources().DeviceIds();
   std::sort(devices.begin(), devices.end());
   for (const uint32_t device : devices) {
+    auto cached = content->ListCachedTitleUpdates(device);
+    std::sort(cached.begin(), cached.end());
+    for (const auto& path : cached) {
+      const auto name = xam::LegacyTitleUpdateName::Parse(
+          std::string_view(path).substr(path.rfind('\\') + 1));
+      if (name && matches_base(*name)) {
+        consider(content->PrepareCachedTitleUpdate(path, disc), name, true);
+      }
+    }
     auto updates = content->ListContent(device, 0, execution->title_id,
                                         XContentType::kInstaller);
     std::sort(updates.begin(), updates.end(),
@@ -1452,36 +1511,10 @@ X_RESULT KernelState::ApplyTitleUpdate(const object_ref<UserModule> module) {
       const auto filename = update.file_name();
       const auto cache_name = xam::LegacyTitleUpdateName::Parse(filename);
       if (xam::LegacyTitleUpdateName::HasPrefix(filename) &&
-          (!cache_name ||
-           !cache_name->MatchesBase(execution->title_id,
-                                    execution->version_value,
-                                    execution->media_id))) {
+          (!cache_name || !matches_base(*cache_name))) {
         continue;
       }
-      auto candidate = content->PrepareTitleUpdate(update, disc);
-      if (!candidate || (candidate->media_id() &&
-                         candidate->media_id() != execution->media_id)) {
-        continue;
-      }
-      auto patch = LoadTitleUpdate(candidate->ResolveMember(member));
-      if (!patch) {
-        continue;
-      }
-      const auto* delta = ApplicableDelta(*module, *patch);
-      if (!delta || (cache_name &&
-                     cache_name->revision != delta->target_version_value)) {
-        continue;
-      }
-      const bool exact = IsPatchSignatureProper(module, patch);
-      const std::pair candidate_rank{exact,
-                                     uint32_t(delta->target_version_value)};
-      if ((!exact && !cvars::allow_incompatible_title_update) ||
-          (selected && candidate_rank <= rank)) {
-        continue;
-      }
-      rank = candidate_rank;
-      selected_patch = std::move(patch);
-      selected = std::move(candidate);
+      consider(content->PrepareTitleUpdate(update, disc), cache_name, false);
     }
   }
   if (!selected) {
@@ -2364,6 +2397,22 @@ void KernelState::BroadcastNativeTitleNotification(
   }
   for (const auto& listener : notify_listeners_) {
     if (!listener->is_system()) {
+      listener->EnqueueNotification(id, data);
+    }
+  }
+}
+
+void KernelState::BroadcastNativeXmpNotification(
+    XNotificationID id, uint32_t data, uint64_t foreground_generation) {
+  const auto foreground = emulator_->title_execution_state().snapshot();
+  const bool deliver_to_title =
+      !(id & kXNotificationInternal) && foreground_generation &&
+      emulator_->OwnsTitleExecution(this) &&
+      foreground.generation == foreground_generation &&
+      foreground.phase == TitleExecutionState::Phase::kRunning;
+  auto global_lock = global_critical_region_.Acquire();
+  for (const auto& listener : notify_listeners_) {
+    if (listener->is_system() || deliver_to_title) {
       listener->EnqueueNotification(id, data);
     }
   }

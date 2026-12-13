@@ -220,8 +220,9 @@ class TextureCache {
 
     // Whether this texture is a resolution-scaled resolve target.
     uint32_t scaled_resolve : 1;  // 97
-    // Least important in ==, so placed last.
-    uint32_t is_valid : 1;  // 98
+    uint32_t is_valid : 1;        // 98
+    // k_32 is uploaded as float with the guest's integer or fractional values.
+    uint32_t fixed32_integer : 1;  // 99
 
     TextureKey() { MakeInvalid(); }
     TextureKey(const TextureKey&) = default;
@@ -519,6 +520,8 @@ class TextureCache {
     kLoadShaderIndexCTX1,
     kLoadShaderIndexDepthUnorm,
     kLoadShaderIndexDepthFloat,
+    kLoadShaderIndexFixed32Unsigned,
+    kLoadShaderIndexFixed32Signed,
 
     kLoadShaderCount,
     kLoadShaderIndexUnknown = kLoadShaderCount,

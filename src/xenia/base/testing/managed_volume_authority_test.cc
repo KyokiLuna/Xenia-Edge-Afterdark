@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <map>
 #include <random>
@@ -16,10 +17,16 @@
 #if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
 #include <sys/stat.h>
 #include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 namespace xe::filesystem {
 class ContentMutationOwnerTestAccess final {
  public:
+  static const auto& Staging(const ContentMutationOwner& owner) {
+    return owner.staging_;
+  }
   static auto AttachAvatarCacheFiles(SnapshotPublicationSet& members,
       const HostStorageContentSnapshot& before,
       std::span<const std::filesystem::path> paths, std::error_code& error) {
@@ -34,6 +41,26 @@ class ContentMutationOwnerTestAccess final {
     return members.PublishAvatarCacheDirectory();
   }
   using StreamPublicationKey = ContentMutationOwner::StreamPublicationKey;
+  static auto BeginFolderTransfer(
+      ContentMutationOwner& owner, const std::filesystem::path& package,
+      const std::filesystem::path& header,
+      std::shared_ptr<const HostStorageRoot> admission, std::error_code& error,
+      bool reserve_retirement = false) {
+    return owner.BeginFolderTransfer(package, header, std::move(admission),
+                                     error, reserve_retirement);
+  }
+  static auto RetireTransferredFolder(ContentMutationOwner& owner,
+      ContentMutationOwner::FolderTransferSource& source,
+      const ContentMutationOwner::HeldStreamPublication& result,
+      bool stop_after_prepared, bool stop_after_retire) {
+    REQUIRE(result.custody);
+    return owner.RetireTransferredFolder(source, *result.custody, nullptr,
+                                         stop_after_prepared, stop_after_retire);
+  }
+  static auto ResumeMove(ContentMutationOwner& owner, ContentMutationOwner& peer,
+                         std::shared_ptr<const HostStorageRoot> destination) {
+    return owner.ResumeMoveRetirements(peer, destination);
+  }
   static auto CreateStreamWithCustody(
       ContentMutationOwner& owner, const std::filesystem::path& package,
       std::shared_ptr<const HostStorageSnapshotToken> expected,
@@ -43,6 +70,16 @@ class ContentMutationOwnerTestAccess final {
     return owner.CreateStreamWithCustody(package, std::move(expected), header,
                                          source, std::move(admission),
                                          canceled);
+  }
+  static auto CreatePackedStream(
+      ContentMutationOwner& owner, const std::filesystem::path& package,
+      ContentPackageStreamSource& source,
+      std::shared_ptr<const HostStorageRoot> admission,
+      const std::atomic<bool>* canceled = nullptr,
+      uint64_t stop_after_bytes = UINT64_MAX, unsigned stop_publication = 0) {
+    return owner.CreatePackedStreamWithCustody(
+        package, source, std::move(admission), canceled, nullptr,
+        stop_after_bytes, stop_publication);
   }
   static auto ReobserveStreamPublication(
       ContentMutationOwner& owner, const StreamPublicationKey& expected,
@@ -440,6 +477,20 @@ class ContentMutationOwnerTestAccess final {
 // root identity is mocked; restart below reopens the actual files noncreating.
 class ManagedVolumeAuthorityTestAccess final {
  public:
+  static auto ReserveTransferSource(const HostStorageRoot& root,
+                                    const HostStorageContentTree& tree,
+                                    std::error_code& error) {
+    return root.ReserveContentNamespace(tree.relative(), tree.top_info(), true, error);
+  }
+  static auto OpenTransferSourceFile(const HostStorageRoot& scope,
+                                     const HostStorageContentTree& tree,
+                                     size_t member, std::error_code& error) {
+    return scope.OpenTransferSourceFile(tree, member, error);
+  }
+  static auto CheckTransferSource(const HostStorageRoot& scope,
+                                  const HostStorageContentTree& tree) {
+    return scope.CheckTransferSource(tree);
+  }
   static std::shared_ptr<const ManagedVolumeAuthority> OpenLegacyProducer(
       ManagedVolumeAuthority::Options options) {
     auto result = std::shared_ptr<ManagedVolumeAuthority>(new ManagedVolumeAuthority);
@@ -529,6 +580,14 @@ class ManagedVolumeAuthorityTestAccess final {
     ticket.error_ = owner->error_;
     return owner;
   }
+  static std::error_code CommitRecord(ManagedVolumeFormatHandoff& ticket) {
+    return ManagedDeviceIdentity::AdvanceHandoff(*ticket.operation_, true);
+  }
+  static std::error_code AdmitCommitted(ManagedVolumeFormatHandoff& ticket,
+                                        const ManagedVolumeAuthority& owner) {
+    ManagedFormatGuestAdmissionPermit permit(*ticket.operation_, owner.mutations_);
+    return owner.content_->AdmitFormatProjection(permit);
+  }
 };
 }  // namespace xe::filesystem
 namespace xe::filesystem::test {
@@ -558,7 +617,8 @@ struct VolumeScratch {
     std::filesystem::remove_all(path, error);
   }
   std::shared_ptr<const ManagedVolumeAuthority> Open(bool nested = false,
-      std::shared_ptr<const ContentMutationOwner::NativeHeaderFormat> format = {}) {
+      std::shared_ptr<const ContentMutationOwner::NativeHeaderFormat> format = {},
+      std::string source_id = "test-device", uint32_t device_id = 3) {
     std::error_code error;
     auto parent = root;
     if (nested) {
@@ -568,8 +628,8 @@ struct VolumeScratch {
     }
     ManagedVolumeAuthority::Options options;
     options.content = root;
-    options.source_id = "test-device";
-    options.device_id = 3;
+    options.source_id = std::move(source_id);
+    options.device_id = device_id;
     options.state_parent_override = parent;
     options.native_header_format = std::move(format);
     auto owner = ManagedVolumeAuthority::Open(std::move(options));
@@ -659,6 +719,137 @@ ManagedVolumeAuthority::Options ExistingFormatOptions(VolumeScratch& scratch) {
   return options;
 }
 }  // namespace
+TEST_CASE("Portable cache staging recovers only the interrupted managed stream",
+          "[managed_volume_authority][managed_cache_stage]") {
+  VolumeScratch scratch;
+  auto volume = scratch.Open();
+  std::error_code error;
+  REQUIRE(volume->public_root());
+  REQUIRE_FALSE(volume->public_root()->Create("Cache", true));
+  auto cache = volume->public_root()->Subroot("Cache", false, error);
+  REQUIRE(cache);
+  constexpr auto target = "TU_portable";
+  constexpr std::array<uint8_t, 6> payload{0, 1, 2, 3, 4, 5};
+  REQUIRE_FALSE(scratch.root->WriteNewFile("fixture", payload).error);
+  auto input = scratch.root->OpenFile("fixture", FileAccess::kFileReadData, error);
+  REQUIRE(input);
+  const auto metadata = QueryRetainedFileMetadata(*input, error);
+  REQUIRE(metadata);
+  const auto stream = [&](FileHandle& stage) {
+    return stage.WriteAllResult(0, payload).error;
+  };
+
+  SECTION("acceptance and a guest-folded collision preserve complete bytes") {
+    bool pending = false;
+    const auto copied = volume->mutations()->PublishNamedCacheImport(
+        *cache, target, *input, *metadata, stream, nullptr, pending);
+    REQUIRE_FALSE(copied.error);
+    CHECK(copied.published);
+    CHECK(copied.durable);
+    CHECK_FALSE(pending);
+    const auto duplicate = volume->mutations()->PublishNamedCacheImport(
+        *cache, "tu_PORTABLE", *input, *metadata, stream, nullptr, pending);
+    CHECK(duplicate.error == std::errc::file_exists);
+    CHECK_FALSE(duplicate.published);
+    CHECK_FALSE(pending);
+    std::vector<uint8_t> bytes;
+    REQUIRE_FALSE(cache->ReadFile(target, payload.size(), bytes));
+    CHECK(std::ranges::equal(bytes, payload));
+    CHECK(std::filesystem::is_empty(ContentMutationOwnerTestAccess::Staging(*volume->mutations())->path()));
+  }
+
+  SECTION("cancellation after writing leaves the public namespace empty") {
+    std::atomic<bool> canceled = false;
+    bool pending = false;
+    const auto copied = volume->mutations()->PublishNamedCacheImport(
+        *cache, target, *input, *metadata, [&](FileHandle& stage) {
+          const auto result = stream(stage);
+          canceled.store(true, std::memory_order_release);
+          return result;
+        }, &canceled, pending);
+    CHECK(copied.error == std::errc::operation_canceled);
+    CHECK_FALSE(copied.published);
+    CHECK_FALSE(pending);
+    CHECK(std::filesystem::is_empty(cache->path()));
+    CHECK(std::filesystem::is_empty(ContentMutationOwnerTestAccess::Staging(*volume->mutations())->path()));
+  }
+
+  SECTION("abrupt exit releases the lease and frees only the owned partial") {
+    VolumeScratch interrupted;
+    constexpr std::string_view foreign = "cache-import-00000000000000000000000000000001.stage";
+    const auto discovery = interrupted.path / "stage-location";
+    int checkpoint[2];
+    REQUIRE(pipe(checkpoint) == 0);
+    const auto writer = fork();
+    if (writer == 0) {
+      close(checkpoint[0]);
+      // The parent has never opened this device. Its post-crash recovery uses
+      // persisted authority, including a fresh in-process native registry.
+      ManagedVolumeAuthority::Options options;
+      options.content = interrupted.root;
+      options.source_id = "test-device";
+      options.device_id = 3;
+      options.state_parent_override = interrupted.root;
+      auto device = ManagedVolumeAuthority::Open(std::move(options));
+      if (!device || device->error() || !device->public_root() ||
+          device->public_root()->Create("Cache", true)) { _exit(4); }
+      auto destination = device->public_root()->Subroot("Cache", false, error);
+      if (!destination) { _exit(5); }
+      const auto private_path = ContentMutationOwnerTestAccess::Staging(*device->mutations())->path();
+      const auto foreign_path = private_path / foreign;
+      { std::ofstream file(foreign_path, std::ios::binary); file << "foreign"; }
+      { std::ofstream file(discovery); file << private_path.string(); }
+      if (chmod(foreign_path.c_str(), 0600)) { _exit(6); }
+      bool pending = false;
+      (void)device->mutations()->PublishNamedCacheImport(
+          *destination, target, *input, *metadata, [&](FileHandle& stage) -> std::error_code {
+            if (stage.WriteAllResult(0, std::span(payload).first(2)).error ||
+                write(checkpoint[1], "W", 1) != 1) { _exit(3); }
+            for (;;) { pause(); }
+          }, nullptr, pending);
+      _exit(2);
+    }
+    close(checkpoint[1]);
+    if (writer < 0) { close(checkpoint[0]); }
+    REQUIRE(writer > 0);
+    pollfd wait{checkpoint[0], POLLIN, 0};
+    char reached = 0;
+    const bool ready = poll(&wait, 1, 15000) == 1 && read(checkpoint[0], &reached, 1) == 1;
+    close(checkpoint[0]);
+    std::ifstream stage_location(discovery);
+    std::string stage_name;
+    std::getline(stage_location, stage_name);
+    const std::filesystem::path private_path(stage_name);
+    std::error_code inventory_error;
+    const auto live_entries = std::ranges::distance(
+        std::filesystem::directory_iterator(private_path, inventory_error));
+    const int killed = kill(writer, SIGKILL);
+    int status = 0;
+    while (waitpid(writer, &status, 0) < 0 && errno == EINTR) {}
+    REQUIRE(ready);
+    CHECK(reached == 'W');
+    REQUIRE(killed == 0);
+    REQUIRE(WIFSIGNALED(status));
+    CHECK(WTERMSIG(status) == SIGKILL);
+    REQUIRE_FALSE(inventory_error);
+    CHECK(live_entries == 2);
+    auto recovered = interrupted.Open();
+    auto destination = recovered->public_root()->Subroot("Cache", false, error);
+    REQUIRE(destination);
+    CHECK(std::filesystem::is_empty(destination->path()));
+    CHECK(std::ranges::distance(std::filesystem::directory_iterator(private_path)) == 1);
+    std::ifstream file(private_path / foreign, std::ios::binary);
+    const std::string contents((std::istreambuf_iterator<char>(file)), {});
+    CHECK(contents == "foreign");
+    bool pending = false;
+    const auto retry = recovered->mutations()->PublishNamedCacheImport(
+        *destination, target, *input, *metadata, stream, nullptr, pending);
+    CHECK_FALSE(retry.error);
+    CHECK(retry.durable);
+    CHECK_FALSE(pending);
+  }
+}
+
 TEST_CASE(
     "Managed storage contexts retain exact native parent and recovery "
     "authorities",
@@ -1680,6 +1871,58 @@ TEST_CASE("Inspected format keeps common guest admission sealed through real com
   REQUIRE(read==std::vector<uint8_t>(bytes.begin(),bytes.end()));
   // ticket AND old_backing remain live: no stale global SourceUnadmitted seal.
 }
+TEST_CASE("Committed format waits for unrelated filesystem work before guest admission",
+          "[managed_volume_authority][format][guest_seal][format_admission_wait]") {
+  using Access = ManagedVolumeAuthorityTestAccess;
+  using namespace std::chrono_literals;
+  VolumeScratch scratch;
+  VolumeScratch peer;
+  auto owner = scratch.Open();
+  REQUIRE_FALSE(owner->error());
+  const auto epoch = owner->identity()->content_epoch();
+  auto ticket = owner->CaptureFormatHandoff();
+  REQUIRE(ticket);
+  REQUIRE_FALSE(ticket->error());
+  ticket->ClosePublishedPublicView();
+  owner.reset();
+  const auto reset = ManagedVolumeAuthority::ExecuteFormat(*ticket);
+  REQUIRE_FALSE(reset.error);
+  REQUIRE(reset.complete);
+  const auto ready = Access::OwnersReadyOnly(*ticket);
+  REQUIRE(ready);
+  REQUIRE_FALSE(ready->error());
+  REQUIRE_FALSE(Access::CommitRecord(*ticket));
+  REQUIRE(ticket->phase() == 3);
+  std::ofstream(scratch.path / "after-commit.bin") << "new generation";
+  const auto committed = TreeBytes(scratch.path);
+
+  std::error_code error;
+  CHECK_FALSE(ready->content()->GuestView(error));
+  CHECK(error == std::errc::operation_in_progress);
+  auto peer_space = HostStorageSpace::ForPath(peer.path, 0, error);
+  REQUIRE(peer_space);
+  auto guard = peer_space->Begin(peer.path, error, peer.root->directory_identity());
+  REQUIRE(guard);
+  REQUIRE(Access::AdmitCommitted(*ticket, *ready) == std::errc::device_or_resource_busy);
+
+  std::promise<void> started;
+  auto entered = started.get_future();
+  auto admission = std::async(std::launch::async, [&] {
+    started.set_value();
+    return Access::AdmitCommitted(*ticket, *ready);
+  });
+  const auto entered_status = entered.wait_for(2s);
+  const auto while_held = admission.wait_for(100ms);
+  guard.reset();
+  REQUIRE(entered_status == std::future_status::ready);
+  CHECK(while_held == std::future_status::timeout);
+  REQUIRE_FALSE(admission.get());
+  REQUIRE(ready->content()->GuestView(error));
+  CHECK_FALSE(error);
+  CHECK(ready->identity()->content_epoch() == epoch + 1);
+  CHECK(TreeBytes(scratch.path) == committed);
+}
+
 TEST_CASE("Nonpending format inspection cannot retain a false guest admission seal",
           "[managed_volume_authority][format][recovery][guest_seal]") {
   VolumeScratch scratch;
@@ -3254,6 +3497,333 @@ TEST_CASE("Stream cancellation rolls back only authenticated private staging wit
   REQUIRE(owner->CreateStream(kInitialPackage, header, metadata, source).complete);
   CheckStreamPayload(*volume->content(), source);
 }
+TEST_CASE("Managed transfer reads the original file within its source scope",
+          "[base][storage][content_mutation][transfer_source]") {
+  using Access = ManagedVolumeAuthorityTestAccess;
+  VolumeScratch scratch;
+  auto volume = scratch.Open();
+  auto owner = volume->mutations();
+  const auto content = volume->content();
+  std::error_code error;
+  auto selected = content->GuestView(error);
+  REQUIRE(selected);
+  const std::array<uint8_t, 4> bytes{0, 0x8F, 4, 0xFF};
+  const bool packed = GENERATE(false, true);
+  auto file = kInitialPackage;
+  std::size_t index = 0;
+  std::filesystem::create_directories(content->path() / kInitialPackage.parent_path());
+  if (!packed) {
+    REQUIRE_FALSE(content->Create(kInitialPackage, true));
+    file /= "save.bin";
+    index = 1;
+  }
+  // The test uses the ordinary native HostStorage creator. These fixture
+  // bytes prove source custody, without claiming STFS or SVOD validation.
+  REQUIRE_FALSE(content->WriteNewFile(file, bytes).error);
+  auto tree = owner->CapturePackage(kInitialPackage, error, selected);
+  REQUIRE(tree);
+  REQUIRE_FALSE(error);
+  CHECK_FALSE(Access::OpenTransferSourceFile(*content, *tree, index, error));
+  CHECK(error == std::errc::permission_denied);
+  auto scope = Access::ReserveTransferSource(*content, *tree, error);
+  REQUIRE(scope);
+  REQUIRE_FALSE(error);
+  REQUIRE_FALSE(Access::CheckTransferSource(*scope, *tree));
+  CHECK_FALSE(Access::OpenTransferSourceFile(*scope, *tree, tree->entries().size(), error));
+  CHECK(error == std::errc::invalid_argument);
+  if (!packed) {
+    CHECK_FALSE(Access::OpenTransferSourceFile(*scope, *tree, 0, error));
+    CHECK(error == std::errc::is_a_directory);
+  }
+  auto source = Access::OpenTransferSourceFile(*scope, *tree, index, error);
+  REQUIRE(source);
+  REQUIRE_FALSE(error);
+  std::array<uint8_t, 4> actual{};
+  const auto outcome = source->ReadResult(0, actual);
+  REQUIRE_FALSE(outcome.error);
+  REQUIRE(outcome.bytes == actual.size());
+  CHECK(actual == bytes);
+  CHECK_FALSE(content->OpenFile(file, FileAccess::kFileWriteData, error));
+  CHECK(error == std::errc::device_or_resource_busy);
+  source.reset();
+  REQUIRE_FALSE(Access::CheckTransferSource(*scope, *tree));
+
+  SECTION("Retired admission refuses future reads") {
+    selected->Retire();
+    CHECK(Access::CheckTransferSource(*scope, *tree) == std::errc::no_such_device);
+    CHECK_FALSE(Access::OpenTransferSourceFile(*scope, *tree, index, error));
+    CHECK(error == std::errc::no_such_device);
+  }
+  SECTION("A noncooperating rewrite with the old size and mtime still refuses") {
+    const auto native = content->path() / file;
+    const auto old_time = std::filesystem::last_write_time(native);
+    {
+      std::fstream writer(native, std::ios::binary | std::ios::in | std::ios::out);
+      REQUIRE(writer.good());
+      writer.put(char{0x7F});
+      writer.flush();
+      REQUIRE(writer.good());
+    }
+    std::filesystem::last_write_time(native, old_time);
+    CHECK(Access::CheckTransferSource(*scope, *tree) == std::errc::state_not_recoverable);
+    CHECK_FALSE(Access::OpenTransferSourceFile(*scope, *tree, index, error));
+    CHECK(error == std::errc::state_not_recoverable);
+  }
+}
+
+namespace {
+class ChangeSourceBeforePublication final : public ContentPackageStreamSource {
+ public:
+  ChangeSourceBeforePublication(ContentPackageStreamSource& source,
+                                std::filesystem::path native_path)
+      : source_(source), native_path_(std::move(native_path)) {}
+
+  std::span<const ContentPackageStreamMember> members() const override {
+    return source_.members();
+  }
+  FileIoResult Read(size_t member, uint64_t offset,
+                    std::span<uint8_t> bytes) override {
+    return source_.Read(member, offset, bytes);
+  }
+  std::error_code CheckCurrent() const override {
+    return source_.CheckCurrent();
+  }
+  std::error_code CheckCompleteRead() override {
+    const auto old_time = std::filesystem::last_write_time(native_path_);
+    {
+      std::fstream writer(native_path_,
+                          std::ios::binary | std::ios::in | std::ios::out);
+      REQUIRE(writer.good());
+      writer.put(char{0x7F});
+      writer.flush();
+      REQUIRE(writer.good());
+    }
+    std::filesystem::last_write_time(native_path_, old_time);
+    return source_.CheckCompleteRead();
+  }
+
+ private:
+  ContentPackageStreamSource& source_;
+  const std::filesystem::path native_path_;
+};
+}  // namespace
+
+TEST_CASE("A retained folder transfer publishes both members and exact Header",
+          "[base][storage][content_mutation][transfer_source]") {
+  using Access = ContentMutationOwnerTestAccess;
+  VolumeScratch origin, target;
+  auto source_volume = origin.Open();
+  auto target_volume = target.Open(false, {}, "test-secondary", 4);
+  auto source_owner = source_volume->mutations();
+  auto target_owner = target_volume->mutations();
+  const auto members = InitialMembers();
+  const std::vector<uint8_t> header_bytes{1, 0, 0xF0};
+  std::error_code error;
+  auto source_absent = source_owner->CaptureMetadata(
+      ContentMutationOwner::Kind::kCreate, kInitialPackage, kInitialHeader,
+      error);
+  REQUIRE(source_absent);
+  REQUIRE_FALSE(error);
+  REQUIRE(source_owner->CreateInitial(kInitialPackage, source_absent,
+                                     header_bytes, members).complete);
+  auto source_view = source_volume->content()->GuestView(error);
+  REQUIRE(source_view);
+  REQUIRE_FALSE(error);
+  auto source = Access::BeginFolderTransfer(
+      *source_owner, kInitialPackage, kInitialHeader, source_view, error);
+  REQUIRE(source);
+  REQUIRE_FALSE(error);
+  CHECK_FALSE(source_owner->idle());
+  CHECK_FALSE(source_volume->content()->OpenFile(
+      kInitialHeader, FileAccess::kFileWriteData, error));
+  CHECK(error == std::errc::device_or_resource_busy);
+
+  error.clear();
+  auto before = target_owner->CaptureMetadata(ContentMutationOwner::Kind::kCreate,
+                                               kInitialPackage, kInitialHeader,
+                                               error);
+  REQUIRE(before);
+  REQUIRE_FALSE(error);
+  auto target_view = target_volume->content()->GuestView(error);
+  REQUIRE(target_view);
+  REQUIRE_FALSE(error);
+
+  SECTION("The published copy survives closing and reopening its owner") {
+    auto result = Access::CreateStreamWithCustody(
+        *target_owner, kInitialPackage, before, source->header(), *source,
+        target_view);
+    REQUIRE_FALSE(result.receipt.error);
+    REQUIRE(result.receipt.complete);
+    REQUIRE(result.custody);
+    REQUIRE_FALSE(result.custody->CheckCurrent(result.custody->key()));
+    result.custody.reset();
+    CheckInitialBytes(*target_volume->content(), members);
+    target_view.reset();
+    before.reset();
+    target_owner.reset();
+    target_volume.reset();
+
+    target_volume = target.Open(false, {}, "test-secondary", 4);
+    REQUIRE(target_volume->mutations()->Visible(kInitialPackage));
+    CheckInitialBytes(*target_volume->content(), members);
+    std::vector<uint8_t> read_header;
+    REQUIRE_FALSE(target_volume->content()->ReadFile(kInitialHeader, 128,
+                                                      read_header));
+    CHECK(read_header == header_bytes);
+    source.reset();
+    CheckInitialBytes(*source_volume->content(), members);
+  }
+  SECTION("A late source rewrite rolls back the unpublished destination") {
+    ChangeSourceBeforePublication changed(
+        *source, origin.path / kInitialPackage / "Account");
+    const auto result = Access::CreateStreamWithCustody(
+        *target_owner, kInitialPackage, before, source->header(), changed,
+        target_view);
+    CHECK(result.receipt.error == std::errc::state_not_recoverable);
+    CHECK(result.receipt.stream_admitted_durable);
+    CHECK_FALSE(result.receipt.prepared_durable);
+    CHECK_FALSE(result.receipt.complete);
+    CHECK_FALSE(result.custody);
+    CHECK_FALSE(std::filesystem::exists(target.path / kInitialPackage));
+    CHECK_FALSE(std::filesystem::exists(target.path / kInitialHeader));
+    Access::RequireStreamRollbackDone(*target_owner, result.receipt.nonce);
+    REQUIRE_FALSE(target_owner->Recover());
+  }
+
+  source.reset();
+  CHECK(source_owner->idle());
+}
+
+TEST_CASE("Interrupted folder Move recovers only against its own durable copy",
+          "[base][storage][content_mutation][managed_move]") {
+  using Access = ContentMutationOwnerTestAccess;
+  VolumeScratch origin, target, foreign;
+  enum class Interruption {
+    kPrepared,
+    kDestinationChangedAfterRestart,
+    kRetired,
+    kSourceChangedAfterRestart,
+    kDestinationChangedBeforeRetirement,
+  };
+  const auto mode = GENERATE(Interruption::kPrepared,
+      Interruption::kDestinationChangedAfterRestart, Interruption::kRetired,
+      Interruption::kSourceChangedAfterRestart,
+      Interruption::kDestinationChangedBeforeRetirement);
+  const bool already_retired = mode == Interruption::kRetired;
+  const bool changed_before_retirement =
+      mode == Interruption::kDestinationChangedBeforeRetirement;
+  const auto members = InitialMembers();
+  const std::vector<uint8_t> header{0x15, 0, 0xB8};
+  const auto changed = target.path / kInitialPackage / "Account";
+  const std::array<char, 4> replacement{0x7A, 0x22, 0x12, 0x01};
+  std::string nonce;
+  {
+    auto source_volume = origin.Open();
+    auto target_volume = target.Open(false, {}, "move-destination", 4);
+    const auto& source_owner = source_volume->mutations();
+    const auto& target_owner = target_volume->mutations();
+    std::error_code error;
+    auto source_header = source_owner->CaptureMetadata(
+        ContentMutationOwner::Kind::kCreate, kInitialPackage, kInitialHeader,
+        error);
+    REQUIRE(source_header);
+    REQUIRE(source_owner->CreateInitial(kInitialPackage, source_header, header,
+                                        members).complete);
+    auto source = Access::BeginFolderTransfer(*source_owner, kInitialPackage,
+        kInitialHeader, source_volume->content(), error, true);
+    REQUIRE(source);
+    auto destination_header = target_owner->CaptureMetadata(
+        ContentMutationOwner::Kind::kCreate, kInitialPackage, kInitialHeader,
+        error);
+    REQUIRE(destination_header);
+    auto copied = Access::CreateStreamWithCustody(*target_owner, kInitialPackage,
+        destination_header, source->header(), *source, target_volume->content());
+    REQUIRE(copied.receipt.complete);
+    if (changed_before_retirement) {
+      std::ofstream file(changed, std::ios::binary | std::ios::trunc);
+      REQUIRE(file.write(replacement.data(), replacement.size()));
+    }
+    const auto stopped = Access::RetireTransferredFolder(
+        *source_owner, *source, copied,
+        !already_retired && !changed_before_retirement, already_retired);
+    REQUIRE(stopped.error == (changed_before_retirement
+        ? std::errc::state_not_recoverable : std::errc::operation_in_progress));
+    REQUIRE(stopped.prepared_durable);
+    CHECK(stopped.retirement_durable == already_retired);
+    nonce = stopped.nonce;
+    const auto stored = Access::PackageRecord(*source_owner, nonce);
+    REQUIRE(stored.move_destination);
+    CHECK(stored.move_destination->identity == copied.custody->key().identity);
+    CHECK(stored.move_destination->nonce == copied.receipt.nonce);
+    CHECK(stored.move_destination->done_digest == copied.custody->key().done_digest);
+  }
+  // Local startup runs before any destination is supplied.
+  auto source_volume = origin.Open();
+  const auto& source = source_volume->mutations();
+  CHECK(source->has_pending_move() == !already_retired);
+  CHECK(std::filesystem::exists(origin.path / kInitialPackage) == !already_retired);
+  CHECK(std::filesystem::exists(origin.path / kInitialHeader) == !already_retired);
+  if (already_retired) {
+    CHECK(source_volume->format_eligible());
+    CheckInitialBytes(*target.Open(false, {}, "move-destination", 4)->content(), members);
+    return;
+  }
+  CHECK_FALSE(source->Visible(kInitialPackage));
+  CHECK_FALSE(source_volume->format_eligible());
+  auto wrong_peer = foreign.Open(false, {}, "move-destination", 4);
+  REQUIRE_FALSE(Access::ResumeMove(*source, *wrong_peer->mutations(),
+                                   wrong_peer->content()));
+  CHECK(source->has_pending_move());
+  CHECK(std::filesystem::exists(origin.path / kInitialPackage));
+
+  const auto original_file = origin.path / kInitialPackage / "Account";
+  const std::array<char, 5> original_changed{0x16, 0x42, 0x03, 0x29, 0x11};
+  if (mode == Interruption::kDestinationChangedAfterRestart) {
+    std::ofstream file(changed, std::ios::binary | std::ios::trunc);
+    REQUIRE(file.write(replacement.data(), replacement.size()));
+  }
+  const bool original_rewritten = mode == Interruption::kSourceChangedAfterRestart;
+  if (original_rewritten) {
+    const auto mtime = std::filesystem::last_write_time(original_file);
+    {
+      std::ofstream file(original_file, std::ios::binary | std::ios::trunc);
+      REQUIRE(file.write(original_changed.data(), original_changed.size()));
+    }
+    // Size, inode and mtime still match the durable Prepared record.
+    std::filesystem::last_write_time(original_file, mtime);
+    REQUIRE(std::filesystem::last_write_time(original_file) == mtime);
+  }
+  auto target_volume = target.Open(false, {}, "move-destination", 4);
+  const auto resumed = Access::ResumeMove(*source, *target_volume->mutations(),
+                                         target_volume->content());
+  if (mode == Interruption::kDestinationChangedAfterRestart ||
+      changed_before_retirement || original_rewritten) {
+    CHECK(resumed == std::errc::state_not_recoverable);
+    CHECK(source->has_pending_move());
+    CHECK_FALSE(source_volume->format_eligible());
+    CHECK(std::filesystem::exists(origin.path / kInitialPackage));
+    CHECK(std::filesystem::exists(origin.path / kInitialHeader));
+    if (!original_rewritten) {
+      CHECK(std::filesystem::file_size(changed) == replacement.size());
+    } else {
+      std::ifstream file(original_file, std::ios::binary);
+      std::array<char, original_changed.size()> observed{};
+      REQUIRE(file.read(observed.data(), observed.size()));
+      CHECK(observed == original_changed);
+      CheckInitialBytes(*target_volume->content(), members);
+    }
+    return;
+  }
+  REQUIRE_FALSE(resumed);
+  CHECK_FALSE(source->has_pending_move());
+  CHECK(source_volume->format_eligible());
+  CHECK_FALSE(std::filesystem::exists(origin.path / kInitialPackage));
+  CHECK_FALSE(std::filesystem::exists(origin.path / kInitialHeader));
+  CheckInitialBytes(*target_volume->content(), members);
+  REQUIRE_FALSE(Access::ResumeMove(*source, *target_volume->mutations(),
+                                   target_volume->content()));
+}
+
 TEST_CASE("A completed stream retains its exact publication reservations",
           "[base][storage][content_mutation][stream][stream_custody]") {
   VolumeScratch scratch, inputs;
@@ -3436,6 +4006,156 @@ TEST_CASE("Stream cancellation cannot issue publication custody",
   CHECK_FALSE(std::filesystem::exists(scratch.path / kInitialPackage));
   CHECK_FALSE(std::filesystem::exists(scratch.path / kInitialHeader));
   CHECK_FALSE(source.CheckCurrent());
+}
+
+TEST_CASE(
+    "Packed stream retains its published regular primary and companion slot",
+    "[base][storage][content_mutation][packed_stream]") {
+  VolumeScratch scratch, inputs;
+  auto volume = scratch.Open();
+  auto owner = volume->mutations();
+  NativeStreamInput source(inputs.path / "raw", 8192);
+  source.rows[0].relative = content_mutation_wire::kPackedStageMember;
+  std::error_code error;
+  auto result = ContentMutationOwnerTestAccess::CreatePackedStream(
+      *owner, kInitialPackage, source, volume->content());
+  REQUIRE_FALSE(result.receipt.error);
+  REQUIRE(result.receipt.complete);
+  REQUIRE(result.receipt.packed_file_published);
+  REQUIRE_FALSE(result.receipt.metadata_published);
+  REQUIRE_FALSE(result.receipt.directory_published);
+  REQUIRE(result.custody);
+  CHECK_FALSE(result.custody->CheckCurrent(result.custody->key()));
+  CHECK_FALSE(owner->idle());
+  CHECK_FALSE(volume->format_eligible());
+  CHECK_FALSE(std::filesystem::exists(scratch.path / kInitialHeader));
+
+  auto sibling = kInitialPackage;
+  sibling += ".data";
+  CHECK(volume->content()->Create(sibling, true) ==
+        std::errc::device_or_resource_busy);
+  const auto key = result.custody->key();
+  const auto record =
+      ContentMutationOwnerTestAccess::ReadRecord(*owner, key.nonce);
+  CHECK(record.kind == ContentMutationOwner::Kind::kCreatePacked);
+  CHECK(record.target == sibling);
+  REQUIRE(record.initial_tree.size() == 2);
+  CHECK(record.initial_tree.back().entry.bytes == source.captured.size);
+  const auto encoded = content_mutation_wire::Encode(record, error);
+  REQUIRE_FALSE(error);
+  CHECK(encoded.at(11) == 6);
+  auto wrong = record;
+  wrong.target = kInitialHeader;
+  CHECK(content_mutation_wire::Encode(wrong, error).empty());
+  CHECK(error == std::errc::invalid_argument);
+
+  result = {};
+  owner.reset();
+  volume.reset();
+  volume = scratch.Open();
+  owner = volume->mutations();
+  auto custody = ContentMutationOwnerTestAccess::ReobserveStreamPublication(
+      *owner, key, volume->content(), error);
+  REQUIRE_FALSE(error);
+  REQUIRE(custody);
+  CHECK_FALSE(custody->CheckCurrent(key));
+  custody.reset();
+  CHECK(owner->idle());
+  const auto original = ReadAllBytes(inputs.path / "raw");
+  REQUIRE(original.size() == source.captured.size);
+  CHECK(ReadAllBytes(scratch.path / kInitialPackage) == original);
+}
+
+TEST_CASE("Packed replay distinguishes the private stage and published primary",
+          "[base][storage][content_mutation][packed_stream][restart]") {
+  VolumeScratch scratch, inputs;
+  auto volume = scratch.Open();
+  auto owner = volume->mutations();
+  NativeStreamInput source(inputs.path / "raw", (1u << 20) + 17);
+  source.rows[0].relative = content_mutation_wire::kPackedStageMember;
+  uint64_t stop_after_bytes = UINT64_MAX;
+  unsigned boundary = 0;
+  bool cancel_only = false;
+  bool should_recover_payload = true;
+  bool public_before_recovery = false;
+
+  SECTION("Canceled reads roll back the exact private stage") {
+    cancel_only = true;
+    should_recover_payload = false;
+  }
+  SECTION("Incomplete stream restart rolls back the exact staged inode") {
+    stop_after_bytes = 1u << 20;
+    should_recover_payload = false;
+  }
+  SECTION("Complete intent restart publishes the exact staged primary") {
+    boundary = 2;
+  }
+  SECTION("Published file without Done is recognized without re-copy") {
+    boundary = 3;
+    public_before_recovery = true;
+  }
+
+  std::atomic<bool> canceled{false};
+  if (cancel_only) {
+    source.cancel = &canceled;
+    source.cancel_on_read = 2;
+  }
+  auto stopped = ContentMutationOwnerTestAccess::CreatePackedStream(
+      *owner, kInitialPackage, source, volume->content(), &canceled,
+      stop_after_bytes, boundary);
+  CHECK(stopped.receipt.error == std::errc::operation_canceled);
+  CHECK(stopped.receipt.stream_admitted_durable);
+  CHECK(stopped.receipt.prepared_durable == should_recover_payload);
+  CHECK(stopped.receipt.packed_file_published == public_before_recovery);
+  CHECK_FALSE(stopped.receipt.complete);
+  CHECK_FALSE(stopped.custody);
+  CHECK(std::filesystem::exists(scratch.path / kInitialPackage) ==
+        public_before_recovery);
+
+  const auto reads_before_recovery = source.reads;
+  owner.reset();
+  volume.reset();
+  volume = scratch.Open();
+  owner = volume->mutations();
+  REQUIRE(owner->ready());
+  CHECK(source.reads == reads_before_recovery);
+  CHECK_FALSE(std::filesystem::exists(scratch.path / kInitialHeader));
+  const auto original = ReadAllBytes(inputs.path / "raw");
+  REQUIRE(original.size() == source.captured.size);
+  if (should_recover_payload) {
+    CHECK(std::filesystem::is_regular_file(scratch.path / kInitialPackage));
+    CHECK(ReadAllBytes(scratch.path / kInitialPackage) == original);
+  } else {
+    CHECK_FALSE(std::filesystem::exists(scratch.path / kInitialPackage));
+    ContentMutationOwnerTestAccess::RequireStreamRollbackDone(
+        *owner, stopped.receipt.nonce);
+  }
+}
+
+TEST_CASE("Packed replay preserves a foreign destination or companion",
+          "[base][storage][content_mutation][packed_stream][restart]") {
+  VolumeScratch scratch, inputs;
+  auto volume = scratch.Open();
+  auto owner = volume->mutations();
+  NativeStreamInput source(inputs.path / "raw", 8192);
+  source.rows[0].relative = content_mutation_wire::kPackedStageMember;
+  const auto stopped = ContentMutationOwnerTestAccess::CreatePackedStream(
+      *owner, kInitialPackage, source, volume->content(), nullptr, UINT64_MAX,
+      2);
+  REQUIRE(stopped.receipt.prepared_durable);
+  REQUIRE_FALSE(stopped.receipt.packed_file_published);
+  auto foreign = scratch.path / kInitialPackage;
+  SECTION("Foreign primary") {}
+  SECTION("Foreign companion") { foreign += ".data"; }
+  std::ofstream(foreign, std::ios::binary) << "foreign";
+  const auto reads = source.reads;
+  CHECK(owner->Recover());
+  CHECK_FALSE(owner->ready());
+  CHECK(std::filesystem::is_regular_file(foreign));
+  const std::vector<uint8_t> foreign_bytes{'f', 'o', 'r', 'e', 'i', 'g', 'n'};
+  CHECK(ReadAllBytes(foreign) == foreign_bytes);
+  CHECK(source.reads == reads);
+  CHECK_FALSE(stopped.custody);
 }
 
 TEST_CASE("Interrupted streamed writes recover their exact private stage without input replay",

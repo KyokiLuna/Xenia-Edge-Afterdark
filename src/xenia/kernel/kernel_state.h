@@ -488,6 +488,10 @@ class KernelState {
   // broadcast to the HLE listener cohort of its foreground title.
   void BroadcastNativeTitleNotification(XNotificationID id, uint32_t data,
                                         uint64_t foreground_generation);
+  // XMP is a console-wide service. The HLE SYSTEM cohort includes the stock
+  // music scene. Only public XMP events reach the current HLE title cohort.
+  void BroadcastNativeXmpNotification(XNotificationID id, uint32_t data,
+                                      uint64_t foreground_generation);
 
   util::NativeList* dpc_list() { return &dpc_list_; }
 

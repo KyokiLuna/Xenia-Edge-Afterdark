@@ -456,18 +456,26 @@ VirtualFileSystem::PrepareDeviceRetirement(const std::shared_ptr<Device>& root,
   status = X_STATUS_SUCCESS;
   return plan;
 }
-X_STATUS VirtualFileSystem::CommitDeviceRetirement(DeviceRetirement& plan) {
+X_STATUS VirtualFileSystem::ValidateDeviceRetirement(
+    const DeviceRetirement& plan, bool require_idle) {
   auto lock = global_critical_region_.Acquire();
   if (plan.owner_ != registration_owner_ || plan.committed_ ||
       plan.epoch_ != device_epoch_) { return X_STATUS_INVALID_HANDLE; }
-  const auto claimed_elsewhere = [&](const auto& device) {
+  const auto blocks_retirement = [&](const auto& device) {
     const auto active = device->retirement_owner_.lock();
-    return active && active != plan.closure_owner_;
+    return (active && active != plan.closure_owner_) ||
+           (require_idle && device->has_open_files());
   };
-  if (claimed_elsewhere(plan.root_) ||
-      std::ranges::any_of(plan.devices_, claimed_elsewhere)) {
+  if (blocks_retirement(plan.root_) ||
+      std::ranges::any_of(plan.devices_, blocks_retirement)) {
     return HostStorageError(std::make_error_code(std::errc::device_or_resource_busy));
   }
+  return X_STATUS_SUCCESS;
+}
+X_STATUS VirtualFileSystem::CommitDeviceRetirement(DeviceRetirement& plan) {
+  auto lock = global_critical_region_.Acquire();
+  const auto status = ValidateDeviceRetirement(plan, false);
+  if (XFAILED(status)) { return status; }
   plan.root_->retirement_owner_ = plan.closure_owner_;
   for (const auto& device : plan.devices_) {
     device->retirement_owner_ = plan.closure_owner_;

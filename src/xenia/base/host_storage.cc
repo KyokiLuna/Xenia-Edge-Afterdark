@@ -41,6 +41,9 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+#include <sys/xattr.h>
+#endif
 #include <unistd.h>
 #if XE_PLATFORM_LINUX
 #include <linux/stat.h>
@@ -668,6 +671,14 @@ struct RemovalNode {
   std::vector<RemovalNode> children;
   bool preserve_directory = false;
 };
+ContentPackageChangeTime FileChangeTime(const struct stat& identity) {
+#if XE_PLATFORM_MAC
+  const auto stamp = identity.st_ctimespec;
+#else
+  const auto stamp = identity.st_ctim;
+#endif
+  return {int64_t(stamp.tv_sec), uint32_t(stamp.tv_nsec)};
+}
 bool SameNode(const struct stat& a, const struct stat& b) {
   return a.st_dev == b.st_dev && a.st_ino == b.st_ino &&
          (a.st_mode & S_IFMT) == (b.st_mode & S_IFMT);
@@ -1285,6 +1296,7 @@ class HostStorageFileLease {
   // Set while still under the admission guard, only for a read-only signed
   // VFS member. Its descriptor, not its public pathname, owns subsequent IO.
   mutable bool retained_snapshot_reader = false;
+  mutable bool unlinked_stage = false;
   // Only actual FlushLengthResult under this filesystem's Mutation guard
   // establishes a committed overwrite EOF. Any later write/resize clears it.
   mutable bool clean_overwrite = false;
@@ -1495,10 +1507,12 @@ HostStorageSpace::~HostStorageSpace() = default;
 HostStorageSpace::MutationGuard::MutationGuard(std::unique_ptr<State> state)
     : state_(std::move(state)) {}
 HostStorageSpace::MutationGuard::~MutationGuard() = default;
+bool HostStorageSpace::MutationOwnedByCurrentThread() const noexcept {
+  return state_->guard_thread.load(std::memory_order_acquire) == StorageThreadToken();
+}
 bool HostStorageSpace::MutationGuard::IsOwnedByCurrentThread() const noexcept {
   return state_ && state_->lock.owns_lock() &&
-         state_->owner->state_->guard_thread.load(std::memory_order_acquire) ==
-             StorageThreadToken();
+         state_->owner->MutationOwnedByCurrentThread();
 }
 std::error_code HostStorageSpace::MutationGuard::Admit(uint64_t bound) {
   const auto info = state_->owner->state_->Observe(state_->path);
@@ -3755,12 +3769,13 @@ std::error_code HostStorageRoot::AdmitFormatProjection(
   if (!admitted && admission!=HostStorageGuestProjection::State::GuestAdmission::kSourceUnadmitted) {
     return Error(std::errc::permission_denied);
   }
-  std::error_code error;
-  {
-    auto unlocked=state_->space->TryBegin(path(),error,state_->directory_identity);
-    if (!unlocked) {return error;}
+  // The permit validates the committed marker and owners using actual I/O.
+  // Refuse a recursive mutation guard before that I/O. Unrelated work on
+  // the same filesystem serializes at the real reads and barriers.
+  if (state_->space->MutationOwnedByCurrentThread()) {
+    return Error(std::errc::device_or_resource_busy);
   }
-  error=Validate();
+  auto error=Validate();
   if (!error) {error=HostStorageProtection::ProjectionCurrent(*projection);}
   if (error) {return error;}
   // Actual Handoff/marker/nonce/binding/EX and ready recovered-owner proof all
@@ -4551,7 +4566,8 @@ class PolicyFileHandle final : public FileHandle {
     if (!guard) { return {error, 0}; }
     const auto info = file_->QueryInfo(error);
     if (!info) { return {error ? error : Error(std::errc::io_error), 0}; }
-    if (!info->regular || info->links != 1 || !lease_ ||
+    if (!info->regular || !lease_ ||
+        info->links != (lease_->unlinked_stage ? 0 : 1) ||
         info->filesystem_id != lease_->filesystem || info->file_id != lease_->file) {
       return {Error(std::errc::permission_denied), 0};
     }
@@ -4748,13 +4764,29 @@ std::unique_ptr<FileHandle> HostStorageRoot::ReserveOverwrite(
   return OpenFileInternal(relative, FileAccess::kGenericAll, error, false,
                           true);
 }
+std::unique_ptr<FileHandle> HostStorageRoot::OpenUnlinkedStage(
+    const std::filesystem::path& leaf, std::error_code& error) const {
+  if (!Relative(leaf) || leaf.has_parent_path() || is_guest_private() ||
+      is_recovery_private() || is_profile_intent_private() ||
+      is_content_mutation_private()) {
+    error = Error(std::errc::permission_denied);
+    return {};
+  }
+#if XE_PLATFORM_LINUX && defined(O_TMPFILE)
+  return OpenFileInternal(leaf, FileAccess::kFileWriteData, error, true, false,
+                          false, true, nullptr, nullptr, nullptr, false, true);
+#else
+  error = Error(std::errc::operation_not_supported);
+  return {};
+#endif
+}
 std::unique_ptr<FileHandle> HostStorageRoot::OpenFileInternal(
     const std::filesystem::path& relative, uint32_t access,
     std::error_code& error, bool create_exclusive, bool overwrite,
     bool nonwaiting_admission, bool stage, bool* created,
     HostStorageFailureObservation* diagnostic,
     HostStoragePreparationWait* preparation,
-    bool retained_snapshot_reader) const {
+    bool retained_snapshot_reader, bool unlinked_stage) const {
   HostStorageFailureScope observation{diagnostic,error,2};
   if(diagnostic && !diagnostic->line){diagnostic->root=uint64_t(reinterpret_cast<uintptr_t>(this));
     diagnostic->space=uint64_t(reinterpret_cast<uintptr_t>(state_->space.get()));diagnostic->available|=24;}
@@ -4865,7 +4897,20 @@ std::unique_ptr<FileHandle> HostStorageRoot::OpenFileInternal(
     error = Error(std::errc::device_or_resource_busy); observation.Capture(__LINE__); return {};
   }
   observation.At(3);
-  const int fd = openat(parent.value, leaf.c_str(), flags, 0600);
+  int fd;
+#if XE_PLATFORM_LINUX && defined(O_TMPFILE)
+  if (unlinked_stage) {
+    fd = openat(parent.value, ".", O_TMPFILE | O_WRONLY | O_CLOEXEC, 0600);
+    // Old kernels can report EISDIR when they cannot open O_TMPFILE at all.
+    if (fd < 0 && (errno == EISDIR || errno == EINVAL)) {
+      error = Error(std::errc::operation_not_supported);
+      observation.Capture(__LINE__); return {};
+    }
+  } else
+#endif
+  {
+    fd = openat(parent.value, leaf.c_str(), flags, 0600);
+  }
   if (fd < 0) {
     error = NativeError();
     observation.Capture(__LINE__); return {};
@@ -4947,6 +4992,7 @@ std::unique_ptr<FileHandle> HostStorageRoot::OpenFileInternal(
                                  overwrite || stage, false, ContentPermit());
   lease->identity_pin = std::move(identity_pin);
   lease->retained_snapshot_reader = retained_snapshot_reader;
+  lease->unlinked_stage = unlinked_stage;
   return std::make_unique<PolicyFileHandle>(shared_from_this(), std::move(file),
                                             append, access, std::move(lease));
 #endif
@@ -5002,6 +5048,17 @@ std::error_code HostStorageRoot::Create(const std::filesystem::path& relative,
 }
 std::error_code HostStorageRoot::Remove(const std::filesystem::path& relative,
                                         bool recursive) const {
+  return RemoveInternal(relative, recursive, {});
+}
+std::error_code HostStorageRoot::RemoveRetainedFile(
+    const std::filesystem::path& relative,
+    const std::shared_ptr<const HostStorageFileLease>& retained) const {
+  if (!retained) { return Error(std::errc::invalid_argument); }
+  return RemoveInternal(relative, false, retained);
+}
+std::error_code HostStorageRoot::RemoveInternal(
+    const std::filesystem::path& relative, bool recursive,
+    const std::shared_ptr<const HostStorageFileLease>& permitted) const {
   if (HostStorageProtection::Guest(*this)) {
     if (auto denied = CheckGuestAccess(relative, recursive)) { return denied; }
   }
@@ -5010,7 +5067,21 @@ std::error_code HostStorageRoot::Remove(const std::filesystem::path& relative,
     return Error(std::errc::invalid_argument);
   }
   std::error_code error;
-  auto guard = Mutation(error);
+  std::unique_ptr<HostStorageSpace::MutationGuard> guard;
+  if (permitted && global_critical_region::is_held_by_current_thread()) {
+    // The VFS is checking the same entry for guest handles and publishing its
+    // removal under the namespace lock. Never wait for a competing mutator.
+    if (state_->read_only) { return Error(std::errc::read_only_file_system); }
+    if ((error = Validate())) { return error; }
+    guard = state_->space->TryBegin(state_->path, error, state_->directory_identity);
+    if (guard && (error = Validate())) { return error; }
+    if (guard && is_guest_private() &&
+        (error = HostStorageProtection::PrivateContents(*this, nullptr, true))) {
+      return error;
+    }
+  } else {
+    guard = Mutation(error);
+  }
   if (!guard) {
     return error;
   }
@@ -5026,8 +5097,15 @@ std::error_code HostStorageRoot::Remove(const std::filesystem::path& relative,
   if (fstatat(parent.value, leaf.c_str(), &target, AT_SYMLINK_NOFOLLOW)) {
     return NativeError();
   }
+  if (permitted && (!permitted->active.load(std::memory_order_acquire) ||
+      permitted->namespace_scope || permitted->space != state_->space ||
+      permitted->path != (state_->path / relative).lexically_normal() ||
+      !S_ISREG(target.st_mode) || permitted->filesystem != uint64_t(target.st_dev) ||
+      permitted->file != uint64_t(target.st_ino))) {
+    return Error(std::errc::state_not_recoverable);
+  }
   if (guard->Conflicts(state_->path / relative, S_ISDIR(target.st_mode),
-                       target.st_dev, target.st_ino)) {
+                       target.st_dev, target.st_ino, permitted)) {
     return Error(std::errc::device_or_resource_busy);
   }
   RemovalNode prepared;
@@ -5038,7 +5116,11 @@ std::error_code HostStorageRoot::Remove(const std::filesystem::path& relative,
   if (error) {
     return error;
   }
-  if (RemovalLeaseConflict(*guard, state_->path / relative, prepared)) {
+  if (permitted && (prepared.identity.st_dev != target.st_dev ||
+                    prepared.identity.st_ino != target.st_ino)) {
+    return Error(std::errc::state_not_recoverable);
+  }
+  if (RemovalLeaseConflict(*guard, state_->path / relative, prepared, permitted)) {
     return Error(std::errc::device_or_resource_busy);
   }
   return RemovePrepared(parent.value, prepared);
@@ -5135,13 +5217,37 @@ std::error_code HostStorageRoot::Rename(
     const std::filesystem::path& from, const std::filesystem::path& to,
     bool replace, std::shared_ptr<const HostStorageFileLease> permitted,
     bool* mutation_entered, RenameDestinationPolicy destination_policy) const {
+  return RenameTo(*this, from, to, replace, std::move(permitted),
+                  mutation_entered, destination_policy);
+}
+
+std::error_code HostStorageRoot::RenameTo(
+    const HostStorageRoot& destination, const std::filesystem::path& from,
+    const std::filesystem::path& to, bool replace,
+    std::shared_ptr<const HostStorageFileLease> permitted,
+    bool* mutation_entered, RenameDestinationPolicy destination_policy) const {
   if (HostStorageProtection::Guest(*this)) {
     if (auto denied = CheckGuestAccess(from, true)) { return denied; }
-    if (auto denied = CheckGuestAccess(to, true)) { return denied; }
   }
-  if (is_profile_intent_private() || is_content_mutation_private()) { return Error(std::errc::permission_denied); }
+  if (HostStorageProtection::Guest(destination)) {
+    if (auto denied = destination.CheckGuestAccess(to, true)) { return denied; }
+  }
+  if (is_profile_intent_private() || is_content_mutation_private() ||
+      destination.is_profile_intent_private() || destination.is_content_mutation_private()) {
+    return Error(std::errc::permission_denied);
+  }
+  if (this != &destination) {
+    if (destination.read_only()) { return Error(std::errc::read_only_file_system); }
+    if (auto error = CheckContentPreparationPeer(destination)) { return error; }
+    if (!destination.ContentNamespaceReady(to, true)) {
+      return Error(std::errc::device_or_resource_busy);
+    }
+  }
   if (is_recovery_private() &&
-      (!RecoveryLeaf(from.string()) || !RecoveryLeaf(to.string()))) {
+      !RecoveryLeaf(from.string())) {
+    return Error(std::errc::permission_denied);
+  }
+  if (destination.is_recovery_private() && !RecoveryLeaf(to.string())) {
     return Error(std::errc::permission_denied);
   }
   if (!Relative(from) || !Relative(to)) {
@@ -5152,6 +5258,7 @@ std::error_code HostStorageRoot::Rename(
   if (!guard) {
     return error;
   }
+  if (this != &destination && (error = destination.Validate())) { return error; }
   error = guard->Admit(kMetadataAllowance);
   if (error) {
     return error;
@@ -5164,7 +5271,7 @@ std::error_code HostStorageRoot::Rename(
   if (a.value < 0) {
     return error;
   }
-  auto b = Parent(state_->directory, to, second, error);
+  auto b = Parent(destination.state_->directory, to, second, error);
   if (b.value < 0) {
     return error;
   }
@@ -5207,7 +5314,7 @@ std::error_code HostStorageRoot::Rename(
     }
   }
   if (destination_exists &&
-      guard->Conflicts(state_->path / to, S_ISDIR(info.st_mode), info.st_dev,
+      guard->Conflicts(destination.state_->path / to, S_ISDIR(info.st_mode), info.st_dev,
                        info.st_ino)) {
     return Error(std::errc::device_or_resource_busy);
   }
@@ -5221,8 +5328,71 @@ std::error_code HostStorageRoot::Rename(
       return NativeError();
     }
   }
-  guard->Moved(permitted, state_->path / to);
+  guard->Moved(permitted, destination.state_->path / to);
   return {};
+#endif
+}
+
+std::error_code HostStorageRoot::PublishUnlinkedStage(
+    const std::filesystem::path& leaf, std::unique_ptr<FileHandle>& stage) const {
+#if XE_PLATFORM_LINUX && defined(O_TMPFILE)
+  if (!stage || !Relative(leaf) || leaf.has_parent_path()) {
+    return Error(std::errc::invalid_argument);
+  }
+  const auto lease = stage->storage_lease();
+  if (!lease || !lease->unlinked_stage ||
+      !lease->active.load(std::memory_order_acquire) ||
+      lease->space != state_->space ||
+      lease->namespace_origin != state_->directory_identity ||
+      lease->namespace_entry != leaf) {
+    return Error(std::errc::permission_denied);
+  }
+  if (HostStorageProtection::Guest(*this)) {
+    if (auto denied = CheckGuestAccess(leaf, true)) { return denied; }
+  }
+  if (!ContentNamespaceReady(leaf, true)) {
+    return Error(std::errc::device_or_resource_busy);
+  }
+  std::error_code error;
+  auto guard = Mutation(error);
+  if (!guard) { return error; }
+  if ((error = guard->Admit(kMetadataAllowance))) { return error; }
+  const auto info = stage->QueryInfo(error);
+  if (!info) { return error ? error : Error(std::errc::io_error); }
+  if (!info->regular || info->links || info->filesystem_id != lease->filesystem ||
+      info->file_id != lease->file) {
+    return Error(std::errc::state_not_recoverable);
+  }
+  if (guard->Conflicts(lease->path, false, info->filesystem_id, info->file_id,
+                       lease)) {
+    return Error(std::errc::device_or_resource_busy);
+  }
+  const auto name = leaf.string();
+  std::string actual;
+  bool exists = false;
+  error = SnapshotLeaf(state_->directory, name, actual, exists);
+  if (error) { return error; }
+  if (exists) { return Error(std::errc::file_exists); }
+
+  const int fd = int(stage->native_handle());
+  // AT_EMPTY_PATH can require elevated capabilities. The alternate source
+  // is this process's own retained descriptor, with symlink traversal
+  // confined to procfs. The destination remains the pinned volume descriptor.
+  if (linkat(fd, "", state_->directory, name.c_str(), AT_EMPTY_PATH)) {
+    if (errno != ENOENT && errno != EPERM && errno != EACCES) {
+      return NativeError();
+    }
+    const auto descriptor = "/proc/self/fd/" + std::to_string(fd);
+    if (linkat(AT_FDCWD, descriptor.c_str(), state_->directory, name.c_str(),
+               AT_SYMLINK_FOLLOW)) {
+      return NativeError();
+    }
+  }
+  guard.reset();
+  stage.reset();
+  return {};
+#else
+  return Error(std::errc::operation_not_supported);
 #endif
 }
 
@@ -8785,6 +8955,97 @@ std::error_code HostStorageRoot::CheckContentPreparationPeer(const HostStorageRo
 #endif
   return {};
 }
+bool HostStorageRoot::IsCacheImportStage(std::string_view leaf) {
+  constexpr std::string_view prefix = "cache-import-";
+  constexpr std::string_view suffix = ".stage";
+  return leaf.size() == prefix.size() + 32 + suffix.size() &&
+      leaf.starts_with(prefix) && leaf.ends_with(suffix) &&
+      content_mutation_wire::ValidNonce(leaf.substr(prefix.size(), 32));
+}
+
+namespace {
+constexpr char kCacheImportCustody[] = "user.xenia.cache-import-v1";
+constexpr size_t kCacheImportCustodyBytes = 56;
+}
+
+std::error_code HostStorageRoot::MarkCacheImportStage(
+    const FileHandle& file, std::span<const uint8_t> marker) const {
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  const auto lease = file.storage_lease();
+  if (!lease || lease->space != state_->space ||
+      lease->namespace_origin != state_->directory_identity ||
+      !IsCacheImportStage(lease->path.filename().string()) ||
+      marker.size() != kCacheImportCustodyBytes) {
+    return Error(std::errc::permission_denied);
+  }
+  std::error_code error;
+  auto guard = Mutation(error);
+  if (!guard) { return error; }
+  if ((error = guard->Admit(kMetadataAllowance))) { return error; }
+  const int fd = int(file.native_handle());
+  struct stat held, named;
+  const auto leaf = lease->path.filename().string();
+  if (fstat(fd, &held) || fstatat(state_->directory, leaf.c_str(), &named, AT_SYMLINK_NOFOLLOW)) {
+    return NativeError();
+  }
+  if (!SameNode(held, named) || !S_ISREG(held.st_mode) || held.st_nlink != 1 ||
+      held.st_size != 0 || uint64_t(held.st_dev) != lease->filesystem ||
+      uint64_t(held.st_ino) != lease->file) {
+    return Error(std::errc::state_not_recoverable);
+  }
+#if XE_PLATFORM_MAC
+  const int marked = fsetxattr(fd, kCacheImportCustody, marker.data(),
+                              marker.size(), 0, XATTR_CREATE);
+#else
+  const int marked = fsetxattr(fd, kCacheImportCustody, marker.data(),
+                              marker.size(), XATTR_CREATE);
+#endif
+  if (marked || SyncStorage(fd) || SyncStorage(state_->directory)) {
+    return NativeError();
+  }
+  return {};
+#else
+  return Error(std::errc::operation_not_supported);
+#endif
+}
+
+std::error_code HostStorageRoot::RecoverCacheImportStage(
+    const std::filesystem::path& leaf, uint64_t file,
+    std::span<const uint8_t> marker) const {
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  if (leaf.has_parent_path() || !IsCacheImportStage(leaf.string()) ||
+      marker.size() != kCacheImportCustodyBytes) {
+    return Error(std::errc::invalid_argument);
+  }
+  std::error_code error;
+  auto stage = OpenFile(leaf, FileAccess::kFileReadData, error);
+  if (!stage) { return error; }
+  const auto info = stage->QueryInfo(error);
+  if (!info) { return error ? error : Error(std::errc::io_error); }
+  if (!info->regular || info->links != 1 || info->file_id != file ||
+      info->filesystem_id != state_->device) {
+    return Error(std::errc::state_not_recoverable);
+  }
+  std::array<uint8_t, kCacheImportCustodyBytes> bytes;
+  const int fd = int(stage->native_handle());
+#if XE_PLATFORM_MAC
+  const auto count = fgetxattr(fd, kCacheImportCustody, bytes.data(),
+                               bytes.size(), 0, 0);
+  if (count < 0 && errno == ENOATTR) { return {}; }
+#else
+  const auto count = fgetxattr(fd, kCacheImportCustody, bytes.data(), bytes.size());
+  if (count < 0 && errno == ENODATA) { return {}; }
+#endif
+  // A detached or foreign file has no custody proof. Preserve its bytes,
+  // including a zero-byte stage stopped before admission.
+  if (count < 0) { return errno == ERANGE ? std::error_code{} : NativeError(); }
+  if (size_t(count) != bytes.size() || !std::ranges::equal(bytes, marker)) { return {}; }
+  error = RemoveRetainedFile(leaf, stage->storage_lease());
+  return error ? error : FlushDirectory();
+#else
+  return Error(std::errc::operation_not_supported);
+#endif
+}
 std::optional<FileHandleInfo> HostStorageRoot::ObservePreparationArtifact(
     const std::filesystem::path& relative, std::error_code& error) const {
   error.clear();
@@ -8883,12 +9144,13 @@ HostStorageRoot::ListContentStageDirectories(std::error_code& error) const {
     std::string_view leaf(row->d_name);
     if (leaf == "." || leaf == "..") { continue; }
     const bool profile_cache = content_mutation_wire::IsAvatarCacheStageLeaf(leaf);
+    const bool cache_import = IsCacheImportStage(leaf);
     const bool preserved = leaf.size() == 44 && leaf.starts_with("preserved-") &&
         (leaf.ends_with("-d") || leaf.ends_with("-h")) &&
         std::all_of(leaf.begin()+10,leaf.begin()+42,[](char c) {
           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
         });
-    if (++entries > 8192 || (!profile_cache && !preserved && (leaf.size() != 44 || !leaf.starts_with("package-") ||
+    if (++entries > 8192 || (!profile_cache && !preserved && !cache_import && (leaf.size() != 44 || !leaf.starts_with("package-") ||
         !leaf.ends_with(".tmp") || !std::all_of(leaf.begin()+8, leaf.begin()+40,
           [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); })))) {
       error = Error(std::errc::state_not_recoverable); break;
@@ -8897,7 +9159,7 @@ HostStorageRoot::ListContentStageDirectories(std::error_code& error) const {
     if (fstatat(dirfd(stream), row->d_name, &info, AT_SYMLINK_NOFOLLOW)) {
       error = NativeError(); break;
     }
-    const bool expected_directory = !preserved || leaf.ends_with("-d");
+    const bool expected_directory = !cache_import && (!preserved || leaf.ends_with("-d"));
     if ((expected_directory ? !S_ISDIR(info.st_mode) : (!S_ISREG(info.st_mode) || info.st_nlink != 1)) ||
         uint64_t(info.st_dev) != state_->device ||
         (!preserved && (info.st_uid != geteuid() || (info.st_mode & 077)))) {
@@ -9078,6 +9340,51 @@ std::shared_ptr<HostStorageRoot> HostStorageRoot::ReserveContentIo(
   error = Error(std::errc::operation_not_supported); return {};
 #endif
 }
+std::error_code HostStorageRoot::CheckReservedRawPackage(
+    const std::filesystem::path& package,
+    const FileHandleInfo& expected) const {
+  const auto& permit = ContentPermit();
+  if (!permit || !permit->namespace_scope ||
+      !permit->active.load(std::memory_order_acquire) || !Relative(package) ||
+      permit->path != path() / package) {
+    return Error(std::errc::permission_denied);
+  }
+  std::error_code error;
+  auto guard = Mutation(error);
+  if (!guard) {
+    return error;
+  }
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  std::string leaf;
+  auto parent = Parent(state_->directory, package, leaf, error);
+  if (parent.value < 0) {
+    return error;
+  }
+  if (!permit->namespace_origin) {
+    return Error(std::errc::permission_denied);
+  }
+  struct stat parent_info;
+  struct stat named;
+  if (fstat(parent.value, &parent_info) ||
+      fstatat(parent.value, leaf.c_str(), &named, AT_SYMLINK_NOFOLLOW)) {
+    return NativeError();
+  }
+  if (!permit->namespace_origin->MatchesNativeDirectory(parent_info.st_dev,
+                                                        parent_info.st_ino) ||
+      !SameSnapshotInfo(SnapshotInfo(named), expected)) {
+    return Error(std::errc::state_not_recoverable);
+  }
+  std::string actual;
+  bool exists = false;
+  error = SnapshotLeaf(parent.value, leaf + ".data", actual, exists);
+  if (!error && exists) {
+    error = Error(std::errc::operation_not_supported);
+  }
+  return error;
+#else
+  return Error(std::errc::operation_not_supported);
+#endif
+}
 void HostStorageRoot::ReleaseContentNamespace() const {
   const auto& permit = ContentPermit();
   if (permit && permit->namespace_scope) {
@@ -9167,9 +9474,168 @@ std::error_code CheckInitialContentTree(const RemovalNode&,
     std::span<const ContentPackageInitialEntry>, HostStorageSpace::MutationGuard&,
     const std::filesystem::path&, std::shared_ptr<const HostStorageFileLease>,
     const std::shared_ptr<const HostStorageDirectoryIdentity>&,
-    const std::filesystem::path&, bool);
+    const std::filesystem::path&, bool, int root_parent = -1,
+    std::vector<ContentPackageChangeTime>* change_times = nullptr);
 }
 #endif
+HostStorageDurableObservation HostStorageRoot::CommitPackedContent(
+    const HostStorageRoot& companion, const HostStorageRoot& staged,
+    const std::filesystem::path& package,
+    std::span<const ContentPackageInitialEntry> initial, bool allow_publish,
+    bool& published) const {
+  published = false;
+  const auto& primary_permit = ContentPermit();
+  const auto& companion_permit = companion.ContentPermit();
+  auto sibling = package;
+  sibling += ".data";
+  if (!primary_permit || !companion_permit || !Relative(package) ||
+      !primary_permit->namespace_origin ||
+      !companion_permit->namespace_origin || !primary_permit->namespace_scope ||
+      !companion_permit->namespace_scope ||
+      !primary_permit->active.load(std::memory_order_acquire) ||
+      !companion_permit->active.load(std::memory_order_acquire) ||
+      primary_permit->path != path() / package ||
+      companion_permit->path != path() / sibling || !staged.state_->parent ||
+      staged.is_guest_private() || initial.size() != 2 ||
+      !initial.front().entry.directory ||
+      !initial.front().entry.relative.empty() ||
+      initial.back().entry.directory ||
+      initial.back().entry.relative !=
+          content_mutation_wire::kPackedStageMember) {
+    return {Error(std::errc::permission_denied)};
+  }
+  auto error = staged.Validate();
+  if (!error) {
+    error = companion.Validate();
+  }
+  if (error) {
+    return {error};
+  }
+  if (staged.state_->space != state_->space ||
+      companion.state_->space != state_->space) {
+    return {Error(std::errc::cross_device_link)};
+  }
+  auto guard = Mutation(error);
+  if (!guard) {
+    return {error};
+  }
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  if (staged.state_->device != state_->device ||
+      staged.state_->mount.id != state_->mount.id ||
+      staged.state_->inode != initial.front().entry.file) {
+    return {Error(std::errc::state_not_recoverable)};
+  }
+  std::string leaf;
+  auto parent = Parent(state_->directory, package, leaf, error);
+  if (parent.value < 0) {
+    return {error};
+  }
+  struct stat target_parent;
+  if (fstat(parent.value, &target_parent)) {
+    return {NativeError()};
+  }
+  if (!primary_permit->namespace_origin->MatchesNativeDirectory(
+          target_parent.st_dev, target_parent.st_ino) ||
+      !companion_permit->namespace_origin->MatchesNativeDirectory(
+          target_parent.st_dev, target_parent.st_ino)) {
+    return {Error(std::errc::state_not_recoverable)};
+  }
+  std::string actual;
+  bool exists = false;
+  error =
+      SnapshotLeaf(parent.value, sibling.filename().string(), actual, exists);
+  if (error || exists) {
+    return {error ? error : Error(std::errc::file_exists)};
+  }
+  error = SnapshotLeaf(parent.value, leaf, actual, exists);
+  if (error || actual != leaf) {
+    return {error ? error : Error(std::errc::state_not_recoverable)};
+  }
+  if (!exists && !allow_publish) {
+    return {Error(std::errc::state_not_recoverable)};
+  }
+  std::string stage_leaf;
+  auto stage_parent =
+      Parent(staged.state_->parent->state_->directory,
+             staged.path().lexically_relative(staged.state_->parent->path()),
+             stage_leaf, error);
+  if (stage_parent.value < 0) {
+    return {error};
+  }
+  RemovalNode tree;
+  RemovalBudget budget;
+  error = PreflightRemoval(stage_parent.value, stage_leaf, true, state_->device,
+                           state_->mount, tree, &budget);
+  if (error) {
+    return {error};
+  }
+  if (!S_ISDIR(tree.identity.st_mode) ||
+      uint64_t(tree.identity.st_ino) != initial.front().entry.file) {
+    return {Error(std::errc::state_not_recoverable)};
+  }
+  if (exists) {
+    if (!tree.children.empty()) {
+      return {Error(std::errc::state_not_recoverable)};
+    }
+    RemovalNode current;
+    error = PreflightRemoval(parent.value, leaf, false, state_->device,
+                             state_->mount, current);
+    if (error) {
+      return {error};
+    }
+    auto expected = initial.back();
+    expected.entry.relative.clear();
+    error = CheckInitialContentTree(current, std::span(&expected, 1), *guard,
+                                    path() / package, primary_permit,
+                                    directory_identity(), package, true,
+                                    parent.value);
+  } else {
+    error = CheckInitialContentTree(tree, initial, *guard, staged.path(),
+                                    primary_permit, staged.directory_identity(),
+                                    {}, true);
+    if (!error && tree.children.size() != 1) {
+      error = Error(std::errc::state_not_recoverable);
+    }
+    if (!error) {
+      const auto& primary = tree.children.front();
+      struct stat named;
+      if (fstatat(tree.directory.value, primary.name.c_str(), &named,
+                  AT_SYMLINK_NOFOLLOW)) {
+        error = NativeError();
+      } else if (!SameFlushTreeStat(named, primary.identity)) {
+        error = Error(std::errc::state_not_recoverable);
+      }
+    }
+    if (!error) {
+      auto& primary = tree.children.front();
+      error = RenameAtNoReplace(tree.directory.value, primary.name.c_str(),
+                                parent.value, leaf.c_str());
+      if (!error) {
+        primary_permit->filesystem = uint64_t(primary.identity.st_dev);
+        primary_permit->file = uint64_t(primary.identity.st_ino);
+        primary_permit->identity_pin = std::move(primary.directory);
+        published = true;
+        struct stat installed;
+        if (fstatat(parent.value, leaf.c_str(), &installed,
+                    AT_SYMLINK_NOFOLLOW)) {
+          error = NativeError();
+        } else if (!SameSnapshotInfo(SnapshotInfo(installed),
+                                     SnapshotInfo(primary.identity))) {
+          error = Error(std::errc::state_not_recoverable);
+        }
+      }
+    }
+  }
+  if (!error &&
+      (SyncStorage(parent.value) || SyncStorage(tree.directory.value))) {
+    error = NativeError();
+  }
+  return {error, !error || published, !error};
+#else
+  return {Error(std::errc::operation_not_supported)};
+#endif
+}
+
 std::error_code HostStorageRoot::PublishContentDirectory(
     const HostStorageRoot& staged, uint64_t expected_directory,
     const std::filesystem::path& relative, bool& published) const {
@@ -9641,6 +10107,22 @@ HostStorageContentTree::~HostStorageContentTree() = default;
 const std::vector<ContentPackageTreeEntry>& HostStorageContentTree::entries() const {
   return state_->entries;
 }
+std::vector<ContentPackageChangeTime> HostStorageContentTree::FileChangeTimes() const {
+  std::vector<ContentPackageChangeTime> stamps;
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  stamps.reserve(state_->entries.size());
+  // CaptureContentTree sorted the retained tree in the same parent-first
+  // order as entries(). Retaining these stamps requires no additional I/O.
+  auto visit = [&](auto&& self, const RemovalNode& node) -> void {
+    stamps.push_back(S_ISREG(node.identity.st_mode)
+                         ? FileChangeTime(node.identity)
+                         : ContentPackageChangeTime{});
+    for (const auto& child : node.children) { self(self, child); }
+  };
+  visit(visit, state_->retained);
+#endif
+  return stamps;
+}
 const FileHandleInfo& HostStorageContentTree::top_info() const { return state_->top_info; }
 const std::filesystem::path& HostStorageContentTree::relative() const { return state_->relative; }
 void HostStorageContentTree::BindIdentity(
@@ -9688,6 +10170,11 @@ std::array<uint8_t, 32> DigestOpenedContentFile(FileHandle& file, uint64_t lengt
 }  // namespace
 std::vector<ContentPackageInitialEntry> HostStorageRoot::CaptureInitialContentTree(
     const std::filesystem::path& relative, std::error_code& error) const {
+  return CaptureInitialContentTree(relative, error, nullptr);
+}
+std::vector<ContentPackageInitialEntry> HostStorageRoot::CaptureInitialContentTree(
+    const std::filesystem::path& relative, std::error_code& error,
+    std::vector<ContentPackageChangeTime>* change_times) const {
   auto captured=CaptureContentTree(relative,error);
   if (!captured) { return {}; }
   auto directory=Subroot(relative,false,error);
@@ -9712,7 +10199,8 @@ std::vector<ContentPackageInitialEntry> HostStorageRoot::CaptureInitialContentTr
     }
     result.push_back(std::move(row));
   }
-  const auto observed=ObserveInitialContentDirectory(relative,captured->top_info().file_id,result);
+  const auto observed = ObserveInitialContentDirectory(
+      relative, captured->top_info().file_id, result, change_times);
   error=observed.error;
   return !error && observed.matched && observed.durable ? result
       : std::vector<ContentPackageInitialEntry>{};
@@ -9804,6 +10292,12 @@ std::error_code HostStorageRoot::DiscardStreamHeaderStage(
 HostStorageDurableObservation HostStorageRoot::ObserveInitialContentDirectory(
     const std::filesystem::path& relative,uint64_t expected_directory,
     std::span<const ContentPackageInitialEntry> initial) const {
+  return ObserveInitialContentDirectory(relative, expected_directory, initial, nullptr);
+}
+HostStorageDurableObservation HostStorageRoot::ObserveInitialContentDirectory(
+    const std::filesystem::path& relative, uint64_t expected_directory,
+    std::span<const ContentPackageInitialEntry> initial,
+    std::vector<ContentPackageChangeTime>* change_times) const {
   if (xe::global_critical_region::is_held_by_current_thread() || !Relative(relative) ||
       initial.empty() || initial.front().entry.file!=expected_directory ||
       !initial.front().entry.directory || !initial.front().entry.relative.empty()) {
@@ -9816,8 +10310,10 @@ HostStorageDurableObservation HostStorageRoot::ObserveInitialContentDirectory(
   if (parent.value<0) { return {error}; }
   RemovalNode tree; RemovalBudget budget;
   error=PreflightRemoval(parent.value,leaf,true,state_->device,state_->mount,tree,&budget);
-  if (!error) { error=CheckInitialContentTree(tree,initial,*guard,path()/relative,
-      ContentPermit(),directory_identity(),relative,true); }
+  if (!error) {
+    error = CheckInitialContentTree(tree, initial, *guard, path() / relative,
+        ContentPermit(), directory_identity(), relative, true, -1, change_times);
+  }
   if (!error && SyncStorage(parent.value)) { error=NativeError(); }
   return {error,!error,!error};
 #else
@@ -9916,7 +10412,11 @@ std::error_code RecordedContentTree(const RemovalNode& root,
     const std::filesystem::path& physical,
     std::shared_ptr<const HostStorageFileLease> permit, bool allow_missing,
     const std::shared_ptr<const HostStorageDirectoryIdentity>& query_identity,
-    const std::filesystem::path& query_relative) {
+    const std::filesystem::path& query_relative,
+    std::span<const ContentPackageChangeTime> file_change_times = {}) {
+  if (!file_change_times.empty() && file_change_times.size() != expected.size()) {
+    return Error(std::errc::bad_message);
+  }
   std::map<std::filesystem::path, const ContentPackageTreeEntry*> by_path;
   for (const auto& row : expected) {
     if (!by_path.emplace(row.relative, &row).second) {
@@ -9934,6 +10434,10 @@ std::error_code RecordedContentTree(const RemovalNode& root,
         bool(S_ISDIR(info.st_mode)) != row.directory ||
         (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode)) ||
         (S_ISREG(info.st_mode) && info.st_nlink != 1)) {
+      return Error(std::errc::state_not_recoverable);
+    }
+    if (!file_change_times.empty() && !row.directory &&
+        FileChangeTime(info) != file_change_times[size_t(&row - expected.data())]) {
       return Error(std::errc::state_not_recoverable);
     }
 #if XE_PLATFORM_MAC
@@ -9969,7 +10473,8 @@ std::error_code CheckInitialContentTree(const RemovalNode& root,
     HostStorageSpace::MutationGuard& guard, const std::filesystem::path& physical,
     std::shared_ptr<const HostStorageFileLease> permit,
     const std::shared_ptr<const HostStorageDirectoryIdentity>& query_identity,
-    const std::filesystem::path& query_relative, bool synchronize) {
+    const std::filesystem::path& query_relative, bool synchronize,
+    int root_parent, std::vector<ContentPackageChangeTime>* change_times) {
   if (initial.empty() || initial.size()>content_package_mutation_wire::kMaximumEntries) {
     return Error(std::errc::bad_message);
   }
@@ -9988,6 +10493,7 @@ std::error_code CheckInitialContentTree(const RemovalNode& root,
   }
   if (auto error=RecordedContentTree(root,entries,guard,physical,permit,false,
                                      query_identity,query_relative)) { return error; }
+  if (change_times) { change_times->assign(initial.size(), {}); }
   auto visit=[&](auto&& self,const RemovalNode& node,int parent,
                   const std::filesystem::path& relative)->std::error_code {
     const auto found=by_path.find(relative);
@@ -10016,9 +10522,12 @@ std::error_code CheckInitialContentTree(const RemovalNode& root,
     if (digest!=found->second->digest || !SameFlushTreeStat(before,after)) {
       return Error(std::errc::state_not_recoverable);
     }
+    if (change_times) {
+      (*change_times)[size_t(found->second - initial.data())] = FileChangeTime(after);
+    }
     return synchronize && SyncStorage(actual.value) ? NativeError() : std::error_code{};
   };
-  return visit(visit,root,-1,{});
+  return visit(visit,root,root_parent,{});
 }
 std::error_code OnlyContentPayload(int directory) {
   Fd scan(openat(directory, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
@@ -10274,6 +10783,102 @@ std::error_code RemoveContentTruncate(int parent, const RemovalNode& node,
 }
 }
 #endif
+std::error_code HostStorageRoot::CheckTransferSourceAdmission(
+    const HostStorageContentTree& tree) const {
+  if (global_critical_region::is_held_by_current_thread()) {
+    return Error(std::errc::operation_not_permitted);
+  }
+  if (!tree.identity() || !tree.state_->admission_root) {
+    return Error(std::errc::permission_denied);
+  }
+  if (retiring() || tree.admission_retired() || tree.identity()->retiring()) {
+    return Error(std::errc::no_such_device);
+  }
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  const auto& origin = tree.state_->root->state_;
+  const auto& permit = ContentPermit();
+  if (origin->device != state_->device || origin->inode != state_->inode ||
+      origin->mount.id != state_->mount.id || path() != tree.state_->root->path() ||
+      !permit || !permit->namespace_scope || !permit->exclusive ||
+      !permit->active.load(std::memory_order_acquire) ||
+      permit->path != (path() / tree.relative()).lexically_normal()) {
+    return Error(std::errc::permission_denied);
+  }
+  return {};
+#else
+  return Error(std::errc::operation_not_supported);
+#endif
+}
+
+std::error_code HostStorageRoot::CheckTransferSource(
+    const HostStorageContentTree& tree) const {
+  auto error = CheckTransferSourceAdmission(tree);
+  if (error) { return error; }
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  error = tree.identity()->CheckCurrent();
+  if (error) { return error; }
+  auto guard = Mutation(error);
+  if (!guard) { return error; }
+  std::string leaf;
+  auto parent = Parent(state_->directory, tree.relative(), leaf, error);
+  if (parent.value < 0) { return error; }
+  error = RevalidateContentTruncate(parent.value, tree.state_->retained, state_->mount);
+  return error ? error : CheckTransferSourceAdmission(tree);
+#else
+  return Error(std::errc::operation_not_supported);
+#endif
+}
+
+std::unique_ptr<FileHandle> HostStorageRoot::OpenTransferSourceFile(
+    const HostStorageContentTree& tree, size_t member, std::error_code& error) const {
+  error = CheckTransferSourceAdmission(tree);
+  if (error) { return {}; }
+#if XE_PLATFORM_LINUX || XE_PLATFORM_MAC
+  const auto& entries = tree.entries();
+  if (member >= entries.size()) {
+    error = Error(std::errc::invalid_argument);
+    return {};
+  }
+  const auto& entry = entries[member];
+  if (entry.directory) {
+    error = Error(std::errc::is_a_directory);
+    return {};
+  }
+  // The existing tree census sorted every child list. Walk the captured
+  // member by index and exact component spelling, never by a guest path.
+  const RemovalNode* node = &tree.state_->retained;
+  for (const auto& part : entry.relative) {
+    const auto& name = part.native();
+    const auto found = std::lower_bound(node->children.begin(), node->children.end(), name,
+        [](const RemovalNode& child, const auto& name) { return child.name < name; });
+    if (found == node->children.end() || found->name != name) {
+      error = Error(std::errc::state_not_recoverable);
+      return {};
+    }
+    node = &*found;
+  }
+  const auto relative = entry.relative.empty() ? tree.relative() : tree.relative() / entry.relative;
+  auto file = OpenFile(relative, FileAccess::kFileReadData, error);
+  if (!file) { return {}; }
+  struct stat opened;
+  if (fstat(int(file->native_handle()), &opened)) {
+    error = NativeError();
+    return {};
+  }
+  if (!SameFlushTreeStat(opened, node->identity)) {
+    error = Error(std::errc::state_not_recoverable);
+    return {};
+  }
+  error = CheckTransferSourceAdmission(tree);
+  if (error) { return {}; }
+  return file;
+#else
+  static_cast<void>(member);
+  error = Error(std::errc::operation_not_supported);
+  return {};
+#endif
+}
+
 std::error_code HostStorageRoot::QuarantineContentPackage(
     const content_package_mutation_wire::Record& record,
     const HostStorageRoot& operation) const {
@@ -10321,7 +10926,10 @@ std::error_code HostStorageRoot::QuarantineContentPackage(
     error = RecordedContentTree(actual, record.before, *guard,
         exists ? path() / record.package : operation.path() / "payload",
         permit, false, exists ? directory_identity() : operation.directory_identity(),
-        exists ? record.package : std::filesystem::path("payload"));
+        exists ? record.package : std::filesystem::path("payload"),
+        record.move_destination
+            ? std::span(record.move_destination->source_change_times)
+            : std::span<const ContentPackageChangeTime>{});
   }
   if (error) { return error; }
   if (exists) {
@@ -10397,7 +11005,10 @@ std::error_code HostStorageRoot::RetireContentPackage(
     if (!error) {
       error = RecordedContentTree(actual, record.before, *guard,
           operation.path() / "payload", permit, true,
-          operation.directory_identity(), "payload");
+          operation.directory_identity(), "payload",
+          record.move_destination
+              ? std::span(record.move_destination->source_change_times)
+              : std::span<const ContentPackageChangeTime>{});
     }
     if (!error) { error = RemovePrepared(operation.state_->directory, actual); }
     // Close retained O_PATH/regular/directory descriptors BEFORE returning a

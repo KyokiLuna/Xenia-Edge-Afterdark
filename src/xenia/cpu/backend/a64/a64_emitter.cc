@@ -121,6 +121,7 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
 
   current_guest_function_ = function->address();
   dash_import_return_offset_ = 0;
+  dash_import_secondary_return_offset_ = 0;
   guest_tlb_ = processor_->memory()->guest_tlbs_active();
 
   // Reset state.
@@ -153,6 +154,8 @@ bool A64Emitter::Emit(GuestFunction* function, hir::HIRBuilder* builder,
   // Emplace the code into the code cache.
   *out_code_address = Emplace(func_info, function);
   function->set_dash_import_return_offset(dash_import_return_offset_);
+  function->set_dash_import_secondary_return_offset(
+      dash_import_secondary_return_offset_);
   *out_code_size = func_info.code_size.total;
 
   // Copy source map.
@@ -999,7 +1002,9 @@ void A64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
       // Pass the next call's guest return address in x0.
       ldr(x0, ptr(sp, static_cast<uint32_t>(StackLayout::GUEST_CALL_RET_ADDR)));
       blr(x9);
-      if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
+      if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT_SECONDARY) {
+        dash_import_secondary_return_offset_ = static_cast<uint32_t>(getSize());
+      } else if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
         dash_import_return_offset_ = static_cast<uint32_t>(getSize());
       }
       synchronize_stack_on_next_instruction_ = true;
@@ -1056,7 +1061,9 @@ void A64Emitter::Call(const hir::Instr* instr, GuestFunction* function) {
   } else {
     ldr(x0, ptr(sp, static_cast<uint32_t>(StackLayout::GUEST_CALL_RET_ADDR)));
     blr(x9);
-    if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
+    if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT_SECONDARY) {
+      dash_import_secondary_return_offset_ = static_cast<uint32_t>(getSize());
+    } else if (instr->flags & hir::CALL_WITNESS_DASH_IMPORT) {
       dash_import_return_offset_ = static_cast<uint32_t>(getSize());
     }
     synchronize_stack_on_next_instruction_ = true;

@@ -17,6 +17,7 @@ namespace util { class GuestIoNativeMediaFactoryScope; }
 namespace xam { class SelectedMediaSourceProof; class SelectedMediaUse; }
 class KernelState;
 class NativeContentStorageDriver;
+class UserModule;
 class XThread;
 class XObject;
 class XFile;
@@ -154,6 +155,21 @@ class NativeMediaService final : public std::enable_shared_from_this<NativeMedia
   bool RetireDashTitleRead(const std::shared_ptr<DashTitleRead>&) noexcept;
   static bool DispatchDashQueryInit(void*, uint32_t caller, uint64_t foreground_generation,
                                     uint64_t module_generation) noexcept;
+  static bool DispatchDashMusicControl(void*, const NativeMediaDashMusicControl::Site&,
+      uint32_t sp, const std::array<uint32_t, 5>&, const object_ref<UserModule>&) noexcept;
+  static void DispatchDashMusicSetup(void*, const NativeMediaDashMusicSetup::Site&,
+      uint32_t sp, const std::array<uint32_t, 6>&, const object_ref<UserModule>&) noexcept;
+  static void DispatchDashMusicPlaylist(void*, uint32_t message, uint32_t payload,
+      uint32_t handle, const object_ref<UserModule>&) noexcept;
+  static void ReadDashMusicPlaylist(void*, const std::array<uint32_t, 6>&,
+      const object_ref<UserModule>&) noexcept;
+  static void DispatchDashMusicProcessCall(void*, const NativeXmsgProvenance::FrameFact&,
+      const NativeMediaDashMusicTransport::Site&, const std::array<uint32_t, 4>&,
+      const object_ref<UserModule>&) noexcept;
+  static void DispatchDashMusicStatus(void*, const NativeMediaDashMusicStatus::Site&,
+      uint32_t payload, const object_ref<UserModule>&) noexcept;
+  static void RetireDashMusicProcessCall(KernelState*,
+      const NativeXmsgProvenance::Capture&) noexcept;
   static bool DispatchDashSourceList(void*, const cpu::GuestFunction&,
       std::unique_ptr<NativeXmsgProvenance::DashImportBranch>) noexcept;
   static void RetireDashSourceList(KernelState*, const NativeXmsgProvenance::Capture&) noexcept;

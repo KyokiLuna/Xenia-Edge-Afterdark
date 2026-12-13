@@ -222,6 +222,10 @@ static void NativeMediaDashReturn(PPCContext* c,void* cut,void*) {
   xe::kernel::NativeMediaService::ObserveImportedProviderReturn(
       c,static_cast<uint32_t>(reinterpret_cast<uintptr_t>(cut)));
 }
+static void NativeMediaProviderReturn(PPCContext* c, void*, void*) {
+  xe::kernel::NativeMediaService::ObserveImportedProviderReturn(
+      c, static_cast<uint32_t>(c->scratch));
+}
 static void NativeContentResolveProducer(PPCContext* c,void*,void*) {
   xe::kernel::NativeContentResolve::ObserveProducerInstruction(c,
       xe::kernel::NativeContentResolve::kProducerInstruction);
@@ -324,7 +328,7 @@ bool PPCFrontend::Initialize() {
   builtins_.native_media_dash_return[0]=processor_->DefineBuiltin(
       "NativeMediaDashRowReturn",NativeMediaDashReturn,reinterpret_cast<void*>(0x818631C4),nullptr);
   builtins_.native_media_dash_return[1]=processor_->DefineBuiltin(
-      "NativeMediaDashBackendReturn",NativeMediaDashReturn,reinterpret_cast<void*>(0x8170676C),nullptr);
+      "NativeMediaProviderReturn", NativeMediaProviderReturn, nullptr, nullptr);
   const auto& dash_read = xe::kernel::NativeMediaTitleReadOrdinal::kCuts;
   static_assert(std::size(dash_read) == std::extent_v<decltype(builtins_.native_media_dash_read)>);
   if (xe::kernel::NativeXmsgProvenance::kDashTitleReadOwnsRetirement) {

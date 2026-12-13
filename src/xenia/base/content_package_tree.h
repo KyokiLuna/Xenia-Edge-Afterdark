@@ -35,6 +35,11 @@ struct ContentPackageTreeEntry {
   bool directory = false;
   bool operator==(const ContentPackageTreeEntry&) const = default;
 };
+struct ContentPackageChangeTime {
+  int64_t seconds = 0;
+  uint32_t nanoseconds = 0;
+  bool operator==(const ContentPackageChangeTime&) const = default;
+};
 // Detached initial bytes, not storage authority. Explicit parents precede
 // children; the implicit package root is not a caller-provided member.
 struct ContentPackageInitialMember {
@@ -58,6 +63,9 @@ class ContentPackageStreamSource {
   virtual FileIoResult Read(size_t member, uint64_t offset,
                            std::span<uint8_t> output) = 0;
   virtual std::error_code CheckCurrent() const = 0;
+  // After the last read, before the destination can record a complete intent.
+  // A producer may defer its whole-source proof to this boundary.
+  virtual std::error_code CheckCompleteRead() { return CheckCurrent(); }
 };
 // Authenticated prepared-tree data. Native IDs/stamps come from actual staged
 // files; digests bind complete regular bytes, directories have a zero digest.
@@ -222,6 +230,7 @@ class HostStorageContentTree final {
                     std::shared_ptr<const HostStorageRoot> admission_root);
   const std::shared_ptr<const ManagedDeviceIdentity>& identity() const;
   bool admission_retired() const;
+  std::vector<ContentPackageChangeTime> FileChangeTimes() const;
   std::unique_ptr<State> state_;
 };
 }  // namespace xe::filesystem

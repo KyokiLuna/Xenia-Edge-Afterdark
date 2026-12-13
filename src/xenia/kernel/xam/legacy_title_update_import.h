@@ -16,16 +16,28 @@
 #include <system_error>
 
 namespace xe::filesystem {
+class ContentMutationOwner;
 class FileHandle;
 class HostStorageRoot;
 struct RetainedFileMetadata;
 }  // namespace xe::filesystem
 
+namespace xe::vfs {
+class Entry;
+}  // namespace xe::vfs
+
 namespace xe::kernel::xam {
+
+struct LegacyTitleUpdateName;
+
+// Validate the version claim in a packed XEX delta member without loading
+// code into the guest or reopening the package. Only its header is read.
+bool LegacyTitleUpdateMemberMatches(const LegacyTitleUpdateName& name,
+                                    vfs::Entry& member);
 
 struct LegacyTitleUpdateImportReceipt {
   std::error_code error;
-  std::filesystem::path retained_stage;
+  bool recovery_pending = false;
   uint64_t copied_bytes = 0;
   bool published = false;
   bool durable = false;
@@ -34,14 +46,15 @@ struct LegacyTitleUpdateImportReceipt {
 // The caller owns cache registration and has validated the STFS package,
 // title and update metadata using the same retained input handle. Publish a
 // single intact file, with no replace right in the guest's ASCII namespace.
-// A failed or uncertain stage is returned so that only its actual owner can
-// recover it. Its name cannot be matched by the stock title-update lookup.
+// On filesystems without anonymous staging, the managed volume retains
+// custody in its private namespace for cancellation and restart recovery.
 LegacyTitleUpdateImportReceipt PublishLegacyTitleUpdateCacheFile(
     const filesystem::HostStorageRoot& cache, std::string_view filename,
     filesystem::FileHandle& input,
     const filesystem::RetainedFileMetadata& metadata,
     const std::atomic<bool>* canceled = nullptr,
-    std::atomic<uint64_t>* progress = nullptr);
+    std::atomic<uint64_t>* progress = nullptr,
+    filesystem::ContentMutationOwner* owner = nullptr);
 
 }  // namespace xe::kernel::xam
 

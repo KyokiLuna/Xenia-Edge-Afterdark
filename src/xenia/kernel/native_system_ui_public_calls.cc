@@ -99,6 +99,11 @@ constexpr NativeSystemUiPublicCallProfile profiles[] = {
      "ef40a4e1184a2f8726b03756fc5a6033df8ca7ff4105ed3b5f824ad0d515054d", 2,
      0, NativeSystemPublicFamily::kProfileCreation,
      kOwnedSystemRuntime | kNativeTaskTransport | kPersistentProfileProvider},
+    {NativeSystemUiPublicCall::kProfileLoadAccount,
+     "native-public-profile-load-account", 0x816DB020, 88,
+     "9e3ae3e2f661453727ce01c465863a9442315657e570dca2fe34580b45b80cfe", 3,
+     1u << 1, NativeSystemPublicFamily::kProfileAccount,
+     kOwnedSystemRuntime | kNativeTaskTransport | kPersistentProfileProvider},
     {NativeSystemUiPublicCall::kGetPackageExperienceMode,
      "native-public-package-experience-mode", 0x816E9AC0, 156,
      "7b71588db0590502ec69c1b03a91a4d06d67444b0bb1899be2003bed0575cbdf", 1,
@@ -252,6 +257,7 @@ bool NativeSystemPublicFamilyRouteEnabled(NativeSystemPublicFamily family) {
          family == NativeSystemPublicFamily::kPackageManager ||
          family == NativeSystemPublicFamily::kProfileCreation ||
          family == NativeSystemPublicFamily::kProfileSync ||
+         family == NativeSystemPublicFamily::kProfileAccount ||
          family == NativeSystemPublicFamily::kImageCodec ||
          family == NativeSystemPublicFamily::kRequestWorkspace;
 }
@@ -396,6 +402,9 @@ bool NativeSystemUiPublicArgumentsValid(NativeSystemUiPublicCall call,
            arguments[1] - 1 <= UINT32_MAX - arguments[0] &&
            arguments[3] - 1 <= UINT32_MAX - arguments[2] &&
            !arguments[4] && !arguments[5] && !arguments[6];
+  }
+  if (call == NativeSystemUiPublicCall::kProfileLoadAccount) {
+    return arguments[1] && arguments[2] && !(arguments[2] & 3);
   }
   if (call == NativeSystemUiPublicCall::kSizeRequestWorkspace) {
     // The stock message handler's object register is unused. Its second

@@ -175,6 +175,7 @@ class ProfileManager {
   ~ProfileManager();
   void InitializeProfiles();
   void InitializeProfiles(const ProfileRelaunchRoster* relaunch);
+  void InitializeProfiles(const ProfileRelaunchRoster* relaunch, bool local_only);
   // Called after guest/native title work stops and before the Kernel retires.
   ProfileRelaunchRoster CaptureRelaunchRoster() const;
   // Advisory scalar observations only; no admission, lookup, or guest IO.
@@ -372,6 +373,15 @@ class ProfileManager {
   // borrowed cached Account pointer. IO runs outside profile/namespace locks.
   std::shared_ptr<const ProfileAccountSnapshot> CaptureDurableAccount(
       uint64_t xuid, std::error_code&);
+  // Hold the exact device's Account policy through the original XAM read,
+  // including its synchronous FE worker. The caller can retain custody if
+  // the original request stops before its result is known.
+  bool WithNativeProfileReadMount(
+      uint32_t device_id, uint64_t xuid,
+      const std::function<void(const ContentSourceState&,
+          const std::shared_ptr<const ProfileSettingsReadUse>&)>& read);
+  X_STATUS RepairLegacyProfileForNativeRead(
+      const ContentSourceState&, uint64_t xuid, const LegacyProfileMetadataProducer&);
   std::shared_ptr<const NativeLogonAccountInputs> PrepareNativeLogonAccounts(
       std::error_code&);
 

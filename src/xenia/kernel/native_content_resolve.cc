@@ -19,6 +19,7 @@
 #include "xenia/base/string_util.h"
 #include "xenia/base/utf8.h"
 #include "xenia/cpu/function.h"
+#include "xenia/cpu/export_resolver.h"
 #include "xenia/cpu/guest_call_abi.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/thread_state.h"
@@ -26,6 +27,8 @@
 #include "xenia/kernel/guest_runtime_call_executor.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/native_content_storage_driver.h"
+#include "xenia/kernel/native_content_transfer_dispatch.h"
+#include "xenia/kernel/native_content_transfer_storage.h"
 #include "xenia/kernel/native_import_domain.h"
 #include "xenia/kernel/native_profile_identity_owner.h"
 #include "xenia/kernel/native_system_allocation_authority.h"
@@ -41,6 +44,7 @@
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
 #include "xenia/vfs/device.h"
+#include "xenia/vfs/devices/stfs_xbox.h"
 #include "xenia/vfs/file_open_context.h"
 #include "xenia/vfs/host_storage_errors.h"
 #include "xenia/vfs/virtual_file_system.h"
@@ -70,7 +74,7 @@ constexpr Code codes[] = {
     {0x816A2588, 364, "cb8e83d7817263c223f0ac9719175540bbd78746a39ce1b5a38221550bf953d1"},
     {0x816A26F8, 352, "b1af64f353766148e34db02ed938743371561d2ff3d694bb5a8209e5c205051a"},
     {0x816A2C80, 108, "21da95341366e83781ab2e46696f0c04afa43d71ae7c11f91dc8e108d1b1db94"},
-    {0x81687C00, 880, "9862d7d286364194cceba3ee13536d127657d3e94eae2becafa431c9ad8b02f2"},
+    {NativeContentResolve::kTransferDispatcher, 880, "9862d7d286364194cceba3ee13536d127657d3e94eae2becafa431c9ad8b02f2"},
     {0x8167F988, 384, "b8d2e64b8c7b89c0e7cdf9993cf6028466d3a6c2ff8deeb819797638eeaf6760"},
     {0x8167A500, 176, "275e8fd6ca8ee082e0c760580648a562b0ed53e6410d6af2130e2b20b9364976"},
     {0x8167EFC8, 1524, "f77db4d9de1478747bed257e24a7ddd3b8fa84ca197a38660ae9730e5c0fe49b"},
@@ -79,6 +83,17 @@ constexpr Code codes[] = {
     {0x8167B940, 148, "d465866b9bef046593057c189f8bb6e30974b847b82ffbbc41987d0dd8ef053a"},
     {0x816E0400, 76, "d7e9ee2de20a4d927d5e4642f2801d2e04beb2b0037e18c72d7716e93bc39135"},
 };
+constexpr Code transfer_codes[] = {
+    {NativeContentResolve::kTransferProducer, 236, "3909538daed91556b21625145018330bc1733fe39c48496272d3b3c6a2f9e6d2"},
+    {0x816EEB68, 16, "3490b2f6e1899fb43f1528399c91993107ce934c5bc66c9e857d92ace479e2bb"},
+    {NativeContentResolve::kTransferWorker, 1572, "6dc7d62ffc370f78c1c4cfeb0c599765ade2b53209dfd6a3fa5247c035258dee"},
+};
+constexpr uint32_t kDashboardTransferCaller = 0x922FEEE8;
+constexpr uint32_t kCopyWrapper = 0x816EEB68, kMoveWrapper = 0x816EEB70;
+constexpr uint32_t kTransferRequestWrapper = 0x816A31C8;
+constexpr uint32_t kTransferFrameBytes = 0x2C0, kTransferPacketOffset = 0x50;
+constexpr uint32_t kTransferWorkerFrameBytes = 0x9E0;
+using TransferPacket = std::array<uint8_t, NativeContentTransferRequest::kPacketBytes>;
 std::optional<uint32_t> Pointer(uint64_t value) {
   const auto low=uint32_t(value);
   return value==low || value==uint64_t(int64_t(int32_t(low)))?std::optional(low):std::nullopt;
@@ -119,6 +134,36 @@ bool HashMatches(std::span<const uint8_t> raw,std::string_view expected) {
     if(expected[2*n]!=hex[digest[n]>>4] || expected[2*n+1]!=hex[digest[n]&15])return false;
   return true;
 }
+bool DashboardTransferCode(KernelState& kernel, UserModule& module,
+                           uint32_t instruction, NativeContentTransferKind kind) {
+  if (!module.xex_module() || module.title_id() != 0xFFFE07D1 ||
+      kernel.GetExecutableModule().get() != &module) {
+    return false;
+  }
+  auto lock = global_critical_region::AcquireDirect();
+  auto& memory = *kernel.memory();
+  const auto word = Word(memory, instruction);
+  if (!word || (*word & 0xFC000003u) != 0x48000001u) {
+    return false;
+  }
+  const uint32_t target = instruction + uint32_t(int32_t((*word & 0x03FFFFFCu) << 6) >> 6);
+  if (NativeDashContentTransferAtLink(kDashboardTransferCaller, instruction,
+                                     *word, target) != kind) {
+    return false;
+  }
+  for (uint32_t address : {kDashboardTransferCaller, instruction, target}) {
+    xex2_section_type section;
+    if (kernel.GetUserModuleForAddress(address).get() != &module ||
+        !module.xex_module()->GetPageSectionType(address, &section) ||
+        section != XEX_SECTION_CODE ||
+        module.xex_module()->TranslateCode(address) != memory.TranslateVirtual<const uint8_t*>(address)) {
+      return false;
+    }
+  }
+  std::array<uint8_t, 32> start;
+  return internal::ReadNativeWaitSnapshot(memory, kDashboardTransferCaller, start) &&
+      HashMatches(start, "a5a29557dc231c3a726b3d9bc1b7da5899c41719ef0a206a81d78b8ca33c6fb5");
+}
 }  // namespace
 struct NativeContentResolve::State {
   static_assert(std::is_nothrow_move_assignable_v<std::optional<xam::ContentSourceState>>);
@@ -146,6 +191,27 @@ struct NativeContentResolve::State {
     std::optional<xam::ContentSourceState> source;
     std::shared_ptr<vfs::Device> device;
   };
+  struct Transfer {
+    NativeContentTransferKind kind;
+    Frame caller;
+    std::array<uint32_t, 7> args;
+    object_ref<XThread> caller_thread;
+    std::shared_ptr<KernelState::UserModuleExecutionLease> caller_code;
+    NativeImportDomain::Operation domain;
+    NativeXmsgProvenance::ModuleFact caller_module;
+    uint64_t serial = 0;
+    TransferPacket packet{};
+    std::optional<NativeXmsgProvenance::Capture> provenance;
+    std::optional<NativeContentTransferStorage::DeviceBindings> devices;
+    std::optional<Frame> worker;
+    uint32_t worker_argument = 0;
+    std::optional<uint8_t> folder_metadata_flags;
+    std::atomic<bool> canceled{false};
+    bool caller_returned = false;
+    bool no_worker_pending = false;
+    bool reached_policy = false;
+    bool worker_returned = false;
+  };
   explicit State(Config value):config(std::move(value)),
       kernel(config.catalog->calls()->kernel()),root_identity(config.domain->root()) {}
   Config config;
@@ -162,6 +228,7 @@ struct NativeContentResolve::State {
   bool stopping=false,reaper_stop=false,reaper_failed=false;
   uint64_t serial=0;
   std::vector<std::shared_ptr<Request>> requests;
+  std::vector<std::shared_ptr<Transfer>> transfers;
   bool RootCurrent(uint32_t at) const {
     if(retired.load(std::memory_order_acquire) || !kernel || !root_code || !resident_domain ||
         !config.catalog || !config.domain || !config.domain->active() || !config.allocation ||
@@ -169,10 +236,14 @@ struct NativeContentResolve::State {
     const auto& calls=config.catalog->calls();const auto module=calls->module();
     if(!module || !module->native_import_ready() || module->hmodule_ptr()!=root_identity.hmodule ||
         module->load_generation()!=root_identity.generation || calls->load_generation()!=root_identity.generation)return false;
-    const auto found=std::find_if(std::begin(codes),std::end(codes),[&](const Code& p){
+    const auto contains = [&](const Code& p) {
       return at>=p.at && uint64_t(at)<uint64_t(p.at)+p.bytes;
-    });
-    if(found==std::end(codes))return false;
+    };
+    const auto original = std::find_if(std::begin(codes), std::end(codes), contains);
+    const auto transfer = std::find_if(std::begin(transfer_codes), std::end(transfer_codes), contains);
+    const auto* found = original != std::end(codes) ? original
+        : transfer != std::end(transfer_codes) ? transfer : nullptr;
+    if(!found)return false;
     auto lock=global_critical_region::AcquireDirect();auto& memory=*kernel->memory();
     if(memory.QueryRangeAccess(found->at,found->bytes)==memory::PageAccess::kNoAccess)return false;
     for(uint32_t p=found->at;p<found->at+found->bytes;p+=4) {
@@ -182,6 +253,48 @@ struct NativeContentResolve::State {
           module->xex_module()->TranslateCode(p)!=memory.TranslateVirtual<const uint8_t*>(p))return false;
     }
     return HashMatches({memory.TranslateVirtual<const uint8_t*>(found->at),found->bytes},found->sha);
+  }
+  X_HRESULT AdmitTransferWorker(cpu::ppc::PPCContext& c, Frame frame);
+  std::shared_ptr<Transfer> TransferAtWorkerFrame(const Frame& frame) const {
+    for (const auto& candidate : transfers) {
+      const auto& worker = candidate->worker;
+      if (worker && !candidate->worker_returned && worker->thread == frame.thread &&
+          worker->pcr == frame.pcr && worker->process == frame.process &&
+          worker->sp >= kTransferWorkerFrameBytes &&
+          frame.sp == worker->sp - kTransferWorkerFrameBytes) {
+        return candidate;
+      }
+    }
+    return {};
+  }
+  void SweepTransfers() {
+    std::array<std::shared_ptr<Transfer>, 128> retired_transfers;
+    size_t count = 0;
+    {
+      std::lock_guard lock(mutex);
+      std::erase_if(transfers, [&](const auto& transfer) {
+        if (!transfer->caller_returned) {
+          return false;
+        }
+        if (!transfer->worker && !transfer->no_worker_pending && transfer->provenance) {
+          // Native revocation settles future host admission only. Any
+          // admitted worker still has to leave its real guest frame.
+          if (NativeXmsgProvenance::FactsAvailable(*transfer->provenance)) {
+            return false;
+          }
+        }
+        if (transfer->worker && !transfer->worker_returned) {
+          return false;
+        }
+        retired_transfers[count++] = transfer;
+        return true;
+      });
+    }
+    for (const auto& transfer : std::span(retired_transfers).first(count)) {
+      if (transfer->provenance) {
+        NativeXmsgProvenance::Release(*transfer->provenance);
+      }
+    }
   }
   std::shared_ptr<Request> Public(XThread* t) const {
     std::shared_ptr<Request> result;
@@ -341,14 +454,20 @@ struct NativeContentResolve::State {
   }
   void Reaper() noexcept try {
     for(;;) {
+      bool have_transfers;
       {std::unique_lock lock(mutex);changed.wait_for(lock,std::chrono::milliseconds(50),[&]{return reaper_stop ||
           std::any_of(requests.begin(),requests.end(),[&](const auto& r){return NeedsReap(*r);});});
         if(reaper_stop)return;
+        have_transfers = !transfers.empty();
       }
       // The common component provides value-only observations, not callbacks
       // into family owners. Poll only this bounded retained metadata set.
       ObserveEndedSubscriptions();
-      Reap();changed.notify_all();
+      Reap();
+      if (have_transfers) {
+        SweepTransfers();
+      }
+      changed.notify_all();
     }
   } catch(...) {std::lock_guard lock(mutex);reaper_failed=true;changed.notify_all();}
 };
@@ -386,6 +505,415 @@ std::shared_ptr<NativeContentResolve> NativeContentResolve::CreateBeforeWorkers(
   }
   return owner;
 }
+X_RESULT NativeContentResolve::StartDashboardTransfer(
+    KernelState* kernel, NativeContentTransferKind kind,
+    std::span<const uint32_t, 7> args) noexcept try {
+  const auto owner = Lookup(kernel);
+  if (!owner || !XThread::IsInThread() || global_critical_region::is_held_by_current_thread()) {
+    return X_ERROR_NOT_SUPPORTED;
+  }
+  auto& s = *owner->state_;
+  auto* thread = XThread::GetCurrentThread();
+  auto& context = *thread->thread_state()->context();
+  const auto caller = ActualFrame(*kernel, context, kDashboardTransferCaller);
+  if (!caller || caller->lr < 4 || !args[6] || !args[3] ||
+      uint64_t(args[4]) + 0xE0 != args[6] || args[5]) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  const auto module = kernel->GetUserModuleForAddress(caller->lr - 4);
+  if (!module || !DashboardTransferCode(*kernel, *module, caller->lr - 4, kind)) {
+    return X_ERROR_NOT_SUPPORTED;
+  }
+  const uint32_t wrapper = kind == NativeContentTransferKind::kCopy ? kCopyWrapper : kMoveWrapper;
+  if (!s.RootCurrent(wrapper) || !s.RootCurrent(kTransferProducer) ||
+      !s.RootCurrent(kTransferWorker) || !s.RootCurrent(kTransferWorkerLink)) {
+    return X_ERROR_NOT_SUPPORTED;
+  }
+  auto& memory = *kernel->memory();
+  std::array<uint8_t, 8> destination_xuid;
+  std::array<uint8_t, 4> destination_device;
+  std::array<uint8_t, NativeContentTransferRequest::kSourceBytes> source;
+  if ((!args[0] && !args[1]) ||
+      (args[0] && !internal::ReadNativeWaitSnapshot(memory, args[0], destination_xuid)) ||
+      (args[1] && !internal::ReadNativeWaitSnapshot(memory, args[1], destination_device)) ||
+      !internal::ReadNativeWaitSnapshot<source.size()>(memory, args[2], source)) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  auto request = std::make_shared<State::Transfer>();
+  request->kind = kind;
+  request->caller = *caller;
+  std::copy(args.begin(), args.end(), request->args.begin());
+  request->caller_thread = retain_object(thread);
+  request->caller_code = kernel->AcquireUserModuleExecutionLease(module);
+  request->caller_module = {module->hmodule_ptr(), module->load_generation()};
+  request->domain = s.config.domain->Acquire();
+  if (!request->caller_code || !request->domain) {
+    return X_ERROR_ABORTED;
+  }
+  {
+    std::lock_guard lock(s.mutex);
+    if (s.stopping || s.transfers.size() >= 128 || s.serial == UINT64_MAX ||
+        std::any_of(s.transfers.begin(), s.transfers.end(), [&](const auto& active) {
+          return active->caller.thread == thread && !active->caller_returned;
+        })) {
+      return X_ERROR_BUSY;
+    }
+    request->serial = ++s.serial;
+    s.transfers.push_back(request);
+  }
+
+  // Re-enter the installed ordinal on the original thread. The native
+  // formatter deep-copies its own data, and RequestEx owns the guest result.
+  std::array<cpu::GuestCallArgument, 7> call_args;
+  std::transform(args.begin(), args.end(), call_args.begin(), cpu::GuestCallArgument::UInt32);
+  X_RESULT result = X_ERROR_FUNCTION_FAILED;
+  bool returned = false;
+  try {
+    const auto call = cpu::ExecuteGuestCall(kernel->processor(), thread->thread_state(), wrapper, call_args);
+    if (call.executed) {
+      result = X_RESULT(uint32_t(call.value));
+      returned = true;
+    }
+  } catch (...) {
+    // If the native call failed after admission, preserve its Task and
+    // observe its real retirement. This reports only the HLE call failure.
+  }
+  {
+    std::lock_guard lock(s.mutex);
+    request->caller_returned = true;
+    request->no_worker_pending = returned && result != X_ERROR_IO_PENDING;
+    s.changed.notify_all();
+  }
+  return result;
+} catch (const std::bad_alloc&) {
+  return X_ERROR_NOT_ENOUGH_MEMORY;
+} catch (...) {
+  return X_ERROR_FUNCTION_FAILED;
+}
+
+void NativeContentResolve::ObserveTransferProducer(void* raw) noexcept try {
+  if (!raw) {
+    return;
+  }
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(c.kernel_state);
+  if (!owner) {
+    return;
+  }
+  auto& s = *owner->state_;
+  const auto frame = ActualFrame(*s.kernel, c, kTransferProducer);
+  if (!frame) {
+    return;
+  }
+  std::shared_ptr<State::Transfer> request;
+  {
+    std::lock_guard lock(s.mutex);
+    for (const auto& candidate : s.transfers) {
+      if (!candidate->caller_returned && candidate->caller.thread == frame->thread) {
+        request = candidate;
+        break;
+      }
+    }
+  }
+  constexpr uint32_t depth = cpu::kGuestCallExecuteStackPadding + kTransferFrameBytes;
+  if (!request || request->caller.sp < depth || request->caller.pcr != frame->pcr ||
+      frame->sp != request->caller.sp - depth || c.r[3] != NativeContentTransferRequest::kApp ||
+      c.r[4] != NativeContentTransferRequest::kMessage ||
+      Pointer(c.r[5]) != std::optional(frame->sp + kTransferPacketOffset) ||
+      c.r[6] != TransferPacket{}.size() || Pointer(c.r[7]) != std::optional(request->args[6]) ||
+      !s.RootCurrent(kTransferProducer)) {
+    return;
+  }
+  TransferPacket packet;
+  if (!internal::ReadNativeWaitSnapshot<packet.size()>(*s.kernel->memory(), uint32_t(c.r[5]), packet)) {
+    return;
+  }
+  const auto decoded = DecodeNativeContentTransfer(packet);
+  if (!decoded || decoded->kind != request->kind ||
+      decoded->destination_xuid.has_value() != bool(request->args[0]) ||
+      decoded->destination_device.has_value() != bool(request->args[1]) ||
+      decoded->original_overlap != request->args[6] ||
+      decoded->progress_callback != request->args[3] ||
+      decoded->progress_context != request->args[4] || decoded->forwarded_word != request->args[5]) {
+    return;
+  }
+  const auto& caller = request->caller;
+  auto devices = NativeContentTransferStorage::CaptureDeviceBindings(*s.storage, *decoded);
+  const uint32_t wrapper = request->kind == NativeContentTransferKind::kCopy ? kCopyWrapper : kMoveWrapper;
+  NativeXmsgProvenance::ProducerFields fields;
+  fields.root = {s.config.allocation->owner().kernel_epoch, s.config.domain->id(),
+                 s.root_identity.generation};
+  fields.public_invocation = {
+      request->serial, {s.root_identity.hmodule, s.root_identity.generation},
+      request->caller_module, wrapper, caller.lr - 4,
+      {caller.id, caller.pcr, caller.sp, caller.lr, wrapper}};
+  fields.producer = {frame->id, frame->pcr, frame->sp, frame->lr, kTransferProducer};
+  fields.producer_instruction = kTransferRequestEx;
+  fields.wrapper = kTransferRequestWrapper;
+  fields.app = NativeContentTransferRequest::kApp;
+  fields.message = NativeContentTransferRequest::kMessage;
+  fields.argument = uint32_t(c.r[5]);
+  fields.argument_bytes = fields.copied_bytes_budget = uint32_t(packet.size());
+  fields.overlap = decoded->original_overlap;
+  auto capture = NativeXmsgProvenance::Begin(raw, NativeXmsgProvenance::AuthenticatedProducer(fields));
+  if (!capture) {
+    return;
+  }
+  {
+    std::lock_guard lock(s.mutex);
+    if (!s.stopping && !request->provenance) {
+      request->packet = packet;
+      request->devices = std::move(devices);
+      request->provenance = std::move(capture);
+      return;
+    }
+  }
+  NativeXmsgProvenance::Release(*capture);
+} catch (...) {
+  // Let the already executing native producer retain control of its Task.
+}
+
+X_HRESULT NativeContentResolve::State::AdmitTransferWorker(
+    cpu::ppc::PPCContext& c, Frame frame) {
+  const auto input = Pointer(c.r[3]);
+  if (frame.lr != kTransferWorkerLink || !input || !*input || !RootCurrent(kTransferWorkerLink)) {
+    return X_E_INVALIDARG;
+  }
+  TransferPacket current;
+  if (!internal::ReadNativeWaitSnapshot<current.size()>(*kernel->memory(), *input, current)) {
+    return X_E_INVALIDARG;
+  }
+  std::vector<std::shared_ptr<Transfer>> candidates;
+  {
+    std::lock_guard lock(mutex);
+    if (stopping) {
+      return kAbort;
+    }
+    for (const auto& candidate : transfers) {
+      if (candidate->provenance && !candidate->worker) {
+        candidates.push_back(candidate);
+      }
+    }
+  }
+  std::shared_ptr<Transfer> matched;
+  for (const auto& candidate : candidates) {
+    const auto fact = NativeXmsgProvenance::CurrentDispatch(&c, *candidate->provenance);
+    if (!fact || fact->public_invocation.invocation != candidate->serial ||
+        fact->root.domain != config.domain->id() || fact->root.generation != root_identity.generation ||
+        fact->provider_module.hmodule != root_identity.hmodule ||
+        fact->provider_module.generation != root_identity.generation ||
+        !ParseObservedNativeContentTransfer(*fact, *input, current, candidate->packet, candidate->kind)) {
+      continue;
+    }
+    if (matched) {
+      return kAbort;
+    }
+    matched = candidate;
+  }
+  if (!matched) {
+    return X_E_NOT_SUPPORTED;
+  }
+  if (!matched->devices || !storage->ContentProcessingCurrent(matched->devices->source) ||
+      !storage->ContentProcessingCurrent(matched->devices->destination)) {
+    return X_E_DEVICE_NOT_CONNECTED;
+  }
+  std::lock_guard lock(mutex);
+  if (stopping || matched->worker || !NativeXmsgProvenance::FactsAvailable(*matched->provenance)) {
+    return kAbort;
+  }
+  matched->worker = frame;
+  matched->worker_argument = *input;
+  return X_E_SUCCESS;
+}
+
+bool NativeContentResolve::ReadFolderTransferMetadata(void* raw) noexcept try {
+  static_assert(offsetof(vfs::XContentMetadata, flags) == 0x13CD);
+  if (!raw) {
+    return false;
+  }
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(c.kernel_state);
+  if (!owner) {
+    return false;
+  }
+  auto& s = *owner->state_;
+  const auto frame = ActualFrame(*s.kernel, c, kTransferWorker);
+  if (!frame || c.r[3] != NativeContentTransferRequest::kApp ||
+      c.r[5] != NativeContentTransferRequest::kSourceBytes ||
+      Pointer(c.r[6]) != std::optional(frame->sp + 0x60) || c.r[7] != 1 ||
+      c.r[8] != offsetof(vfs::XContentMetadata, flags) || c.r[9] != 1 || c.r[10]) {
+    return false;
+  }
+  std::shared_ptr<State::Transfer> request;
+  {
+    std::lock_guard lock(s.mutex);
+    request = s.TransferAtWorkerFrame(*frame);
+    if (!request || s.stopping || request->reached_policy ||
+        request->folder_metadata_flags || !request->devices) {
+      return false;
+    }
+  }
+  if (Pointer(c.r[4]) != std::optional(request->worker_argument + 0x10) ||
+      !s.RootCurrent(kTransferMetadataCall)) {
+    return false;
+  }
+  const auto fact = NativeXmsgProvenance::CurrentDispatch(raw, *request->provenance);
+  TransferPacket packet;
+  if (!fact || !internal::ReadNativeWaitSnapshot<packet.size()>(
+                   *s.kernel->memory(), request->worker_argument, packet)) {
+    return false;
+  }
+  const auto decoded = ParseObservedNativeContentTransfer(
+      *fact, request->worker_argument, packet, request->packet, request->kind);
+  if (!decoded) {
+    return false;
+  }
+  const auto flags = NativeContentTransferStorage::ReadLegacySourceTransferFlags(
+      *s.storage, *s.kernel->content_manager(), *decoded, *request->devices);
+  if (!flags) {
+    return false;
+  }
+  // The original range reader consumes an STFS file. A legacy folder
+  // stores the same field in its validated metadata without a raw container.
+  // Only this request's exact one-byte read is translated. Packed headers,
+  // further range probes and the original transfer policy stay guest-owned.
+  if (XFAILED(util::WriteGuestIoBuffer(*s.kernel->memory(), frame->sp + 0x60,
+                                      {&*flags, 1}))) {
+    return false;
+  }
+  request->folder_metadata_flags = flags;
+  c.lr = kTransferMetadataCall + 4;
+  c.r[3] = X_E_SUCCESS;
+  return true;
+} catch (...) {
+  return false;
+}
+
+void NativeContentResolve::ObserveTransferExpansionReturn(void* raw) noexcept try {
+  if (!raw) {
+    return;
+  }
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(c.kernel_state);
+  if (!owner) {
+    return;
+  }
+  auto& s = *owner->state_;
+  const auto frame = ActualFrame(*s.kernel, c, kTransferWorker);
+  if (!frame || frame->lr != kTransferExpansionReturn) {
+    return;
+  }
+  const auto* expansion = s.kernel->processor()->export_resolver()->GetExportByOrdinal(
+      "xboxkrnl.exe", 0x30C);
+  if (expansion && expansion->get_type() == cpu::Export::Type::kFunction &&
+      expansion->function_data.trampoline) {
+    return;
+  }
+  std::lock_guard lock(s.mutex);
+  if (s.TransferAtWorkerFrame(*frame)) {
+    // An undefined extern leaves r3 holding the positive expansion ID.
+    // Supply the unavailable call's failure status so the original CMP
+    // cannot misinterpret the ID as an affirmative transfer permission.
+    c.r[3] = uint64_t(int64_t(int32_t(X_STATUS_NOT_IMPLEMENTED)));
+  }
+} catch (...) {}
+
+bool NativeContentResolve::ExecuteTransferAtPolicy(void* raw) noexcept {
+  if (!raw) {
+    return false;
+  }
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  bool owned = false;
+  X_RESULT status = X_ERROR_ABORTED;
+  try {
+    const auto owner = Lookup(c.kernel_state);
+    if (!owner) {
+      return false;
+    }
+    auto& s = *owner->state_;
+    const auto frame = ActualFrame(*s.kernel, c, kTransferWorker);
+    if (!frame) {
+      return false;
+    }
+    std::shared_ptr<State::Transfer> request;
+    bool current = false;
+    {
+      std::lock_guard lock(s.mutex);
+      request = s.TransferAtWorkerFrame(*frame);
+      if (!request) {
+        return false;
+      }
+      owned = true;
+      current = !s.stopping && !request->reached_policy;
+      request->reached_policy = true;
+    }
+    if (current && s.RootCurrent(kTransferWorker) &&
+        Pointer(c.r[26]) == std::optional(request->worker_argument) && c.r[9] <= UINT8_MAX) {
+      const auto fact = NativeXmsgProvenance::CurrentDispatch(raw, *request->provenance);
+      TransferPacket packet;
+      if (fact && internal::ReadNativeWaitSnapshot<packet.size()>(
+                      *s.kernel->memory(), request->worker_argument, packet)) {
+        const auto decoded = ParseObservedNativeContentTransfer(
+            *fact, request->worker_argument, packet, request->packet, request->kind);
+        if (decoded) {
+          const auto transfer = NativeContentTransferStorage::Capture(
+              s.storage, *s.kernel->content_manager(), *decoded, uint8_t(c.r[9]),
+              status, &*request->devices);
+          if (transfer) {
+            status = transfer->legacy_save_transfer_flags() ==
+                             request->folder_metadata_flags
+                         ? transfer->ExecuteNative(*frame->thread, &request->canceled)
+                         : X_ERROR_ACCESS_DENIED;
+          }
+        }
+      }
+    }
+  } catch (...) {
+    status = X_ERROR_FUNCTION_FAILED;
+  }
+  if (owned) {
+    // The native epilogue moves r31 to r3. Its FE caller publishes the
+    // original extended result to the original Xbox Task/overlap.
+    c.r[31] = uint64_t(int64_t(int32_t(X_HRESULT_FROM_WIN32(status))));
+  }
+  return owned;
+}
+
+void NativeContentResolve::ObserveTransferWorkerReturn(void* raw) noexcept try {
+  if (!raw) {
+    return;
+  }
+  auto& c = *static_cast<cpu::ppc::PPCContext*>(raw);
+  const auto owner = Lookup(c.kernel_state);
+  if (!owner) {
+    return;
+  }
+  auto& s = *owner->state_;
+  const auto frame = ActualFrame(*s.kernel, c, kTransferWorker);
+  const auto packet = Pointer(c.r[31]);
+  if (!frame || frame->lr != kTransferWorkerLink || !packet || !*packet) {
+    return;
+  }
+  // Worker admission pinned the dispatcher code. Finish against that exact
+  // module generation even after shutdown has sealed new native admissions.
+  const auto native = s.kernel->GetUserModuleForAddress(kTransferWorkerLink);
+  if (!native || native->hmodule_ptr() != s.root_identity.hmodule ||
+      native->load_generation() != s.root_identity.generation) {
+    return;
+  }
+  std::lock_guard lock(s.mutex);
+  for (const auto& request : s.transfers) {
+    if (request->worker == frame && request->worker_argument == *packet &&
+        !request->worker_returned) {
+      // The original caller has resumed beyond the worker BL, including
+      // early native validation failures that did not reach our policy cut.
+      request->worker_returned = true;
+      s.changed.notify_all();
+      return;
+    }
+  }
+} catch (...) {}
+
 void NativeContentResolve::ObserveProducerInstruction(void* raw,uint32_t address) noexcept {
   if(!raw || address!=kProducerInstruction)return;
   auto& c=*static_cast<cpu::ppc::PPCContext*>(raw);const auto owner=Lookup(c.kernel_state);
@@ -449,8 +977,12 @@ uint64_t NativeContentResolve::GuardEntry(void* raw,uint64_t address) noexcept {
   try {
     const auto frame=ActualFrame(*s.kernel,*c,at);
     if(!frame || !s.RootCurrent(at)) {
-      if(at==kCommon || at==kWorker)return deny(kAbort);
+      if(at==kCommon || at==kWorker || at==kTransferWorker)return deny(kAbort);
       return 1; // Other original app/Task families remain unchanged.
+    }
+    if (at == kTransferWorker) {
+      const auto status = s.AdmitTransferWorker(*c, *frame);
+      return status == X_E_SUCCESS ? 1 : deny(status);
     }
     auto& memory=*s.kernel->memory();
     if(at==kCommon) {
@@ -558,12 +1090,13 @@ uint64_t NativeContentResolve::GuardEntry(void* raw,uint64_t address) noexcept {
         if((r->common.thread && r->common.thread==XThread::GetCurrentThread()) ||
             (r->worker.thread && r->worker.thread==XThread::GetCurrentThread()))r->uncertain=true;
     }
-    return at==kCommon || at==kWorker?deny(kAbort):1;
+    return at==kCommon || at==kWorker || at==kTransferWorker ? deny(kAbort) : 1;
   }
 }
 void NativeContentResolve::ObserveReturn(void* raw,uint64_t address) noexcept {
   auto* c=static_cast<cpu::ppc::PPCContext*>(raw);
-  if(!c || !c->kernel_state || address>UINT32_MAX || !HooksFunction(uint32_t(address)))return;
+  if(!c || !c->kernel_state || address>UINT32_MAX || address==kTransferWorker ||
+     !HooksFunction(uint32_t(address)))return;
   const auto owner=Lookup(c->kernel_state);if(!owner)return;auto& s=*owner->state_;
   std::shared_ptr<State::Request> r;bool release=false;
   try {
@@ -681,11 +1214,16 @@ std::optional<X_STATUS> NativeContentResolve::TryCreateSymbolicLink(
   return kernel->file_system()->RegisterDeviceSymbolicLink(alias,target,r->device,issued);
 } catch(...) {return X_STATUS_UNSUCCESSFUL;}
 void NativeContentResolve::BeginStop() noexcept try {
-  std::lock_guard lock(state_->mutex);state_->stopping=true;state_->changed.notify_all();
+  std::lock_guard lock(state_->mutex);
+  state_->stopping = true;
+  for (const auto& transfer : state_->transfers) {
+    transfer->canceled.store(true, std::memory_order_release);
+  }
+  state_->changed.notify_all();
 } catch(...) {}
 bool NativeContentResolve::Drained() const noexcept try {
   std::lock_guard lock(state_->mutex);
-  return !state_->reaper_failed && state_->requests.empty();
+  return !state_->reaper_failed && state_->requests.empty() && state_->transfers.empty();
 } catch(...) {return false;}
 bool NativeContentResolve::RetainedForActualKernelStop() const noexcept try {
   std::lock_guard lock(state_->mutex);
@@ -695,6 +1233,9 @@ bool NativeContentResolve::RetainedForActualKernelStop() const noexcept try {
   return state_->stopping &&
       std::all_of(state_->requests.begin(),state_->requests.end(),[](const auto& r){
         return !r->source_preparing && (!r->handler_entered || r->handler_returned);
+      }) &&
+      std::all_of(state_->transfers.begin(), state_->transfers.end(), [](const auto& r) {
+        return !r->worker || r->worker_returned;
       });
 } catch(...) {return false;}
 bool NativeContentResolve::RetireAfterActualKernelStop() noexcept try {
@@ -707,15 +1248,23 @@ bool NativeContentResolve::RetireAfterActualKernelStop() noexcept try {
   {std::lock_guard lock(s.mutex);s.reaper_stop=true;}
   s.changed.notify_all();if(s.reaper.joinable())s.reaper.join();
   std::vector<std::shared_ptr<State::Request>> retained;
+  std::vector<std::shared_ptr<State::Transfer>> retained_transfers;
   {
     std::lock_guard lock(s.mutex);s.retired.store(true,std::memory_order_release);
     retained.swap(s.requests);
+    retained_transfers.swap(s.transfers);
   }
   {std::lock_guard lock(installed_mutex);const auto i=installed.find(s.kernel);
     if(i!=installed.end() && i->second==keep_alive)installed.erase(i);}
   // An unfinished/uncertain request is discarded ONLY with this already-
   // stopped Kernel. It is never reported as a native completion/cancellation.
   for(const auto& r:retained)if(r->provenance)NativeXmsgProvenance::Release(*r->provenance);
+  for (const auto& transfer : retained_transfers) {
+    if (transfer->provenance) {
+      NativeXmsgProvenance::Release(*transfer->provenance);
+    }
+  }
+  retained_transfers.clear();
   retained.clear();s.storage.reset();s.root_code.reset();
   s.resident_domain={};s.config={};s.kernel=nullptr;return true;
 } catch(...) {return false;}

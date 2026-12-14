@@ -27,6 +27,7 @@
 #include "xenia/cpu/thread_state.h"
 #include "xenia/kernel/xevent.h"
 #include "xenia/kernel/xfile.h"
+#include "xenia/kernel/xenumerator.h"
 #include "xenia/kernel/xstfs_device.h"
 #include "xenia/kernel/info/file.h"
 #include "xenia/kernel/xam/host_ui_fallback.h"
@@ -82,6 +83,10 @@
 namespace xe::kernel::xam::test {
 class InitialPackagePublicationTestAccess {
  public:
+  static X_STATUS PublishLoose(ContentManager& content,
+      const ContentSourceState& source, const std::filesystem::path& relative) {
+    return content.PublishCommittedInitialPackage(source, relative, false);
+  }
   static X_STATUS PublishSigned(ContentManager& content,
       const ContentSourceState& source, const std::filesystem::path& relative,
       const NativeFolderContentTestAccess::InitialCustody* custody = nullptr) {
@@ -4761,21 +4766,58 @@ TEST_CASE("A committed signed profile joins the live HDD as a raw file",
   const std::vector<filesystem::ContentPackageInitialMember> members{
       {"Account", {0x17, 0x59}}, {"FFFE07D1.gpd", {0x47, 0x50, 0x44}}};
   REQUIRE(owner->CreateInitial(relative, before, legacy, members).complete);
+  bool publish_loose = false;
+  bool hold_account = false;
+  SECTION("the package branch is new to the mounted namespace") {}
+  SECTION("the signed package replaces its existing loose view") {
+    publish_loose = true;
+  }
+  SECTION("a retained leaf drains before the loose view changes type") {
+    publish_loose = true;
+    hold_account = true;
+  }
+  const auto close = [](vfs::File* value) { if (value) value->Destroy(); };
+  std::unique_ptr<vfs::File, decltype(close)> retained(nullptr, close);
+  vfs::Entry* loose_entry = nullptr;
+  if (publish_loose) {
+    REQUIRE(InitialPackagePublicationTestAccess::PublishLoose(
+                runtime.content(), *source, relative) == X_STATUS_SUCCESS);
+    loose_entry = fs->ResolvePath(path);
+    REQUIRE(loose_entry);
+    REQUIRE(loose_entry->attributes() & vfs::kFileAttributeDirectory);
+    REQUIRE(fs->ResolvePath(path + "\\Account"));
+  }
+  if (hold_account) {
+    vfs::File* file = nullptr;
+    vfs::FileAction action{};
+    REQUIRE(fs->OpenFile(nullptr, path + "\\Account", vfs::FileDisposition::kOpen,
+                        vfs::FileAccess::kGenericRead, false, true, &file,
+                        &action) == X_STATUS_SUCCESS);
+    retained.reset(file);
+  }
   // The native-signing fixture stands in for a completed private producer.
   // Its synthetic members cannot establish an Account or sign-in result.
   const auto header_path = SeedSignedProfileHeader(runtime, xuid, 0xB2);
   const auto header = CreationRead(header_path);
-  REQUIRE_FALSE(fs->ResolvePath(path));
+  REQUIRE(fs->ResolvePath(path) == loose_entry);
 
   auto stale = *source;
   ++stale.generation;
   CHECK(XFAILED(InitialPackagePublicationTestAccess::PublishSigned(runtime.content(), stale, relative)));
-  REQUIRE_FALSE(fs->ResolvePath(path));
+  CHECK(fs->ResolvePath(path) == loose_entry);
+  if (hold_account) {
+    CHECK(InitialPackagePublicationTestAccess::PublishSigned(
+              runtime.content(), *source, relative) == X_STATUS(0xC0000043));
+    CHECK(loose_entry->attributes() & vfs::kFileAttributeDirectory);
+    retained.reset();
+  }
   REQUIRE(InitialPackagePublicationTestAccess::PublishSigned(runtime.content(), *source, relative) == X_STATUS_SUCCESS);
   CHECK(fs->AcquireDevice(guest_root) == mounted);
   auto* const entry = fs->ResolvePath(path);
   REQUIRE(entry);
+  if (loose_entry) { CHECK(entry == loose_entry); }
   CHECK_FALSE(entry->attributes() & vfs::kFileAttributeDirectory);
+  CHECK_FALSE(fs->ResolvePath(path + "\\Account"));
   REQUIRE(InitialPackagePublicationTestAccess::PublishSigned(runtime.content(), *source, relative) == X_STATUS_SUCCESS);
   CHECK(fs->ResolvePath(path) == entry);
 
@@ -4783,7 +4825,6 @@ TEST_CASE("A committed signed profile joins the live HDD as a raw file",
   vfs::FileAction action{};
   REQUIRE(fs->OpenFile(nullptr, path, vfs::FileDisposition::kOpen,
       vfs::FileAccess::kGenericRead, false, true, &raw, &action) == X_STATUS_SUCCESS);
-  const auto close = [](vfs::File* value) { if (value) value->Destroy(); };
   std::unique_ptr<vfs::File, decltype(close)> opened(raw, close);
   REQUIRE(opened);
   REQUIRE(opened->folder_content_package());
@@ -4793,6 +4834,306 @@ TEST_CASE("A committed signed profile joins the live HDD as a raw file",
   CHECK(count == header.size());
   CHECK(bytes == header);
   CHECK(CreationRead(source->storage->path() / relative / "Account") == members[0].bytes);
+}
+
+TEST_CASE("Legacy profile repair retains its authenticated Account and original members",
+          "[kernel][profile_creation][legacy_profile_native_read_repair]") {
+  CreationRuntime runtime;
+  const auto source = runtime.content().sources().Source("hdd");
+  REQUIRE(source);
+  auto* fs = runtime.emulator->file_system();
+  if (!fs->AcquireDevice(source->source.guest_root)) {
+    REQUIRE(runtime.content().MountManagedSourceDevices("hdd") == X_STATUS_SUCCESS);
+  }
+  constexpr uint64_t xuid = 0xE0300000000057A8;
+  const auto relative = ProfileStorageLease::ProfileRelative(xuid);
+  const auto package = source->storage->path() / relative;
+  const auto header = folder_content_detail::PackageHeaderPath(relative);
+  const auto physical_header = source->storage->path() / header;
+  std::error_code error;
+  auto owner = source->volume->mutations();
+  const auto absent = owner->CaptureMetadata(
+      filesystem::ContentMutationOwner::Kind::kCreate, relative, header, error);
+  REQUIRE(absent);
+  REQUIRE_FALSE(error);
+  X_XAMACCOUNTINFO account{};
+  xe::store_and_swap<uint16_t>(account.gamertag, u'A');
+  std::vector<uint8_t> encrypted(ProfileAccountSnapshot::kPrefixBytes);
+  ProfileManager::EncryptAccountFile(&account, encrypted.data());
+  XCONTENT_AGGREGATE_DATA aggregate{};
+  aggregate.device_id = source->source.device_id;
+  aggregate.content_type = XContentType::kProfile;
+  aggregate.xuid = xuid;
+  aggregate.title_id = kDashboardID;
+  aggregate.set_file_name(relative.filename().string());
+  std::vector<uint8_t> legacy(sizeof(aggregate) + 4, 0xB1);
+  std::memcpy(legacy.data(), &aggregate, sizeof(aggregate));
+  const std::vector<filesystem::ContentPackageInitialMember> members{
+      {"Account", encrypted}, {"FFFE07D1.gpd", {0x47, 0x50, 0x44}},
+      {"custom.png", {0x41, 0x52, 0x54}}};
+  REQUIRE(owner->CreateInitial(relative, absent, legacy, members).complete);
+  REQUIRE(InitialPackagePublicationTestAccess::PublishLoose(
+              runtime.content(), *source, relative) == X_STATUS_SUCCESS);
+  REQUIRE(runtime.profiles().LoadAccount(xuid));
+  std::string path = source->source.guest_root;
+  for (const auto& part : relative) {
+    path = xe::utf8::join_guest_paths(path, part.string());
+  }
+  auto* const mounted = fs->ResolvePath(path);
+  REQUIRE(mounted);
+  REQUIRE(mounted->attributes() & vfs::kFileAttributeDirectory);
+
+  const auto signer = runtime.emulator->kernel_state()->console_signing_identity();
+  REQUIRE(signer);
+  const auto populate = [&](const X_XAMACCOUNTINFO& observed, vfs::XContentMetadata& data) {
+    CHECK(observed.GetGamertagString() == "A");
+    data.content_type = XContentType::kProfile;
+    data.metadata_version = 2;
+    data.execution_info.title_id = kDashboardID;
+    data.profile_id = xuid;
+    const auto id = signer->console_id();
+    std::ranges::copy(id, data.console_id);
+    return true;
+  };
+  const auto repair = [&](uint32_t device, const LegacyProfileMetadataProducer& produce) {
+    X_STATUS result = X_STATUS_OBJECT_PATH_NOT_FOUND;
+    runtime.profiles().WithNativeProfileReadMount(
+        device, xuid, [&](const ContentSourceState& owner, const auto&) {
+          result = runtime.profiles().RepairLegacyProfileForNativeRead(owner, xuid, produce);
+        });
+    return result;
+  };
+  const auto check_sizes = [&](const ContentSourceState& selected,
+                               vfs::Entry& entry, bool projected) {
+    auto row = aggregate;
+    row.device_id = selected.source.device_id;
+    const uint64_t member_size = encrypted.size() + 6;
+    entry.update();
+    const auto expected = projected ? entry.size() : member_size;
+    if (projected) { CHECK(expected > member_size); }
+
+    ContentAttributes attributes{};
+    REQUIRE(runtime.content().GetContentAttributes(0, row, &attributes) ==
+            X_ERROR_SUCCESS);
+    CHECK(attributes.size == expected);
+    ContentCatalogLocation location;
+    REQUIRE(runtime.content().CaptureContentLocation(0, row, location) ==
+            X_ERROR_SUCCESS);
+    CHECK(location.directory);
+    CHECK(location.attributes.size == expected);
+
+    std::vector<uint8_t> metadata;
+    REQUIRE(runtime.content().GetContentMetadata(0, row, &metadata) ==
+            X_ERROR_SUCCESS);
+    REQUIRE(metadata.size() == sizeof(vfs::XContentMetadata));
+    const auto signed_size = xe::load_and_swap<uint64_t>(
+        metadata.data() + offsetof(vfs::XContentMetadata, content_size));
+    CHECK(signed_size == 0);
+
+    ContentAggregateEnumerator cursor(runtime.emulator->kernel_state(), 1,
+                                      sizeof(XCONTENT_DATA_INTERNAL));
+    cursor.AppendItem(row, false);
+    XCONTENT_DATA_INTERNAL wire{};
+    uint32_t count = 0;
+    REQUIRE(cursor.WriteItems(reinterpret_cast<uint8_t*>(&wire), sizeof(wire),
+                              &count) == X_ERROR_SUCCESS);
+    REQUIRE(count == 1);
+    CHECK(wire.content_size == (projected ? expected : signed_size));
+    if (projected) { CHECK(wire.creation_time == entry.create_timestamp()); }
+  };
+  bool account_edited = false;
+  SECTION("The authenticated Account is retained while the signed Header replaces the legacy sidecar") {
+    CHECK(XFAILED(repair(0xFFFFFFFFu, populate)));
+    REQUIRE(repair(source->source.device_id, populate) == X_STATUS_SUCCESS);
+    REQUIRE(fs->ResolvePath(path) == mounted);
+    CHECK_FALSE(mounted->attributes() & vfs::kFileAttributeDirectory);
+    const auto converted = CreationRead(physical_header);
+    REQUIRE(converted.size() > 0xA000);
+    CHECK(std::memcmp(converted.data(), "CON ", 4) == 0);
+    CHECK(std::search(converted.begin() + 0xA000, converted.end(),
+                      legacy.begin(), legacy.end()) != converted.end());
+    // Retry through the same common publisher without invoking the factory.
+    const auto unexpected_factory = [](const X_XAMACCOUNTINFO&, vfs::XContentMetadata&) {
+      FAIL_CHECK("The committed Header should be reused");
+      return false;
+    };
+    CHECK(repair(source->source.device_id, unexpected_factory) == X_STATUS_SUCCESS);
+    check_sizes(*source, *mounted, true);
+    CHECK(CreationRead(physical_header) == converted);
+  }
+  SECTION("A factory refusal leaves the loose profile recoverable") {
+    CHECK(XFAILED(repair(source->source.device_id,
+        [](const X_XAMACCOUNTINFO&, vfs::XContentMetadata&) { return false; })));
+    CHECK(CreationRead(physical_header) == legacy);
+    CHECK(mounted->attributes() & vfs::kFileAttributeDirectory);
+  }
+  SECTION("A copied profile is verified and rebound without suppressing neighboring content") {
+    REQUIRE(repair(source->source.device_id, populate) == X_STATUS_SUCCESS);
+    const auto original = CreationRead(physical_header);
+    REQUIRE(original.size() > 0xA000);
+    const auto copy_root = runtime.root.path / "copied-usb";
+    const auto copy_content = copy_root / "Content";
+    std::filesystem::create_directories(copy_content / relative.parent_path());
+    std::filesystem::create_directories(copy_content / header.parent_path());
+    std::filesystem::copy(package, copy_content / relative,
+                          std::filesystem::copy_options::recursive);
+    std::filesystem::copy_file(physical_header, copy_content / header);
+    bool damaged = false;
+    SECTION("The intact copy retains its signed native Header") {
+      CHECK(CreationRead(copy_content / header) == original);
+    }
+    SECTION("A payload change invalidates only the copied profile projection") {
+      // Preserve the same path and file size to require signed data checking.
+      std::ofstream altered(copy_content / relative / "FFFE07D1.gpd",
+                             std::ios::binary | std::ios::trunc);
+      altered << "bad";
+      REQUIRE(altered.good());
+      damaged = true;
+    }
+    ContentSource copy{"copied-profile-usb", 3, DeviceType::MU,
+        ContentSourceKind::kManaged, copy_content,
+        "\\Device\\CopiedProfile\\Content", u"Copied USB", false, 0,
+        "\\Device\\CopiedProfile"};
+    REQUIRE(runtime.content().RegisterManagedSource(copy));
+    const auto destination = runtime.content().sources().Source(copy.id);
+    REQUIRE(destination);
+    REQUIRE(destination->managed_identity->uuid() != source->managed_identity->uuid());
+    XCONTENT_AGGREGATE_DATA save{};
+    save.device_id = copy.device_id;
+    save.title_id = 0x5841096A;
+    save.content_type = XContentType::kSavedGame;
+    save.set_file_name("RetainedSave");
+    save.set_display_name(u"Neighboring save");
+    const std::vector<filesystem::ContentPackageInitialMember> payload{
+        {"member.bin", {0x53, 0x41, 0x56, 0x45}}};
+    REQUIRE(runtime.content().CreateInitialPackage(xuid, save, payload, destination) ==
+            X_ERROR_SUCCESS);
+    REQUIRE(runtime.content().MountManagedSourceDevices(copy.id) == X_STATUS_SUCCESS);
+
+    const auto guest_path = [&](const std::filesystem::path& file) {
+      auto guest = copy.guest_root;
+      for (const auto& part : file) {
+        guest = xe::utf8::join_guest_paths(guest, part.string());
+      }
+      return guest;
+    };
+    uint32_t license = 0;
+    REQUIRE(runtime.content().OpenContent("copiedsave", xuid, save, license) == X_ERROR_SUCCESS);
+    {
+      vfs::File* raw = nullptr;
+      vfs::FileAction action{};
+      REQUIRE(fs->OpenFile(nullptr, "copiedsave:\\member.bin", vfs::FileDisposition::kOpen,
+                           vfs::FileAccess::kGenericRead, false, true, &raw, &action) ==
+              X_STATUS_SUCCESS);
+      const auto close = [](vfs::File* file) { file->Destroy(); };
+      std::unique_ptr<vfs::File, decltype(close)> opened(raw, close);
+      std::vector<uint8_t> read(payload[0].bytes.size());
+      size_t count = 0;
+      REQUIRE(opened->ReadSync(read, 0, &count) == X_STATUS_SUCCESS);
+      CHECK(count == read.size());
+      CHECK(read == payload[0].bytes);
+    }
+    REQUIRE(runtime.content().CloseContent("copiedsave") == X_ERROR_SUCCESS);
+    const auto* entry = fs->ResolvePath(guest_path(relative));
+    REQUIRE(entry);
+    const auto new_header = CreationRead(copy_content / header);
+    if (damaged) {
+      CHECK(entry->attributes() & vfs::kFileAttributeDirectory);
+      CHECK(new_header == original);
+    } else {
+      CHECK_FALSE(entry->attributes() & vfs::kFileAttributeDirectory);
+      REQUIRE(new_header.size() == original.size());
+      CHECK(new_header != original);
+      CHECK(std::ranges::equal(std::span(new_header).first(0xA000),
+                               std::span(original).first(0xA000)));
+      constexpr size_t after_binding = 0xA000 + 8 + 4 + 16 + 8 + 8;
+      CHECK(std::ranges::equal(
+          std::span(new_header).subspan(after_binding, new_header.size() - after_binding - 32),
+          std::span(original).subspan(after_binding, original.size() - after_binding - 32)));
+      CHECK(FreshProfileConEpochTestAccess::ReadProof(
+          new_header, *destination->managed_identity, relative, error));
+      CHECK_FALSE(error);
+      bool retained_before = false;
+      for (const auto& item : std::filesystem::recursive_directory_iterator(
+               destination->volume->recovery()->root()->path())) {
+        if (item.is_regular_file() && item.file_size() == original.size()) {
+          retained_before |= CreationRead(item.path()) == original;
+        }
+      }
+      CHECK(retained_before);
+    }
+    REQUIRE(runtime.content().RefreshManagedContentView(copy.id) == X_STATUS_SUCCESS);
+    auto* const refreshed = fs->ResolvePath(guest_path(relative));
+    REQUIRE(refreshed);
+    check_sizes(*destination, *refreshed, !damaged);
+    CHECK(CreationRead(copy_content / header) == new_header);
+    CHECK(CreationRead(copy_content / relative / "Account") == encrypted);
+    CHECK(CreationRead(copy_content / relative / "custom.png") == members[2].bytes);
+    CHECK(CreationRead(physical_header) == original);
+    CHECK(CreationRead(package / "FFFE07D1.gpd") == members[1].bytes);
+  }
+  SECTION("A newer Account prevents publication of metadata built from the old one") {
+    CHECK(XFAILED(repair(source->source.device_id,
+        [&](const X_XAMACCOUNTINFO& observed, vfs::XContentMetadata& data) {
+          populate(observed, data);
+          auto newer = observed;
+          xe::store_and_swap<uint16_t>(newer.gamertag, u'B');
+          REQUIRE(runtime.profiles().UpdateAccount(xuid, &newer));
+          account_edited = true;
+          return true;
+        })));
+    CHECK(account_edited);
+    CHECK(CreationRead(physical_header) == legacy);
+    CHECK(mounted->attributes() & vfs::kFileAttributeDirectory);
+  }
+  SECTION("A native read retains the signed-out Account policy until the callback returns") {
+    std::string account_path;
+    const auto read_exact_account = [&](const ContentSourceState& captured) {
+      CHECK(captured.generation == source->generation);
+      auto profile = runtime.profiles().AcquireProfileStorageLease(xuid, error);
+      REQUIRE(profile);
+      REQUIRE_FALSE(error);
+      account_path = profile->device()->mount_path() + "\\Account";
+      vfs::File* raw = nullptr;
+      vfs::FileAction action{};
+      REQUIRE(fs->OpenFile(nullptr, account_path, vfs::FileDisposition::kOpen,
+                          vfs::FileAccess::kGenericRead, false, true, &raw,
+                          &action) == X_STATUS_SUCCESS);
+      const auto close = [](vfs::File* file) { if (file) file->Destroy(); };
+      std::unique_ptr<vfs::File, decltype(close)> file(raw, close);
+      std::vector<uint8_t> observed(encrypted.size());
+      size_t count = 0;
+      REQUIRE(file->ReadSync(observed, 0, &count) == X_STATUS_SUCCESS);
+      CHECK(count == encrypted.size());
+      CHECK(observed == encrypted);
+    };
+    REQUIRE(runtime.profiles().WithNativeProfileReadMount(
+        source->source.device_id, xuid,
+        [&](const ContentSourceState& owner, const auto&) { read_exact_account(owner); }));
+    REQUIRE_FALSE(fs->ResolvePath(account_path));
+    CHECK(runtime.profiles().GetUserIndexAssignedToProfile(xuid) == XUserIndexAny);
+    std::shared_ptr<const ProfileSettingsReadUse> pending_read;
+    REQUIRE(runtime.profiles().WithNativeProfileReadMount(
+        source->source.device_id, xuid,
+        [&](const ContentSourceState& owner, const auto& mount) {
+          read_exact_account(owner);
+          pending_read = mount;
+        }));
+    REQUIRE(fs->ResolvePath(account_path));
+    pending_read.reset();
+    runtime.profiles().ReapReleasedProfileReads();
+    REQUIRE_FALSE(fs->ResolvePath(account_path));
+  }
+  for (const auto& member : members) {
+    const auto bytes = CreationRead(package / member.relative);
+    if (account_edited && member.relative == "Account") {
+      X_XAMACCOUNTINFO current{};
+      REQUIRE(ProfileManager::DecryptAccountFile(bytes, &current));
+      CHECK(current.GetGamertagString() == "B");
+    } else {
+      CHECK(bytes == member.bytes);
+    }
+  }
 }
 
 TEST_CASE("Held initial publication joins its signed profile to the mounted HDD",

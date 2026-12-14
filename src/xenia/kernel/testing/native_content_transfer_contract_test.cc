@@ -1,6 +1,7 @@
 /** Xenia : Xbox 360 Emulator Research Project; BSD license, see LICENSE. */
 #include "xenia/kernel/native_content_transfer_contract.h"
 #include "xenia/kernel/native_content_transfer_dispatch.h"
+#include "xenia/kernel/native_content_resolve.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -402,6 +403,89 @@ TEST_CASE("The stock Dashboard transfer callback consumes the native PPC frame",
   CHECK(invoke(Reason::kChunkFinished, 0x100000100) == Decision::kAbort);
   CHECK(xe::load_and_swap<uint64_t>(object + 0x40) == 0x100000100ULL);
   CHECK(xe::load_and_swap<uint64_t>(object + 0x38) == 0x1100000100ULL);
+}
+
+TEST_CASE("Transfer metadata and policy cuts preserve PPC flow without a native owner",
+          "[native_content_transfer]") {
+  using Content = NativeContentResolve;
+  constexpr uint32_t page = Content::kTransferWorker & ~0xFFFu;
+  Memory memory;
+  REQUIRE(memory.Initialize());
+  cpu::Processor processor(&memory, nullptr);
+  REQUIRE(processor.Setup(cpu::testing::CreateBackend()));
+  REQUIRE(memory.LookupHeap(page)->AllocFixed(
+      page, 0x1000, 0x1000, kMemoryAllocationReserve | kMemoryAllocationCommit,
+      kMemoryProtectRead | kMemoryProtectWrite));
+  constexpr uint32_t raw_reader = 0x816836D0;
+  REQUIRE(memory.LookupHeap(raw_reader)->AllocFixed(
+      raw_reader & ~0xFFFu, 0x1000, 0x1000,
+      kMemoryAllocationReserve | kMemoryAllocationCommit,
+      kMemoryProtectRead | kMemoryProtectWrite));
+  for (uint32_t at = Content::kTransferWorker; at <= Content::kTransferWorkerExit + 4; at += 4) {
+    xe::store_and_swap<uint32_t>(memory.TranslateVirtual(at), 0x60000000);  // nop
+  }
+  const auto emit = [&](uint32_t at, uint32_t word) {
+    xe::store_and_swap<uint32_t>(memory.TranslateVirtual(at), word);
+  };
+  emit(Content::kTransferWorker, 0x7C0802A6);  // mflr r0
+  emit(Content::kTransferMetadataCall, Content::kTransferMetadataCallWord);
+  emit(Content::kTransferPolicy, Content::kTransferPolicyWord);
+  emit(Content::kTransferPolicy + 4, 0x3863002A);  // addi r3,r3,42
+  emit(Content::kTransferWorkerExit, 0x7C0803A6);  // mtlr r0
+  emit(Content::kTransferWorkerExit + 4, 0x4E800020);  // blr
+  emit(raw_reader, 0x38600015);  // li r3,21
+  emit(raw_reader + 4, 0x4E800020);  // blr
+  auto reader_module = std::make_unique<cpu::RawModule>(&processor);
+  reader_module->SetAddressRange(raw_reader, 8);
+  REQUIRE(processor.AddModule(std::move(reader_module)));
+  auto module = std::make_unique<cpu::RawModule>(&processor);
+  module->SetAddressRange(Content::kTransferWorker,
+                          Content::kTransferWorkerExit + 8 - Content::kTransferWorker);
+  REQUIRE(processor.AddModule(std::move(module)));
+  constexpr uint32_t stack_size = 64 * 1024;
+  const uint32_t stack = memory.SystemHeapAlloc(stack_size);
+  REQUIRE(stack);
+  cpu::ThreadState thread(&processor, 0x100, stack + stack_size);
+  thread.context()->scratch = 1;
+  const auto result = cpu::ExecuteGuestCall(&processor, &thread, Content::kTransferWorker, {});
+  REQUIRE(result.executed);
+  CHECK(thread.context()->scratch == 0);
+  CHECK(result.value == 63);
+}
+
+TEST_CASE("FE transfer return is observed from a separately translated arm",
+          "[native_content_transfer]") {
+  using Content = NativeContentResolve;
+  constexpr uint32_t arm = Content::kTransferWorkerLink - 8;
+  constexpr uint32_t target = 0x81687F30;
+  constexpr uint32_t page = arm & ~0xFFFu;
+  Memory memory;
+  REQUIRE(memory.Initialize());
+  cpu::Processor processor(&memory, nullptr);
+  REQUIRE(processor.Setup(cpu::testing::CreateBackend()));
+  REQUIRE(memory.LookupHeap(page)->AllocFixed(
+      page, 0x1000, 0x1000, kMemoryAllocationReserve | kMemoryAllocationCommit,
+      kMemoryProtectRead | kMemoryProtectWrite));
+  const auto emit = [&](uint32_t address, uint32_t word) {
+    xe::store_and_swap<uint32_t>(memory.TranslateVirtual(address), word);
+  };
+  for (uint32_t address = arm; address < target; address += 4) {
+    emit(address, 0x60000000);  // nop
+  }
+  emit(arm, 0x38600015);  // li r3,21
+  emit(Content::kTransferWorkerLink, Content::kTransferWorkerLinkWord);
+  emit(target, 0x4E800020);  // blr
+  auto module = std::make_unique<cpu::RawModule>(&processor);
+  module->SetAddressRange(arm, target + 4 - arm);
+  REQUIRE(processor.AddModule(std::move(module)));
+  constexpr uint32_t stack_size = 64 * 1024;
+  const uint32_t stack = memory.SystemHeapAlloc(stack_size);
+  REQUIRE(stack);
+  cpu::ThreadState thread(&processor, 0x100, stack + stack_size);
+  const auto result = cpu::ExecuteGuestCall(&processor, &thread, arm, {});
+  REQUIRE(result.executed);
+  CHECK(result.value == 21);
+  CHECK(thread.context()->scratch == Content::kTransferWorkerLink);
 }
 
 }  // namespace xe::kernel::test

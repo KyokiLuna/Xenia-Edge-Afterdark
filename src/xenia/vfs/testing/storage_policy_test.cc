@@ -489,35 +489,52 @@ TEST_CASE("VFS rename preserves an uncached host destination unless replacement 
   REQUIRE_FALSE(source->ReadFile("target.bin", 8, bytes));
   CHECK(bytes == std::vector(initial.begin(), initial.end()));
 }
-TEST_CASE("Renamed directory preserves collapsed payload host suffixes",
+TEST_CASE("Only package directories project a single payload",
           "[vfs_storage_lifetime]") {
   const auto path =
       std::filesystem::temp_directory_path() /
       ("xenia-vfs-collapsed-" + std::to_string(std::random_device{}()));
-  REQUIRE(std::filesystem::create_directories(path / "old" / "00000001" /
-                                              "package"));
-  std::ofstream(path / "old" / "00000001" / "package" / "payload.bin")
-      << "save";
+  const auto saves = path / "E000000000000001" / "58410A71" / "00000001";
+  REQUIRE(std::filesystem::create_directories(saves / "package"));
+  std::ofstream(saves / "package" / "payload.bin") << "save";
+  const auto packed = path / "0000000000000000" / "58410A71" / "000D0000";
+  REQUIRE(std::filesystem::create_directories(packed));
+  std::ofstream(packed / "packed") << "LIVE";
   std::error_code error;
   auto root = filesystem::HostStorageRoot::Open(path, false, error, 0);
   REQUIRE(root);
   HostPathDevice device("\\Device\\Collapsed", path, false, true, "FATX", root);
   REQUIRE(device.Initialize());
-  auto* top = device.ResolvePath("old");
+
+  auto* type = device.ResolvePath("0000000000000000\\58410A71\\000D0000");
+  REQUIRE(type);
+  REQUIRE(type->attributes() & kFileAttributeDirectory);
+  auto* raw = type->GetChild("packed");
+  REQUIRE(raw);
+  REQUIRE_FALSE(raw->attributes() & kFileAttributeDirectory);
+  File* opened = nullptr;
+  std::array<uint8_t, 4> bytes{};
+  size_t count = 0;
+  REQUIRE(raw->Open(FileAccess::kGenericRead, &opened) == X_STATUS_SUCCESS);
+  REQUIRE(opened->ReadSync(bytes, 0, &count) == X_STATUS_SUCCESS);
+  REQUIRE(count == 4);
+  CHECK(std::string(bytes.begin(), bytes.end()) == "LIVE");
+  opened->Destroy();
+
+  auto* top = device.ResolvePath("E000000000000001");
   auto* payload =
-      static_cast<HostPathEntry*>(device.ResolvePath("old\\00000001\\package"));
+      static_cast<HostPathEntry*>(device.ResolvePath(
+          "E000000000000001\\58410A71\\00000001\\package"));
   REQUIRE(top);
   REQUIRE(payload);
   REQUIRE(!(payload->attributes() & kFileAttributeDirectory));
-  REQUIRE(top->Rename(device.ResolvePath(""), "new", false) ==
+  REQUIRE(top->Rename(device.ResolvePath(""), "E000000000000002", false) ==
           X_STATUS_SUCCESS);
-  REQUIRE(payload->path() == "new\\00000001\\package");
+  REQUIRE(payload->path() == "E000000000000002\\58410A71\\00000001\\package");
   REQUIRE(payload->host_path() ==
-          path / "new" / "00000001" / "package" / "payload.bin");
-  File* opened = nullptr;
+          path / "E000000000000002" / "58410A71" / "00000001" /
+              "package" / "payload.bin");
   REQUIRE(payload->Open(FileAccess::kGenericRead, &opened) == X_STATUS_SUCCESS);
-  std::array<uint8_t, 4> bytes{};
-  size_t count = 0;
   REQUIRE(opened->ReadSync(bytes, 0, &count) == X_STATUS_SUCCESS);
   REQUIRE(count == 4);
   REQUIRE(std::string(bytes.begin(), bytes.end()) == "save");

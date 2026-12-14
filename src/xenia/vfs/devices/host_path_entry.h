@@ -51,6 +51,8 @@ class HostPathEntry : public Entry {
                                            size_t length) override;
   void update() override;
   void RefreshNamespaceMetadata() override;
+  // Read the published virtual file attributes under the VFS namespace lock.
+  std::shared_ptr<const File::Information> ProjectedFileInformation() const;
   bool has_open_files() const override;
   void RetainFile() override { open_files_.fetch_add(1); }
   void ReleaseFile() override;

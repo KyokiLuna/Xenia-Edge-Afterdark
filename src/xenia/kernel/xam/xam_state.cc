@@ -10,8 +10,13 @@
 #include "xenia/kernel/xam/xam_state.h"
 #include <algorithm>
 #include "xenia/base/logging.h"
+#include "xenia/base/native_system_ui_trace.h"
+#include "xenia/cpu/guest_call_abi.h"
 #include "xenia/emulator.h"
 #include "xenia/hid/input_system.h"
+#include "xenia/kernel/user_module.h"
+#include "xenia/kernel/util/guest_io_buffer.h"
+#include "xenia/kernel/xthread.h"
 #include "xenia/vfs/installed_system_source.h"
 #include "xenia/vfs/virtual_file_system.h"
 #include "third_party/fmt/include/fmt/format.h"
@@ -253,8 +258,125 @@ void XamState::LoadSpaInfo(const SpaInfo* info) {
   user_tracker_->UpdateSpaInfo(loaded);
 }
 
+namespace {
+
+XThread* CurrentContentTitleThread(KernelState& kernel) {
+  auto* thread = XThread::GetCurrentFiberThread();
+  if (!thread && XThread::IsInThread()) {
+    thread = XThread::GetCurrentThread();
+  }
+  if (!thread || thread->kernel_state() != &kernel || !thread->thread_state() ||
+      thread->native_frame_thread_identity().process_type != X_PROCTYPE_TITLE ||
+      !kernel.emulator()->OwnsTitleExecution(&kernel)) {
+    return nullptr;
+  }
+  return thread;
+}
+
+bool IsContentCallbackCode(KernelState& kernel, const UserModule& module,
+                           uint32_t address) {
+  xex2_section_type section;
+  return !(address & 3) && module.module_format() == UserModule::kModuleFormatXex &&
+         module.xex_module()->GetPageSectionType(address, &section) &&
+         section == XEX_SECTION_CODE &&
+         kernel.GetUserModuleForAddress(address).get() == &module;
+}
+
+}  // namespace
+
 void XamState::SetContentRegisterCallback(uint32_t callback) {
-  content_register_callback = callback;
+  auto& kernel = *kernel_state_;
+  if (!CurrentContentTitleThread(kernel)) {
+    return;
+  }
+  const auto& execution = kernel.emulator()->title_execution_state();
+  const auto title = execution.snapshot();
+  const auto module = kernel.GetExecutableModule();
+  if (title.phase != TitleExecutionState::Phase::kRunning || !module ||
+      module->hmodule_ptr() != title.hmodule ||
+      (callback && !IsContentCallbackCode(kernel, *module, callback))) {
+    return;
+  }
+  std::lock_guard lock(content_callback_mutex_);
+  if (execution.snapshot() != title) {
+    return;
+  }
+  content_register_callback_ = callback;
+  content_callback_title_generation_ = title.generation;
+  content_callback_load_generation_ = module->load_generation();
+  ++content_callback_revision_;
+}
+
+void XamState::NotifyContentRemoved(const XCONTENT_DATA_INTERNAL& removed) {
+  auto& kernel = *kernel_state_;
+  auto* thread = CurrentContentTitleThread(kernel);
+  if (!thread) {
+    return;
+  }
+  const auto& execution = kernel.emulator()->title_execution_state();
+  const auto title = execution.snapshot();
+  const auto module = kernel.GetExecutableModule();
+  if (title.phase != TitleExecutionState::Phase::kRunning || !module ||
+      module->hmodule_ptr() != title.hmodule) {
+    return;
+  }
+  uint32_t callback;
+  uint64_t revision;
+  {
+    std::lock_guard lock(content_callback_mutex_);
+    if (!content_register_callback_ ||
+        content_callback_title_generation_ != title.generation ||
+        content_callback_load_generation_ != module->load_generation()) {
+      return;
+    }
+    callback = content_register_callback_;
+    revision = content_callback_revision_;
+  }
+  if (!IsContentCallbackCode(kernel, *module, callback)) {
+    return;
+  }
+  auto module_lease = kernel.AcquireUserModuleExecutionLease(module);
+  if (!module_lease) {
+    return;
+  }
+
+  auto& memory = *kernel.memory();
+  struct ContentCallbackBuffer {
+    Memory& memory;
+    uint32_t address;
+    ~ContentCallbackBuffer() { memory.SystemHeapFree(address); }
+  };
+  const auto address = memory.SystemHeapAlloc(sizeof(removed));
+  if (!address) {
+    return;
+  }
+  const ContentCallbackBuffer buffer{memory, address};
+  if (XFAILED(util::WriteGuestIoBuffer(memory, address,
+      {reinterpret_cast<const uint8_t*>(&removed), sizeof(removed)}))) {
+    return;
+  }
+  {
+    std::lock_guard lock(content_callback_mutex_);
+    if (revision != content_callback_revision_ || execution.snapshot() != title) {
+      return;
+    }
+  }
+  // Native XAM calls the consumer before completing the delete request. The
+  // Dashboard copies these bytes into its own queue during the call.
+  constexpr uint32_t kRemoved = 1;
+  const cpu::GuestCallArgument args[] = {
+      cpu::GuestCallArgument::UInt32(kRemoved),
+      cpu::GuestCallArgument::UInt32(address)};
+  const auto result = cpu::ExecuteGuestCall(kernel.processor(),
+      thread->thread_state(), callback, args);
+  if (cvars::native_system_ui_trace) {
+    const auto content_type = static_cast<XContentType>(removed.content_type);
+    XELOGI("StorageDiagnostic content-removed callback={:08X} device={:08X} "
+           "type={:08X} xuid={:016X} title={:08X} name={} executed={}", callback,
+           uint32_t(removed.device_id), uint32_t(content_type),
+           uint64_t(removed.xuid), uint32_t(removed.title_id),
+           removed.file_name(), result.executed);
+  }
 }
 
 }  // namespace xam

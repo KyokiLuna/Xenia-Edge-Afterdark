@@ -31,6 +31,7 @@ enum class NativeSystemUiPublicCall : uint16_t {
   kProfileSync = 0x21F,
   kProfileCreate = 0x230,
   kProfileCreationStatus = 0x234,
+  kProfileLoadAccount = 0x23A,
   kIsUiActive = 0x2EC,
   kShowGuide = 0x304,
   kShowSignin = 0x2BC,
@@ -81,6 +82,7 @@ enum class NativeSystemPublicFamily {
   kPackageManager,
   kImageCodec,
   kRequestWorkspace,
+  kProfileAccount,
 };
 enum NativeSystemPublicPrerequisite : uint32_t {
   kOwnedSystemRuntime = 1u << 0,

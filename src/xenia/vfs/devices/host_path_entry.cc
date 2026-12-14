@@ -605,9 +605,12 @@ void HostPathEntry::RefreshNamespaceMetadata() {
   // interval. No stat, time conversion, full census or payload hash occurs.
   if(canonical_view_)ApplyCanonicalInformation(canonical_view_,canonical_information_);
 }
+std::shared_ptr<const File::Information>
+HostPathEntry::ProjectedFileInformation() const {
+  return managed_namespace_view_ ? managed_namespace_view_->Snapshot() : nullptr;
+}
 void HostPathEntry::ApplyManagedNamespaceView() {
-  if (!managed_namespace_view_) return;
-  const auto value=managed_namespace_view_->Snapshot();
+  const auto value = ProjectedFileInformation();
   if (!value || value->end_of_file>SIZE_MAX || value->allocation_size>SIZE_MAX ||
       (value->attributes&(kFileAttributeDirectory|kFileAttributeDevice))) return;
   auto lock=global_critical_region::AcquireDirect();

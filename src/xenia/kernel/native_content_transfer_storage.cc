@@ -26,6 +26,18 @@ bool SupportsManagedTransfer(const xam::ContentSourceState& state) {
          state.volume->identity() == state.managed_identity;
 }
 
+X_RESULT LocateTransferSource(xam::ContentManager& content,
+    const NativeContentTransferRequest& request,
+    const xam::ContentSourceState& source, xam::ContentCatalogLocation& location) {
+  static_assert(std::is_trivially_copyable_v<xam::XCONTENT_DATA_INTERNAL>);
+  xam::XCONTENT_DATA_INTERNAL row{};
+  static_assert(sizeof(row) == NativeContentTransferRequest::kSourceBytes);
+  std::memcpy(&row, request.source_row.data(), sizeof(row));
+  auto descriptor = xam::ProjectInternalContentIdentity(row);
+  descriptor.device_id = source.source.device_id;
+  return content.CaptureRegisteredContentLocation(source, descriptor, location);
+}
+
 }  // namespace
 
 NativeContentTransferStorage::NativeContentTransferStorage(
@@ -33,7 +45,8 @@ NativeContentTransferStorage::NativeContentTransferStorage(
     Processing source_receipt, Processing destination_receipt,
     xam::ContentSourceState source, xam::ContentSourceState destination,
     xam::ContentCatalogLocation location, NativeContentTransferRequest request,
-    bool changes_owner, bool requires_source_preparation)
+    bool changes_owner, bool requires_source_preparation,
+    std::optional<uint8_t> legacy_save_transfer_flags)
     : driver_(std::move(driver)),
       source_receipt_(std::move(source_receipt)),
       destination_receipt_(std::move(destination_receipt)),
@@ -42,12 +55,49 @@ NativeContentTransferStorage::NativeContentTransferStorage(
       location_(std::move(location)),
       request_(std::move(request)),
       changes_owner_(changes_owner),
-      requires_source_preparation_(requires_source_preparation) {}
+      requires_source_preparation_(requires_source_preparation),
+      legacy_save_transfer_flags_(legacy_save_transfer_flags) {}
+
+std::optional<NativeContentTransferStorage::DeviceBindings>
+NativeContentTransferStorage::CaptureDeviceBindings(
+    const NativeContentStorageDriver& driver,
+    const NativeContentTransferRequest& request) {
+  auto source = driver.CaptureContentProcessing(request.source_device());
+  auto destination = driver.CaptureContentProcessing(
+      request.destination_device.value_or(request.source_device()));
+  if (!source || !destination) {
+    return std::nullopt;
+  }
+  return DeviceBindings{std::move(*source), std::move(*destination)};
+}
+
+std::optional<uint8_t> NativeContentTransferStorage::ReadLegacySourceTransferFlags(
+    const NativeContentStorageDriver& driver, xam::ContentManager& content,
+    const NativeContentTransferRequest& request, const DeviceBindings& devices) {
+  if (request.source_content_type() != uint32_t(XContentType::kSavedGame) ||
+      devices.source.native_id() != request.source_device() ||
+      devices.source.optical_source() ||
+      !driver.ContentProcessingCurrent(devices.source)) {
+    return std::nullopt;
+  }
+  std::error_code error;
+  auto source = content.sources().CaptureSourceCached(devices.source.volume(), error);
+  if (!source || !SupportsManagedTransfer(*source)) {
+    return std::nullopt;
+  }
+  xam::ContentCatalogLocation location;
+  if (LocateTransferSource(content, request, *source, location) != X_ERROR_SUCCESS ||
+      !driver.ContentProcessingCurrent(devices.source)) {
+    return std::nullopt;
+  }
+  return content.ReadLegacySaveTransferFlags(location);
+}
 
 std::unique_ptr<NativeContentTransferStorage> NativeContentTransferStorage::Capture(
     const std::shared_ptr<NativeContentStorageDriver>& driver,
     xam::ContentManager& content, const NativeContentTransferRequest& request,
-    uint8_t effective_source_attributes, X_RESULT& status) try {
+    uint8_t effective_source_attributes, X_RESULT& status,
+    const DeviceBindings* original_devices) try {
   if (global_critical_region::is_held_by_current_thread()) {
     status = X_ERROR_BUSY;
     return {};
@@ -62,25 +112,28 @@ std::unique_ptr<NativeContentTransferStorage> NativeContentTransferStorage::Capt
     status = X_ERROR_DEVICE_NOT_CONNECTED;
     return {};
   }
-  auto source_receipt = driver->CaptureContentProcessing(request.source_device());
-  auto destination_receipt = driver->CaptureContentProcessing(target->device);
-  if (!source_receipt || !destination_receipt) {
+  auto current_devices = original_devices ? std::nullopt : CaptureDeviceBindings(*driver, request);
+  const auto* devices = original_devices ? original_devices : current_devices ? &*current_devices : nullptr;
+  if (!devices || devices->source.native_id() != request.source_device() ||
+      devices->destination.native_id() != target->device ||
+      !driver->ContentProcessingCurrent(devices->source) ||
+      !driver->ContentProcessingCurrent(devices->destination)) {
     status = X_ERROR_DEVICE_NOT_CONNECTED;
     return {};
   }
-  if (source_receipt->optical_source() || destination_receipt->optical_source()) {
+  if (devices->source.optical_source() || devices->destination.optical_source()) {
     status = X_ERROR_NOT_SUPPORTED;
     return {};
   }
   auto& registry = content.sources();
   std::error_code error;
-  auto source = registry.CaptureSourceCached(source_receipt->volume(), error);
+  auto source = registry.CaptureSourceCached(devices->source.volume(), error);
   if (!source) {
     status = LookupResult(error);
     return {};
   }
   auto destination =
-      registry.CaptureSourceCached(destination_receipt->volume(), error);
+      registry.CaptureSourceCached(devices->destination.volume(), error);
   if (!destination) {
     status = LookupResult(error);
     return {};
@@ -90,27 +143,23 @@ std::unique_ptr<NativeContentTransferStorage> NativeContentTransferStorage::Capt
     return {};
   }
 
-  static_assert(std::is_trivially_copyable_v<xam::XCONTENT_DATA_INTERNAL>);
-  xam::XCONTENT_DATA_INTERNAL row{};
-  static_assert(sizeof(row) == NativeContentTransferRequest::kSourceBytes);
-  std::memcpy(&row, request.source_row.data(), sizeof(row));
-  auto descriptor = xam::ProjectInternalContentIdentity(row);
-  descriptor.device_id = source->source.device_id;
   xam::ContentCatalogLocation location;
-  status = content.CaptureRegisteredContentLocation(*source, descriptor, location);
+  status = LocateTransferSource(content, request, *source, location);
   if (status != X_ERROR_SUCCESS) { return {}; }
-  if (!driver->ContentProcessingCurrent(*source_receipt) ||
-      !driver->ContentProcessingCurrent(*destination_receipt) ||
+  if (!driver->ContentProcessingCurrent(devices->source) ||
+      !driver->ContentProcessingCurrent(devices->destination) ||
       !registry.CaptureStorageVolume(*destination)) {
     status = X_ERROR_DEVICE_NOT_CONNECTED;
     return {};
   }
   const bool changes_owner = request.destination_xuid &&
                              target->xuid != location.descriptor.xuid;
+  const auto legacy_save_transfer_flags = content.ReadLegacySaveTransferFlags(location);
   return std::unique_ptr<NativeContentTransferStorage>(new NativeContentTransferStorage(
-      driver, std::move(*source_receipt), std::move(*destination_receipt),
+      driver, devices->source, devices->destination,
       std::move(*source), std::move(*destination), std::move(location), request,
-      changes_owner, target->requires_native_source_preparation));
+      changes_owner, target->requires_native_source_preparation,
+      legacy_save_transfer_flags));
 } catch (const std::bad_alloc&) {
   status = X_ERROR_NOT_ENOUGH_MEMORY;
   return {};
@@ -130,12 +179,9 @@ X_RESULT NativeContentTransferStorage::Execute(
       !content.sources().CaptureStorageVolume(source_)) {
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
-  if (request_.kind == NativeContentTransferKind::kMove) {
-    return content.MoveManagedContent(location_, destination_, canceled, progress,
-                                      observer);
-  }
-  return content.CopyManagedContent(location_, destination_, canceled, progress,
-                                    observer);
+  return content.TransferManagedContent(
+      location_, destination_, request_.kind == NativeContentTransferKind::kMove,
+      canceled, progress, observer, legacy_save_transfer_flags_);
 }
 
 X_RESULT NativeContentTransferStorage::ExecuteNative(

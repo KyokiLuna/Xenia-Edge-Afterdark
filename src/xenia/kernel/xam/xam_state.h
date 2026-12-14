@@ -70,6 +70,7 @@ class XamState {
   void LoadSpaInfo(const SpaInfo* info);
 
   void SetContentRegisterCallback(uint32_t callback);
+  void NotifyContentRemoved(const XCONTENT_DATA_INTERNAL& removed);
 
   bool IsUIActive() const { return is_xam_dialog_present_.load(); }
 
@@ -82,7 +83,11 @@ class XamState {
   uint32_t GetIptvNameAddress() const { return iptv_name_address_; }
 
   X_DASH_APP_INFO dash_app_info_ = {};
-  uint32_t content_register_callback = 0;
+
+ private:
+  uint32_t content_register_callback_ = 0;
+
+ public:
 
   std::atomic<bool> is_xam_dialog_present_ = false;
 
@@ -117,6 +122,11 @@ class XamState {
   std::array<uint32_t, 0x12> language_fallback_address_{};
   std::array<uint32_t, 0x7> language_type_face_patch_{};
   uint32_t iptv_name_address_{};
+
+  std::mutex content_callback_mutex_;
+  uint64_t content_callback_revision_ = 0;
+  uint64_t content_callback_title_generation_ = 0;
+  uint64_t content_callback_load_generation_ = 0;
 };
 
 }  // namespace xam

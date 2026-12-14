@@ -317,27 +317,31 @@ static xam::XCONTENT_DATA_INTERNAL InternalContentData(
   item.title_id = data.title_id;
 
   std::vector<uint8_t> metadata;
-  xam::ContentManager::MetadataLicense license;
+  xam::ContentManager::ContentListingMetadata listing;
   if (!kernel_state->content_manager()->GetContentMetadata(
           data.xuid, data, &metadata, /*include_catalog_artwork=*/false,
-          &license) &&
+          &listing) &&
       metadata.size() == sizeof(vfs::XContentMetadata)) {
     const auto* header =
         reinterpret_cast<const vfs::XContentMetadata*>(metadata.data());
     item.category = header->category;
     item.content_size = header->content_size;
+    if (listing.projected_attributes) {
+      item.content_size = listing.projected_attributes->size;
+      item.creation_time = listing.projected_attributes->creation_time;
+    }
     xe::string_util::copy_and_swap_truncating(
         item.title_name, header->title_name(), xe::countof(item.title_name));
-    if (license.catalog_effective) {
-      item.license_mask = *license.catalog_effective;
-    } else if (license.installed_unrestricted) {
+    if (listing.catalog_effective) {
+      item.license_mask = *listing.catalog_effective;
+    } else if (listing.installed_unrestricted) {
       const uint32_t title_id = item.title_id;
       auto [configured, inserted] = configured_masks.try_emplace(title_id, 0);
       if (inserted) {
         configured->second = static_cast<uint32_t>(
             config::ResolveInt32GameConfig(title_id, "license_mask").value_or(0));
       }
-      item.license_mask = *license.installed_unrestricted | configured->second;
+      item.license_mask = *listing.installed_unrestricted | configured->second;
     }
   }
   return item;

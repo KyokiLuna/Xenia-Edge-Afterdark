@@ -800,19 +800,21 @@ HostPathEntry* HostPathDevice::ResolveCanonicalEntry(std::string_view relative) 
 
 namespace {
 
-// Content-type folders are named with an 8-digit hex value (e.g. 00000001).
-bool IsContentTypeName(const std::string& name) {
-  if (name.size() != 8) {
-    return false;
-  }
-  for (char c : name) {
-    const bool hex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') ||
-                     (c >= 'a' && c <= 'f');
-    if (!hex) {
-      return false;
-    }
-  }
-  return true;
+bool IsHexComponent(std::string_view name, size_t width) {
+  return name.size() == width && std::ranges::all_of(name, [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') ||
+           (c >= 'a' && c <= 'f');
+  });
+}
+
+// This device is rooted at Content. Title IDs and content types are both
+// eight hex digits. Only the third level can contain package projections.
+bool IsContentTypeDirectory(const Entry& type) {
+  const auto* title = type.parent();
+  const auto* owner = title ? title->parent() : nullptr;
+  const auto* root = owner ? owner->parent() : nullptr;
+  return root && !root->parent() && IsHexComponent(owner->name(), 16) &&
+         IsHexComponent(title->name(), 8) && IsHexComponent(type.name(), 8);
 }
 
 // A single-file content package is a directory holding one payload file. The
@@ -960,26 +962,19 @@ std::unique_ptr<HostPathEntry> HostPathDevice::PopulateChild(
   // GCRC and before this tree is visible. A closed/unknown managed leaf never
   // falls through to legacy payload substitution or child enumeration.
   if (collapse_content_packages_ &&
-      child_info.type==xe::filesystem::FileInfo::Type::kDirectory &&
-      IsContentTypeName(parent.name())) {
-    const auto physical=parent.host_path()/child_info.name;
-    if (const auto managed=ManagedFile(physical)) {
-      const auto view=managed->NamespaceView(*this);
-      auto* projected=HostPathEntry::Create(this,&parent,physical,child_info);
-      projected->managed_namespace_view_=view;
+      child_info.type == xe::filesystem::FileInfo::Type::kDirectory &&
+      IsContentTypeDirectory(parent)) {
+    const auto package_dir = parent.host_path() / child_info.name;
+    if (const auto managed = ManagedFile(package_dir)) {
+      const auto view = managed->NamespaceView(*this);
+      auto* projected = HostPathEntry::Create(this, &parent, package_dir, child_info);
+      projected->managed_namespace_view_ = view;
       if (view) projected->ApplyManagedNamespaceView();
       return std::unique_ptr<HostPathEntry>(projected);
     }
-  }
 
-  // On the content partition, present a single-file package (a directory
-  // under a content-type folder holding one payload file) as that file, the
-  // way the console stores it. A game that stats the raw content path then
-  // sees the save instead of an empty directory.
-  if (collapse_content_packages_ &&
-      child_info.type == xe::filesystem::FileInfo::Type::kDirectory &&
-      IsContentTypeName(parent.name())) {
-    const auto package_dir = parent.host_path() / child_info.name;
+    // Present legacy single-payload saves at the package path. Stat callers
+    // use the container size calculated below.
     xe::filesystem::FileInfo payload;
     if (ResolveSinglePackagePayload(package_dir, payload)) {
       const auto payload_host = package_dir / payload.name;
@@ -1057,7 +1052,9 @@ X_STATUS HostPathDevice::PublishCreatedPath(
     bool descend = false;
     std::unique_ptr<HostPathEntry> child;
     if (raw_view && physical == raw_policy->backing_path()) {
-      if (!IsContentTypeName(parent->name())) { return X_STATUS_ACCESS_DENIED; }
+      if (!IsContentTypeDirectory(*parent)) {
+        return X_STATUS_ACCESS_DENIED;
+      }
       filesystem::FileInfo info{};
       info.name = component;
       info.type = filesystem::FileInfo::Type::kDirectory;
@@ -1099,6 +1096,7 @@ X_STATUS HostPathDevice::PublishCreatedPath(
 
   // Release any third-party policy only after dropping namespace ownership.
   std::shared_ptr<ManagedFileService> current_policy;
+  std::vector<std::unique_ptr<Entry>> retired_children;
   auto lock = global_critical_region_.Acquire();
   if (!root_entry_ || !storage_ || namespace_retiring() || storage_->retiring()) {
     return X_STATUS(0xC000009D);  // STATUS_DEVICE_NOT_CONNECTED
@@ -1126,10 +1124,33 @@ X_STATUS HostPathDevice::PublishCreatedPath(
     }
     auto* host = dynamic_cast<HostPathEntry*>(existing);
     if (!host || host->delete_on_close() ||
-        host->host_path() != projected->host_path() ||
-        host->attributes() != projected->attributes() ||
-        host->managed_namespace_view_ != projected->managed_namespace_view_) {
+        host->host_path() != projected->host_path()) {
       return X_STATUS_OBJECT_NAME_COLLISION;
+    }
+    if (host->attributes() != projected->attributes() ||
+        host->managed_namespace_view_ != projected->managed_namespace_view_) {
+      // A verified signed projection can take over this physical folder's
+      // own leaf. An already open object in that subtree still has the old
+      // namespace shape and must finish before the type switch.
+      if (!raw_view || projected != parent || host->managed_namespace_view_ ||
+          !(host->attributes() & kFileAttributeDirectory) ||
+          (projected->attributes() &
+           (kFileAttributeDirectory | kFileAttributeDevice))) {
+        return X_STATUS_OBJECT_NAME_COLLISION;
+      }
+      if (host->has_open_files()) {
+        return HostStorageError(
+            std::make_error_code(std::errc::device_or_resource_busy));
+      }
+      host->managed_namespace_view_ =
+          std::move(projected->managed_namespace_view_);
+      host->ApplyManagedNamespaceView();
+      if (host->attributes() & kFileAttributeDirectory) {
+        projected->managed_namespace_view_ =
+            std::move(host->managed_namespace_view_);
+        return X_STATUS_ACCESS_DENIED;
+      }
+      retired_children.swap(host->children_);
     }
     current = host;
     prepared = projected;

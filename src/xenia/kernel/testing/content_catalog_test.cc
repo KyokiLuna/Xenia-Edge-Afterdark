@@ -436,6 +436,59 @@ TEST_CASE("Header names never redirect physical content identity",
   }
 }
 
+TEST_CASE("Legacy save metadata uses the resolved package owner",
+          "[content][catalog][owned_legacy_metadata]") {
+  CatalogScratch scratch;
+  constexpr uint64_t owner = 0xE100000000000001;
+  const auto title = scratch.root / "hdd/E100000000000001/5841096A";
+  const auto package = title / "00000001/LegacySave";
+  const auto header = title / "Headers/00000001/LegacySave.header";
+  REQUIRE(std::filesystem::create_directories(package / "journal"));
+  REQUIRE(std::filesystem::create_directories(header.parent_path()));
+  std::ofstream(package / "state") << "state";
+  std::ofstream(package / "journal" / "log") << "log";
+
+  auto data = ProfileRecord();
+  data.title_id = 0x5841096A;
+  data.content_type = XContentType::kSavedGame;
+  data.xuid = owner;
+  data.set_file_name("LegacySave");
+  data.set_display_name(u"Owned legacy save");
+  auto stored = data;
+
+  ContentManager content(ContentManager::ReadOnlyCatalogTag{},
+                         scratch.root / "hdd");
+  std::vector<uint8_t> bytes;
+  SECTION("An internal descriptor supplies the owner without a fallback") {
+    WriteLegacyHeader(header, stored);
+    REQUIRE(content.GetContentMetadata(0, data, &bytes) == X_ERROR_SUCCESS);
+  }
+  SECTION("Older sidecars can omit the owner when the path establishes it") {
+    stored.xuid = 0;
+    WriteLegacyHeader(header, stored);
+    data.xuid = 0;
+    REQUIRE(content.GetContentMetadata(owner, data, &bytes) == X_ERROR_SUCCESS);
+  }
+  SECTION("A sidecar cannot claim a different owner than the selected path") {
+    stored.xuid = owner + 1;
+    WriteLegacyHeader(header, stored);
+    REQUIRE(content.GetContentMetadata(0, data, &bytes) == X_ERROR_FILE_NOT_FOUND);
+    CHECK(bytes.empty());
+    return;
+  }
+  REQUIRE(bytes.size() == sizeof(vfs::XContentMetadata));
+  auto metadata = std::make_unique<vfs::XContentMetadata>();
+  std::memcpy(metadata.get(), bytes.data(), bytes.size());
+  CHECK(metadata->content_type == XContentType::kSavedGame);
+  CHECK(metadata->execution_info.title_id == 0x5841096A);
+  CHECK(metadata->display_name_raw.uint[0][0] == uint16_t('O'));
+  ContentAttributes attributes{};
+  REQUIRE(content.GetContentAttributes(owner, data, &attributes) ==
+          X_ERROR_SUCCESS);
+  CHECK(attributes.size == 8);
+  CHECK(metadata->content_size == attributes.size);
+}
+
 TEST_CASE("Selected source provenance survives overlapping host roots",
           "[content][catalog]") {
   CatalogScratch scratch;
@@ -844,7 +897,9 @@ TEST_CASE("Catalog destructive operations share actual file and mapping leases",
                                         error);
   REQUIRE(held);
   REQUIRE(content.TruncateContent(1, data) == X_ERROR_SHARING_VIOLATION);
-  REQUIRE(content.DeleteContent(1, data) == X_ERROR_SHARING_VIOLATION);
+  std::optional<XCONTENT_DATA_INTERNAL> removed{XCONTENT_DATA_INTERNAL{}};
+  REQUIRE(content.DeleteContent(1, data, &removed) == X_ERROR_SHARING_VIOLATION);
+  REQUIRE_FALSE(removed);
   REQUIRE(ReadText(package / "nested/save") == "save");
   held.reset();
   auto mapped = source->storage->MapRead(relative / "nested/save", 0, 0, error);
@@ -862,10 +917,19 @@ TEST_CASE("Catalog destructive operations share actual file and mapping leases",
   REQUIRE(ReadText(package / vfs::kPackageThumbnailFileName) == "picture");
   REQUIRE(ReadText(other / "Account") == "other package");
   REQUIRE_FALSE(std::filesystem::exists(package.parent_path() / "PROFILE"));
-  REQUIRE(content.DeleteContent(1, data) == X_ERROR_SUCCESS);
+  REQUIRE(content.DeleteContent(1, data, &removed) == X_ERROR_SUCCESS);
+  REQUIRE(removed);
+  CHECK(removed->device_id == source->source.device_id);
+  CHECK(removed->xuid == 1);
+  CHECK(removed->title_id == 0xFFFE07D1u);
+  CHECK(removed->content_type == XContentType::kProfile);
+  CHECK(removed->file_name() == "PrOfIlE");
+  CHECK(removed->display_name().empty());
+  CHECK(removed->category == 0);
   REQUIRE_FALSE(std::filesystem::exists(package));
   REQUIRE(ReadText(other / "Account") == "other package");
-  REQUIRE(content.DeleteContent(1, data) == X_ERROR_FILE_NOT_FOUND);
+  REQUIRE(content.DeleteContent(1, data, &removed) == X_ERROR_FILE_NOT_FOUND);
+  REQUIRE_FALSE(removed);
 }
 
 TEST_CASE("Catalog file truncation retains managed source ownership",
@@ -1939,6 +2003,58 @@ TEST_CASE("Managed package create returns only with durable discoverable metadat
   }
 }
 
+TEST_CASE("Managed saved-game transfer policy survives metadata changes",
+          "[content][catalog][saved_game_transfer_policy]") {
+  CatalogScratch scratch;
+  ManagedCatalogStorage storage(scratch);
+  ContentManager content(storage.context, scratch.root / "hdd");
+  storage.RequireWritable(content);
+  auto save = ProfileRecord();
+  save.content_type = XContentType::kSavedGame;
+  save.set_file_name("save");
+  const auto header =
+      scratch.root / "hdd/0000000000000001/FFFE07D1/Headers/00000001/save.header";
+  std::optional<uint32_t> flags;
+  uint8_t expected = 0;
+  SECTION("An older sidecar retains cross-device use for its current owner") {
+    expected = DeviceTransfer;
+  }
+  SECTION("Default creation enables both stock transfer permissions") {
+    flags = vfs::XContentFlag::kCreateNew;
+    expected = DeviceTransfer | ProfileTransfer;
+  }
+  SECTION("The device prohibition survives a rename") {
+    flags = vfs::XContentFlag::kCreateNew | vfs::XContentFlag::kNoDeviceTransfer;
+    expected = ProfileTransfer;
+  }
+  SECTION("A move-only save cannot advertise either ordinary permission") {
+    flags = vfs::XContentFlag::kCreateNew | vfs::XContentFlag::kMoveOnly;
+    expected = MoveOnlyTransfer;
+  }
+  SECTION("Explicit denial has a different provenance than an old header") {
+    flags = vfs::XContentFlag::kCreateNew | vfs::XContentFlag::kNoDeviceTransfer |
+            vfs::XContentFlag::kNoProfileTransfer;
+  }
+  REQUIRE(content.CreatePackage(1, save, flags) == X_ERROR_SUCCESS);
+  const auto before = ReadText(header);
+  const auto check_policy = [&](ContentManager& manager) {
+    std::vector<uint8_t> bytes;
+    REQUIRE(manager.GetContentMetadata(0, save, &bytes) == X_ERROR_SUCCESS);
+    REQUIRE(bytes.size() == sizeof(vfs::XContentMetadata));
+    CHECK(bytes[offsetof(vfs::XContentMetadata, flags)] == expected);
+    ContentCatalogLocation location;
+    REQUIRE(manager.CaptureContentLocation(0, save, location) == X_ERROR_SUCCESS);
+    CHECK(manager.ReadLegacySaveTransferFlags(location) == expected);
+  };
+  check_policy(content);
+  save.set_display_name(u"Renamed save");
+  REQUIRE(content.WriteContentHeaderFile(1, save) == X_ERROR_SUCCESS);
+  const auto after = ReadText(header);
+  CHECK(after.substr(sizeof(XCONTENT_AGGREGATE_DATA)) ==
+        before.substr(sizeof(XCONTENT_AGGREGATE_DATA)));
+  check_policy(content);
+}
+
 TEST_CASE("Managed metadata refuses malformed old headers without replacing bytes",
           "[content][catalog][mutation]") {
   CatalogScratch scratch;
@@ -2364,7 +2480,7 @@ TEST_CASE("Ordinary installed Arcade row uses its exact unrestricted license",
     REQUIRE(count == 1);
     return wire;
   };
-  ContentManager::MetadataLicense observed;
+  ContentManager::ContentListingMetadata observed;
   std::vector<uint8_t> bytes;
   REQUIRE(runtime.content().GetContentMetadata(0, rows.front(), &bytes, false, &observed) ==
           X_ERROR_SUCCESS);

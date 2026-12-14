@@ -380,10 +380,44 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
       ContextBarrier();
       CallExtern(builtins()->native_profile_status_free);
     }
-    if(start_address==kernel::NativeContentResolve::kProducerFunction &&
-       address==kernel::NativeContentResolve::kProducerInstruction &&
-       code==kernel::NativeContentResolve::kProducerWord){
-      ContextBarrier();CallExtern(builtins()->native_content_resolve_producer);
+    using Content = kernel::NativeContentResolve;
+    if ((start_address == Content::kProducerFunction && address == Content::kProducerInstruction &&
+         code == Content::kProducerWord) ||
+        (start_address == Content::kTransferProducer && address == Content::kTransferRequestEx &&
+         code == Content::kTransferRequestExWord) ||
+        (start_address == Content::kTransferWorker && address == Content::kTransferExpansionReturn &&
+         code == Content::kTransferExpansionReturnWord)) {
+      ContextBarrier();
+      StoreContext(offsetof(PPCContext, scratch), LoadConstantUint64(address));
+      CallExtern(builtins()->native_content_resolve_producer);
+    }
+    if (address == Content::kTransferWorkerLink &&
+        code == Content::kTransferWorkerLinkWord) {
+      // FE enters this switch arm through CTR. Its return instruction can
+      // execute in a separately translated block. The observer independently
+      // binds the native image, saved caller frame and original packet.
+      if (cvars::native_system_ui_trace) {
+        XELOGI("Native transfer return {:08X} translated in {:08X}",
+               address, start_address);
+      }
+      ContextBarrier();
+      StoreContext(offsetof(PPCContext, scratch), LoadConstantUint64(address));
+      CallExtern(builtins()->native_content_resolve_producer);
+    }
+    if (start_address == Content::kTransferWorker &&
+        ((address == Content::kTransferPolicy && code == Content::kTransferPolicyWord) ||
+         (address == Content::kTransferMetadataCall &&
+          code == Content::kTransferMetadataCallWord))) {
+      const auto next = address == Content::kTransferMetadataCall
+                            ? address + 4
+                            : Content::kTransferWorkerExit;
+      if (auto* exit = LookupLabel(next)) {
+        ContextBarrier();
+        StoreContext(offsetof(PPCContext, scratch), LoadConstantUint64(address));
+        CallExtern(builtins()->native_content_resolve_producer);
+        ContextBarrier();
+        BranchTrue(LoadContext(offsetof(PPCContext, scratch), INT64_TYPE), exit);
+      }
     }
     InstrData i;
     i.address = address;

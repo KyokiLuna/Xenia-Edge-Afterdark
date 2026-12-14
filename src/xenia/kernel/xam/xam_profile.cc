@@ -15,6 +15,7 @@
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/profile_manager.h"
 #include "xenia/kernel/native_profile_creation_worker.h"
+#include "xenia/kernel/native_system_ui_service.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xam/xam_state.h"
 
@@ -44,6 +45,26 @@ dword_result_t XamProfileFindAccount_entry(
   return X_ERROR_SUCCESS;
 }
 DECLARE_XAM_EXPORT1(XamProfileFindAccount, kUserProfiles, kImplemented);
+
+dword_result_t XamProfileLoadAccountInfo_entry(dword_t device_id, qword_t xuid,
+                                              lpvoid_t account) {
+  auto* kernel = kernel_state();
+  const uint32_t output = account.guest_address();
+  if (!xuid || !output || (output & 3) ||
+      !util::GuestIoRangeValid(*kernel->memory(), output,
+                              sizeof(X_XAMACCOUNTINFO), true)) {
+    return X_E_INVALIDARG;
+  }
+  const std::array<uint64_t, 3> args{uint32_t(device_id), uint64_t(xuid), output};
+  const auto native = NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
+      kernel, NativeSystemUiPublicCall::kProfileLoadAccount, args);
+  using Disposition = NativeSystemUiPublicCallResult::Disposition;
+  if (native.disposition == Disposition::kReturned) {
+    return native.value;
+  }
+  return X_HRESULT_FROM_WIN32(native.value ? native.value : X_ERROR_NOT_READY);
+}
+DECLARE_XAM_EXPORT1(XamProfileLoadAccountInfo, kUserProfiles, kImplemented);
 
 dword_result_t XamProfileOpen_entry(
     qword_t xuid, lpstring_t mount_path, dword_t flags,

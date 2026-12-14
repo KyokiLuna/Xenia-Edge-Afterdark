@@ -232,6 +232,7 @@ class NativeSystemUiService
 
  private:
   friend class ::xe::Emulator;
+  static void ReceiveLegacyProfileMetadata(cpu::ppc::PPCContext*) noexcept;
   // Metadata-only observation from the external pre-title failure boundary.
   void ReportProfileIdentityRefusalOnCoordinator(
       KernelState*, const char* boundary = "Coordinator") const noexcept;

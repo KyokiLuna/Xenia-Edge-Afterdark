@@ -73,12 +73,14 @@
 #include "xenia/kernel/native_xui_imports.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/guest_io_buffer.h"
+#include "xenia/kernel/util/native_wait_snapshot.h"
 #include "xenia/kernel/xam/content_manager.h"
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xconfig.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/memory.h"
+#include "xenia/vfs/devices/stfs_xbox.h"
 #include "xenia/xbox.h"
 
 DECLARE_bool(native_system_first_record_probe);
@@ -289,6 +291,63 @@ bool ValidEditorLoaderSource(const GuestRuntimeCallExecutor& calls) {
   }
   return true;
 }
+
+constexpr uint32_t kLegacyProfileDeviceResolver = 0x8167A560;
+constexpr uint32_t kLegacyProfileFactory = 0x8167EFC8;
+constexpr uint32_t kLegacyProfileWantsMetadata = 0x81933E60;
+constexpr uint32_t kDashboardStorageAccountReturn = 0x922F8110;
+constexpr uint32_t kLegacyProfileMetadataBytes = sizeof(vfs::XContentMetadata);
+
+bool ValidLegacyProfileFactory(const GuestRuntimeCallExecutor& calls) {
+  struct Body { uint32_t address, bytes; std::string_view sha; };
+  constexpr Body bodies[]{
+      {kLegacyProfileDeviceResolver, 88,
+       "cbe696bb2d260b64b2b6535f67603658f9236547ac225f2cee56a95fa29d1781"},
+      {kLegacyProfileFactory, 1524,
+       "f77db4d9de1478747bed257e24a7ddd3b8fa84ca197a38660ae9730e5c0fe49b"},
+      {kLegacyProfileWantsMetadata, 8,
+       "2bf7a94759a252fd0d2af700ff876c19ab13998fb28ac5b0db3c70cdbc9ef8d6"},
+  };
+  auto lock = global_critical_region::AcquireDirect();
+  const auto module = calls.module();
+  auto* memory = calls.kernel()->memory();
+  if (!module || module->load_generation() != calls.load_generation()) {
+    return false;
+  }
+  for (const auto& body : bodies) {
+    if (memory->QueryRangeAccess(body.address, body.bytes) == memory::PageAccess::kNoAccess) {
+      return false;
+    }
+    for (uint32_t at = body.address; at < body.address + body.bytes; at += 4) {
+      xex2_section_type section;
+      if (calls.kernel()->GetUserModuleForAddress(at).get() != module.get() ||
+          !module->xex_module()->GetPageSectionType(at, &section) ||
+          section != XEX_SECTION_CODE ||
+          module->xex_module()->TranslateCode(at) != memory->TranslateVirtual<const uint8_t*>(at)) {
+        return false;
+      }
+    }
+    std::array<uint8_t, 32> digest;
+    mbedtls_sha256(memory->TranslateVirtual<const uint8_t*>(body.address), body.bytes,
+                   digest.data(), 0);
+    constexpr char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < digest.size(); ++i) {
+      if (body.sha[i * 2] != hex[digest[i] >> 4] ||
+          body.sha[i * 2 + 1] != hex[digest[i] & 15]) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+struct LegacyProfileMetadataCapture {
+  cpu::ppc::PPCContext* context;
+  uint32_t receiver, device, producer_sp;
+  std::array<uint8_t, kLegacyProfileMetadataBytes> bytes;
+  bool captured = false;
+};
+
 struct EditorHandoffPayload {
   std::array<uint8_t,0x10C> data{};
   std::array<char,0x104> path{};
@@ -722,6 +781,8 @@ struct NativeSystemUiService::State {
     std::shared_ptr<const NativeSystemContent> content;
     std::shared_ptr<const NativeAvatarBackingLease> package_mode_output;
     std::shared_ptr<const NativeServiceBackingLease> service_backing;
+    std::shared_ptr<LegacyProfileMetadataCapture> legacy_profile_metadata;
+    std::shared_ptr<const xam::ProfileSettingsReadUse> account_read_mount;
     Memory* image_scratch_memory = nullptr;
     uint32_t image_scratch = 0;
     NativeImportDomain::Operation domain_operation;
@@ -792,6 +853,9 @@ struct NativeSystemUiService::State {
   // with their C++/module/transport ownership; never allocate a quarantine
   // tail.
   std::vector<std::shared_ptr<PublicInvocation>> public_invocations;
+  bool BuildLegacyProfileMetadata(PublicInvocation&, uint32_t device_id,
+                                  uint64_t xuid, const xam::X_XAMACCOUNTINFO&,
+                                  vfs::XContentMetadata&);
 
   static std::mutex registry_mutex;
   static std::map<KernelState*, std::weak_ptr<KernelAdmission>> registry;
@@ -902,6 +966,141 @@ std::mutex NativeSystemUiService::State::registry_mutex;
 std::map<KernelState*,
          std::weak_ptr<NativeSystemUiService::State::KernelAdmission>>
     NativeSystemUiService::State::registry;
+
+bool NativeSystemUiService::State::BuildLegacyProfileMetadata(
+    PublicInvocation& invocation, uint32_t device_id, uint64_t xuid,
+    const xam::X_XAMACCOUNTINFO& account, vfs::XContentMetadata& metadata) {
+  auto& calls = *invocation.calls;
+  auto* kernel = calls.kernel();
+  auto& memory = *kernel->memory();
+  auto* thread = invocation.caller->thread_state();
+  auto* context = thread->context();
+  constexpr uint32_t kCallFrame =
+      cpu::kGuestCallExecuteStackPadding + 0x160;
+  if (!PreparedTitleIsCurrent() || context->r[1] > UINT32_MAX ||
+      context->r[1] < kCallFrame || !ValidLegacyProfileFactory(calls)) {
+    return false;
+  }
+  using Arg = cpu::GuestCallArgument;
+  const std::array<Arg, 1> resolve{Arg::UInt32(device_id)};
+  const auto device = cpu::ExecuteGuestCall(kernel->processor(), thread,
+                                            kLegacyProfileDeviceResolver, resolve);
+  if (!device.executed || !uint32_t(device.value)) {
+    return false;
+  }
+  const auto trampoline = kernel->kernel_trampoline_group_.NewLongtermTrampoline(
+      ReceiveLegacyProfileMetadata);
+  if (!trampoline) {
+    return false;
+  }
+  auto capture = std::make_shared<LegacyProfileMetadataCapture>();
+  const uint32_t receiver = memory.SystemHeapAlloc(0x60);
+  if (!receiver) {
+    return false;
+  }
+  struct ReceiverScope {
+    State& state;
+    PublicInvocation& invocation;
+    Memory& memory;
+    uint32_t receiver;
+    ~ReceiverScope() {
+      {
+        std::lock_guard lock(state.mutex);
+        invocation.legacy_profile_metadata.reset();
+      }
+      memory.SystemHeapFree(receiver);
+    }
+  } scope{*this, invocation, memory, receiver};
+  auto* bytes = memory.TranslateVirtual<uint8_t*>(receiver);
+  std::memset(bytes, 0, 0x60);
+  xe::store_and_swap<uint32_t>(bytes, receiver + 4);
+  xe::store_and_swap<uint32_t>(bytes + 4, trampoline);
+  xe::store_and_swap<uint32_t>(bytes + 8, kLegacyProfileWantsMetadata);
+  const auto filename = fmt::format("{:016X}", xuid);
+  std::memcpy(bytes + 0x10, filename.c_str(), filename.size() + 1);
+  std::memcpy(bytes + 0x30, account.gamertag, sizeof(account.gamertag));
+  capture->context = context;
+  capture->receiver = receiver;
+  capture->device = uint32_t(device.value);
+  capture->producer_sp = uint32_t(context->r[1]) - kCallFrame;
+  {
+    std::lock_guard lock(mutex);
+    invocation.legacy_profile_metadata = capture;
+  }
+  // Zero asks the stock profile lane to supply FFFE07D1 and its resources.
+  // Stage mask zero and the predicate in the vtable request the full record.
+  const std::array<Arg, 9> args{
+      Arg::UInt64Register(xuid), Arg::UInt32(0),
+      Arg::UInt32(uint32_t(XContentType::kProfile)),
+      Arg::UInt32(receiver + 0x10), Arg::UInt32(receiver + 0x30),
+      Arg::UInt32(0), Arg::UInt32(0), Arg::UInt32(capture->device),
+      Arg::UInt32(receiver)};
+  const auto result = cpu::ExecuteGuestCall(kernel->processor(), thread,
+                                            kLegacyProfileFactory, args);
+  if (!result.executed || uint32_t(result.value) || !capture->captured) {
+    return false;
+  }
+  std::memcpy(&metadata, capture->bytes.data(), sizeof(metadata));
+  return true;
+}
+
+void NativeSystemUiService::ReceiveLegacyProfileMetadata(
+    cpu::ppc::PPCContext* context) noexcept try {
+  if (!context) {
+    return;
+  }
+  const auto receiver = context->r[3];
+  const auto stage = context->r[4];
+  context->r[3] = uint64_t(int64_t(int32_t(X_E_FAIL)));
+  std::shared_ptr<NativeSystemUiService> service;
+  {
+    std::lock_guard lock(State::registry_mutex);
+    const auto found = State::registry.find(context->kernel_state);
+    const auto admission = found == State::registry.end() ? nullptr : found->second.lock();
+    if (admission) {
+      service = admission->service.lock();
+    }
+  }
+  if (!service || !XThread::IsInThread()) {
+    return;
+  }
+  std::shared_ptr<LegacyProfileMetadataCapture> capture;
+  auto* current = XThread::GetCurrentThread();
+  {
+    auto& state = *service->state_;
+    std::lock_guard lock(state.mutex);
+    for (const auto& invocation : state.public_invocations) {
+      const auto& candidate = invocation->legacy_profile_metadata;
+      if (candidate && invocation->caller.get() == current &&
+          candidate->context == context && candidate->receiver == receiver) {
+        capture = candidate;
+        break;
+      }
+    }
+  }
+  if (!capture || capture->producer_sp != context->r[1] ||
+      context->r[13] != current->pcr_ptr()) {
+    return;
+  }
+  // The path-only stages describe the factory's path. This sink has no file
+  // backing and consumes only the lifetime-bound final metadata output.
+  if ((stage == 1 && context->lr == 0x8167F190) ||
+      (stage == 2 && context->lr == 0x8167F218) ||
+      (stage == 4 && context->lr == 0x8167F310) ||
+      (stage == 8 && context->lr == 0x8167F444)) {
+    context->r[3] = 0;
+    return;
+  }
+  if (stage == 0x10 && context->lr == 0x8167F59C && !capture->captured &&
+      context->r[7] == capture->device && context->r[6] <= UINT32_MAX &&
+      internal::ReadNativeWaitSnapshot<kLegacyProfileMetadataBytes>(
+          *context->kernel_state->memory(), uint32_t(context->r[6]), capture->bytes)) {
+    capture->captured = true;
+    context->r[3] = 0;
+  }
+} catch (...) {
+  context->r[3] = uint64_t(int64_t(int32_t(X_E_FAIL)));
+}
 
 struct NativeSystemUiService::NotificationPreferencePersistence::State {
   std::weak_ptr<NativeSystemUiService::State> service;
@@ -4421,12 +4620,15 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
   const bool package_mode =
       call == NativeSystemUiPublicCall::kGetPackageExperienceMode;
   const bool profile_sync = call == NativeSystemUiPublicCall::kProfileSync;
+  const bool profile_account =
+      call == NativeSystemUiPublicCall::kProfileLoadAccount;
   const bool png_decode = call == NativeSystemUiPublicCall::kPngDecode;
   const bool png_encode = call == NativeSystemUiPublicCall::kPngEncodeEx;
   const bool image_codec = png_decode || png_encode;
   const bool request_workspace =
       call == NativeSystemUiPublicCall::kSizeRequestWorkspace;
-  const bool buffered_service = image_codec || request_workspace;
+  const bool buffered_service =
+      image_codec || request_workspace || profile_account;
   // These original calls can wait on native services. An inherited global
   // critical region would prevent work on another guest thread from joining.
   if ((call == NativeSystemUiPublicCall::kLaunchAvatarEditor || package_mode ||
@@ -4617,6 +4819,13 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
                   memory.BorrowNativeServiceBacking(ranges);
             }
           }
+        } else if (profile_account) {
+          if (invocation->caller_code) {
+            const NativeServiceBackingRange account{
+                uint32_t(arguments[2]), sizeof(xam::X_XAMACCOUNTINFO), true};
+            invocation->service_backing =
+                kernel->memory()->BorrowNativeServiceBacking(std::span(&account, 1));
+          }
         } else if (image_codec) {
           if (invocation->caller_code) {
             auto& memory = *kernel->memory();
@@ -4800,10 +5009,64 @@ NativeSystemUiService::TryInvokePublicRegistersOnOriginalCaller(
           }
           executed = true;  // A false/throw after this point is uncertain.
           if (ingress) { ingress->MarkExecutionAttempt(); }
-          const auto native = invocation->editor
-              ? invocation->calls->ExecuteEditorOnOriginalCaller(*thread, arguments)
-              : invocation->calls->ExecuteDeferredPublicRegistersOnOriginalCaller(
-                    *thread, call, native_arguments);
+          const auto execute_original = [&] {
+            return invocation->editor
+                ? invocation->calls->ExecuteEditorOnOriginalCaller(*thread, arguments)
+                : invocation->calls->ExecuteDeferredPublicRegistersOnOriginalCaller(
+                      *thread, call, native_arguments);
+          };
+          GuestRuntime::ExecutionResult native;
+          bool read_with_mount = false;
+          if (profile_account) {
+            const uint32_t device = uint32_t(arguments[0]);
+            const uint64_t xuid = arguments[1];
+            auto* profiles = kernel->xam_state()->profile_manager();
+            read_with_mount = profiles->WithNativeProfileReadMount(
+                device, xuid, [&](const xam::ContentSourceState& source,
+                                  const std::shared_ptr<const xam::ProfileSettingsReadUse>& mount) {
+                  const auto read_account = [&] {
+                    invocation->account_read_mount = mount;
+                    native = execute_original();
+                    if (native.succeeded && invocation->service_backing->current() &&
+                        uint32_t(native.return_value) !=
+                            X_HRESULT_FROM_WIN32(X_ERROR_IO_PENDING)) {
+                      invocation->account_read_mount.reset();
+                    }
+                  };
+                  read_account();
+                  // The mapped Dashboard Storage lookup owns creation of a
+                  // signed package view for the exact loose local profile.
+                  if (!native.succeeded ||
+                      uint32_t(native.return_value) != X_HRESULT_FROM_WIN32(X_ERROR_PATH_NOT_FOUND) ||
+                      lr != kDashboardStorageAccountReturn ||
+                      caller.get() != kernel->GetExecutableModule().get() ||
+                      caller->title_id() != kDashboardID ||
+                      !invocation->service_backing->current() ||
+                      Word(kernel->memory(), lr - 4) != 0x48643571 ||
+                      caller->xex_module()->TranslateCode(lr - 4) !=
+                          kernel->memory()->TranslateVirtual<const uint8_t*>(lr - 4) ||
+                      !state->PreparedTitleIsCurrent()) {
+                    return;
+                  }
+                  const auto repair = profiles->RepairLegacyProfileForNativeRead(
+                      source, xuid, [&](const xam::X_XAMACCOUNTINFO& account,
+                                        vfs::XContentMetadata& metadata) {
+                        return state->BuildLegacyProfileMetadata(
+                            *invocation, device, xuid, account, metadata);
+                      });
+                  if (cvars::native_system_ui_trace) {
+                    XELOGI("Native legacy profile repair device={} status={:08X}",
+                           device, repair);
+                  }
+                  if (XSUCCEEDED(repair) && invocation->service_backing->current() &&
+                      state->PreparedTitleIsCurrent()) {
+                    read_account();
+                  }
+                });
+          }
+          if (!read_with_mount) {
+            native = execute_original();
+          }
           healthy = native.succeeded;
           if (buffered_service &&
               (!invocation->service_backing->current() ||

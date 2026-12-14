@@ -227,8 +227,27 @@ static void NativeMediaProviderReturn(PPCContext* c, void*, void*) {
       c, static_cast<uint32_t>(c->scratch));
 }
 static void NativeContentResolveProducer(PPCContext* c,void*,void*) {
-  xe::kernel::NativeContentResolve::ObserveProducerInstruction(c,
-      xe::kernel::NativeContentResolve::kProducerInstruction);
+  using Content = xe::kernel::NativeContentResolve;
+  switch (c->scratch) {
+    case Content::kProducerInstruction:
+      Content::ObserveProducerInstruction(c, Content::kProducerInstruction);
+      break;
+    case Content::kTransferRequestEx:
+      Content::ObserveTransferProducer(c);
+      break;
+    case Content::kTransferMetadataCall:
+      c->scratch = Content::ReadFolderTransferMetadata(c);
+      break;
+    case Content::kTransferExpansionReturn:
+      Content::ObserveTransferExpansionReturn(c);
+      break;
+    case Content::kTransferPolicy:
+      c->scratch = Content::ExecuteTransferAtPolicy(c);
+      break;
+    case Content::kTransferWorkerLink:
+      Content::ObserveTransferWorkerReturn(c);
+      break;
+  }
 }
 static void NativeProfileStorageReturn(PPCContext* c, void*, void*) {
   xe::kernel::NativeProfileCreationWorker::FinishOriginalStorage(c);

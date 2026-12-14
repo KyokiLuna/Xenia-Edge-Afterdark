@@ -25,6 +25,8 @@
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/native_avatar_service.h"
+#include "xenia/kernel/native_content_resolve.h"
+#include "xenia/kernel/native_content_transfer_contract.h"
 #include "xenia/kernel/native_system_ui_service.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/cpu/thread_state.h"
@@ -207,6 +209,26 @@ dword_result_t XamContentResolveInternal_entry(
       path_ptr, path_size, create_directory, root_name_ptr, overlapped_ptr);
 }
 DECLARE_XAM_EXPORT1(XamContentResolveInternal, kContent, kSketchy);
+
+dword_result_t XamContentCopyInternal_entry(
+    dword_t destination_xuid, dword_t destination_device, dword_t source,
+    dword_t progress, dword_t context, dword_t options, dword_t overlap) {
+  return NativeContentResolve::StartDashboardTransfer(
+      kernel_state(), NativeContentTransferKind::kCopy,
+      std::array<uint32_t, 7>{destination_xuid, destination_device, source, progress,
+                              context, options, overlap});
+}
+DECLARE_XAM_EXPORT1(XamContentCopyInternal, kContent, kSketchy);
+
+dword_result_t XamContentMoveInternal_entry(
+    dword_t destination_xuid, dword_t destination_device, dword_t source,
+    dword_t progress, dword_t context, dword_t options, dword_t overlap) {
+  return NativeContentResolve::StartDashboardTransfer(
+      kernel_state(), NativeContentTransferKind::kMove,
+      std::array<uint32_t, 7>{destination_xuid, destination_device, source, progress,
+                              context, options, overlap});
+}
+DECLARE_XAM_EXPORT1(XamContentMoveInternal, kContent, kSketchy);
 
 // https://github.com/MrColdbird/gameservice/blob/master/ContentManager.cpp
 dword_result_t XamContentCreateEnumeratorInternal_entry(
@@ -436,6 +458,19 @@ static X_RESULT CompleteRequest(pointer_t<XAM_OVERLAPPED> overlapped,
   return CompleteRequest(overlapped.guest_address(), result);
 }
 
+template <typename Source>
+static std::optional<Source> ReadContentRecord(uint32_t address) {
+  if (!address) {
+    return std::nullopt;
+  }
+  Source source{};
+  std::span<uint8_t> bytes(reinterpret_cast<uint8_t*>(&source), sizeof(source));
+  if (XFAILED(util::ReadGuestIoBuffer(*kernel_state()->memory(), address, bytes))) {
+    return std::nullopt;
+  }
+  return source;
+}
+
 dword_result_t xeXamContentCreate(dword_t user_index, lpstring_t root_name,
                                   lpvoid_t content_data_ptr,
                                   dword_t content_data_size, dword_t flags,
@@ -596,7 +631,8 @@ dword_result_t xeXamContentCreate(dword_t user_index, lpstring_t root_name,
     if (root_in_use && disposition != kDispositionState::Unknown) {
       if (disposition == kDispositionState::Create) {
         if (!content_manager->ContentExists(xuid, content_data)) {
-          result = content_manager->CreatePackage(xuid, content_data);
+          result = content_manager->CreatePackage(xuid, content_data,
+                                                  uint32_t(flags));
         }
         if (!result) { result = X_ERROR_DUP_NAME; }
       } else {
@@ -607,7 +643,8 @@ dword_result_t xeXamContentCreate(dword_t user_index, lpstring_t root_name,
 
     uint32_t content_license = 0;
     if (disposition == kDispositionState::Create) {
-      result = content_manager->CreateContent(root_name, xuid, content_data);
+      result = content_manager->CreateContent(root_name, xuid, content_data,
+                                              uint32_t(flags));
     } else if (disposition == kDispositionState::Open) {
       result = content_manager->OpenContent(root_name, xuid, content_data,
                                             content_license);
@@ -927,38 +964,48 @@ dword_result_t XamContentSetThumbnail_entry(
 }
 DECLARE_XAM_EXPORT1(XamContentSetThumbnail, kContent, kImplemented);
 
-dword_result_t xeXamContentDelete(dword_t user_index, lpvoid_t content_data_ptr,
-                                  dword_t content_data_size,
-                                  pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  XCONTENT_AGGREGATE_DATA content_data = *content_data_ptr.as<XCONTENT_DATA*>();
-  if (content_data_size == sizeof(XCONTENT_AGGREGATE_DATA)) {
-    content_data = *content_data_ptr.as<XCONTENT_AGGREGATE_DATA*>();
+static X_RESULT DeleteContentRecord(
+    uint32_t user_index, const std::optional<XCONTENT_AGGREGATE_DATA>& data,
+    uint32_t overlap) {
+  auto& state = *kernel_state();
+  if (overlap && !util::GuestIoRangeValid(*state.memory(), overlap,
+                                          sizeof(XAM_OVERLAPPED), true)) {
+    return X_ERROR_INVALID_PARAMETER;
+  }
+  if (!data) {
+    return CompleteRequest(overlap, X_ERROR_INVALID_PARAMETER);
   }
 
   uint64_t xuid = 0;
   X_RESULT result = ContentXuid(user_index, xuid);
   if (!result) {
-    result =
-        kernel_state()->content_manager()->DeleteContent(xuid, content_data);
+    std::optional<XCONTENT_DATA_INTERNAL> removed;
+    result = state.content_manager()->DeleteContent(xuid, *data, &removed);
+    if (removed) {
+      state.xam_state()->NotifyContentRemoved(*removed);
+    }
   }
-  return CompleteRequest(overlapped_ptr, result);
+  return CompleteRequest(overlap, result);
 }
 
 dword_result_t XamContentDelete_entry(
     dword_t user_index, lpvoid_t content_data_ptr,
     pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  return xeXamContentDelete(user_index, content_data_ptr, sizeof(XCONTENT_DATA),
-                            overlapped_ptr);
+  const auto data = ReadContentRecord<XCONTENT_DATA>(
+      content_data_ptr.guest_address());
+  return DeleteContentRecord(user_index,
+      data ? std::make_optional(XCONTENT_AGGREGATE_DATA(*data)) : std::nullopt,
+      overlapped_ptr.guest_address());
 }
 DECLARE_XAM_EXPORT1(XamContentDelete, kContent, kImplemented);
 
 dword_result_t XamContentDeleteInternal_entry(
     lpvoid_t content_data_ptr, pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  // INFO: Analysis of xam.xex shows that "internal" functions are wrappers with
-  // 0xFE as user_index.
-  // In XAM content size is set to 0x200.
-  return xeXamContentDelete(XUserIndexNone, content_data_ptr,
-                            sizeof(XCONTENT_AGGREGATE_DATA), overlapped_ptr);
+  // Both legacy aggregate rows and the 0x200-byte native row share the
+  // identity fields consumed by the deletion resolver.
+  return DeleteContentRecord(XUserIndexNone,
+      ReadContentRecord<XCONTENT_AGGREGATE_DATA>(content_data_ptr.guest_address()),
+      overlapped_ptr.guest_address());
 }
 DECLARE_XAM_EXPORT1(XamContentDeleteInternal, kContent, kImplemented);
 
@@ -1314,19 +1361,6 @@ static X_RESULT LaunchContentImage(uint32_t user_index,
   return X_ERROR_SUCCESS;
 }
 
-template <typename Source>
-static std::optional<Source> ReadLaunchContentRecord(uint32_t address) {
-  if (!address) {
-    return std::nullopt;
-  }
-  Source source{};
-  std::span<uint8_t> bytes(reinterpret_cast<uint8_t*>(&source), sizeof(source));
-  if (XFAILED(util::ReadGuestIoBuffer(*kernel_state()->memory(), address, bytes))) {
-    return std::nullopt;
-  }
-  return source;
-}
-
 static bool Is17559DashboardContentCall(uint32_t call, uint32_t instruction) {
   auto* thread = XThread::GetCurrentFiberThread();
   if (!thread && XThread::IsInThread()) {
@@ -1377,7 +1411,7 @@ static X_RESULT LaunchContentImageInternal(uint32_t record, uint32_t module,
                                            bool dashboard_internal_record = false) {
   const auto data = dashboard_internal_record
       ? ReadDashboardInternalContentRecord(record)
-      : ReadLaunchContentRecord<XCONTENT_AGGREGATE_DATA>(record);
+      : ReadContentRecord<XCONTENT_AGGREGATE_DATA>(record);
   if (!data) {
     return X_ERROR_INVALID_PARAMETER;
   }
@@ -1392,7 +1426,7 @@ static X_RESULT LaunchContentImageInternal(uint32_t record, uint32_t module,
 dword_result_t XamContentLaunchImage_entry(dword_t user_index,
                                            lpvoid_t content_data_ptr,
                                            lpstring_t xex_name) {
-  const auto data = ReadLaunchContentRecord<XCONTENT_DATA>(
+  const auto data = ReadContentRecord<XCONTENT_DATA>(
       content_data_ptr.guest_address());
   if (!data || IsCatalogVariantFileName(data->file_name())) {
     return X_ERROR_INVALID_PARAMETER;

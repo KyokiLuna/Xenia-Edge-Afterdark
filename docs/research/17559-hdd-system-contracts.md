@@ -5516,3 +5516,896 @@ See `r29-native-transfer-guest-files-r7/focused-recheck/result.json`
 for executable, fixture and log hashes. This replay enters the
 managed worker directly. Stock Storage UI admission through the
 original FE/`2000C` Task and final dashboard completion remain open.
+
+### Stock Copy and Move request ownership
+
+The flash Dashboard's two mapped imports now re-enter the installed
+17559 Copy and Move wrappers on the calling guest thread. The original
+wrapper builds FE/`2000C` and calls RequestEx. At that call, the
+content owner records the original packet and already-processed source
+and destination identities. The FE handler must present the same
+request through its genuine direct or Task callback. Reusing a native
+device number after removal cannot authorize a different volume.
+
+The original worker retains its read-only path and metadata probes.
+The managed storage adapter runs at `816863D4`, after the native
+permission checks and before the first move-only source mutation. It
+returns through the stock worker epilogue and the original FE completion
+path. The existing owner retains caller code until the worker returns
+or Task provenance withdraws before a worker enters. Shutdown cancels
+entered managed I/O and leaves Task completion to the original provider.
+
+The kernel import map identifies the optional expansion call at
+`8168632C` as ordinal `30C`, ExExpansionCall. The generic undefined
+extern leaves the positive expansion ID in guest r3, which the stock
+compare would interpret as success. For the admitted worker, the
+emulator reports the unavailable expansion as an error at that original
+return site. The native worker still reads the actual package permission
+byte and runs its subsequent policy branches.
+
+R30 built the Linux Release ELF and kernel test executable. The
+focused cases passed after disk space was restored. A synthetic PPC
+worker confirmed the policy guard leaves original instructions in
+control when there is no native owner. The stock callback replays
+confirmed real file handles, cancellation and retry. See
+`r30-stock-transfer-task-integration/focused/result.json` and
+`native-site-identity.json` in the same directory. The initial attempt
+also recorded the managed fixture correctly refusing admission after
+free space fell below 20 GiB.
+
+The normal dashboard route still needs a runtime witness of the
+original FE request, source metadata probe, managed commit and final
+overlap before it can pass. Test an ordinary save Folder Copy and Move
+across two disposable volumes, then cancel one transfer, unplug a
+device after selection and verify both catalogs after cold restart.
+Packed Move, SVOD companion packages, ownership changes and native
+move-only preparation remain open.
+
+### Stock Dashboard Copy result for a packed STFS title
+
+The resumed Linux replay booted the R30 Release with the installed
+17559 Dashboard and disposable HDD and USB roots. It listed the supplied
+Doritos Crash Course package under Games and Apps. Correcting the replay's
+controller binding put the virtual pad in slot zero and allowed the stock
+device selector to accept USB Storage. The earlier slot-one attempt is
+retained separately as a harness result.
+
+The confirmed Copy action entered the original XAM formatter with the
+`0x228`-byte FE/`2000C` request and reached the queued FE worker
+dispatch. The original overlap completion received Win32 `0x65B`
+and extended HRESULT `0x8007048F`. Dashboard displayed “Can't
+Perform Action.” The original HDD package still matched its supplied
+SHA-256, and the USB root contained no destination package.
+
+The first unresolved cut is between the admitted FE worker and its
+read-only source metadata query. Trace the exact device IDs in the
+copied packet and their native processing receipts, then distinguish
+the host admission return from the stock `8167A560` lookup. The
+evidence is in
+`r31-stock-transfer-dashboard-slot-zero/result.json`; it covers this
+packed Copy attempt. Folder Copy and Move still require separate
+runtime results.
+
+### Managed USB attachment and the Content directory layout
+
+R32 observed HDD ID 1 and USB ID 3 in the original Copy packet. The
+driver had a processing receipt for HDD only. The original portable
+worker opens the named volume at `8167AB4C`, issues the no-buffer
+`0x002D001C` control, and publishes the processed device on its normal
+return path. The host previously published the scoped name only for
+selected read-only media.
+
+R33 lets a registered writable USB volume use that same named-object
+handoff. The original call and queue cookie still scope its use. The
+name is bound to the exact mounted object and source generation and is
+withdrawn on removal. The selected-media path retains its own proof.
+The stock trace returned success for the name lookup and control and
+recorded the USB processing receipt. Copy entered the original worker
+and built the HDD source path. Its metadata open failed with
+`STATUS_NOT_A_DIRECTORY` and FE completed with `0x8007010B`. The source
+hash matched the supplied package and no USB package was published.
+Normal application shutdown separately reported an unproven native
+SYSTEM callback stop. See `r33-stock-copy/result.json`.
+
+The HDD Content mount has `XUID / Title ID / Content Type / Package`
+levels. Title IDs and content types both use eight hex digits. The
+old legacy-save projection used that spelling alone, so a content-type
+directory with one packed file could be published as a file. Population
+and incremental publication now share the package-parent test. The
+legacy single-payload representation still applies beneath the type
+directory, including after an owner directory is renamed.
+
+R34 passed the VFS regression and reopened the exact packed Crash
+Course file through the normal Dashboard route. The subsequent Copy
+metadata return was `0x80070570`, with the original HDD bytes intact
+and no USB destination. R35 then observed a successful header read at
+`81680340` and the failure immediately after the original signature
+routine, at `816803D0`. The matching Metro import map identifies
+`81A72524` as `XeKeysVerifyRSASignature`. In the mapped LIVE branch,
+`8167C424` calls it with selector 1, the SHA-1 of header bytes
+`[0x22C, 0x344)`, and the signature at `+0x04`.
+
+R36 implements selector 1 with the retail LIVE public key and the
+existing bounded PKCS#1 verifier. The public modulus layout was
+normalized from the BSD-licensed reference and independently verified
+using a supplied, signed title update for
+`41560855`, package `B9E1DCE360B3272572972F9F1D1E255693EF383B`.
+[stfschk public-key source](https://github.com/emoose/xbox-reversing/blob/master/stfschk/XeCrypt.cs)
+
+The direct guest ABI tests pass with the genuine title-update digest
+and signature. They reject changes to either input and reject the
+other selector's signature. The supplied Crash Course fixture still
+fails offline verification with the retail LIVE key. Its catalog
+visibility and earlier byte-for-byte host copy provide separate
+evidence from native package authentication. See the R35 trace and
+`r36-live-signature-contract/focused/result.json`.
+
+The Dashboard Storage replay with the authentic Black Ops Title
+Update #11 reached the stock “This item can’t be moved or copied”
+dialog before the monitored XAM transfer worker. The HDD bytes were
+still identical and the emulator shut down normally. This fixture
+establishes the valid signature and native listing, and a transferable
+save is still required to witness Copy, Move and the destination catalog
+through the original worker. See `r36-stock-signed-tu/result.json`.
+
+The directly invoked VFS executable passed 156 cases and 11,161
+assertions. The kernel run with a wildcard explicitly selected opt-in
+tests. Several lacked their local fixtures, and the installed Arcade
+entitlement case later reported a segmentation fault. The focused
+storage, transfer and RSA runs passed. The entitlement case passed in
+isolation with both R33 and R36, so the broad-run crash remains open.
+See `r36-live-signature-contract/direct/result.json` and
+`r36-live-signature-contract/rechecks/result.json`.
+
+The R28 base executable passed its full default suite on retry with
+376 cases and 33,121 assertions. The preserved R13 network and UI
+executables passed 125 and 124 cases respectively. The first base
+invocation used a 105-second timeout, shorter than the actual suite run.
+See `r36-live-signature-contract/direct-base-retry/result.json` and
+`r36-live-signature-contract/rechecks/result.json` for executable hashes
+and per-suite outcomes.
+
+For the ordinary-save replay, distinguish two input classes. Package
+policies in `PrepareNativeFolderPolicies` require the signed CON sidecar
+and a matching retained layout before exposing a native container.
+Legacy saves with the existing `0x148` aggregate sidecar still use the
+ordinary folder and catalog paths. For a legacy single-member save the
+historical VFS projection reports a container-sized file and opens the
+original payload. That can satisfy an old game's stat and payload reads,
+while the Dashboard metadata consumer requires the STFS header and
+valid signature. Keep the legacy caller behavior and test the native
+metadata request through the matching package producer. A host catalog
+row alone cannot authorize the native metadata return.
+
+### Remembered account admission on native startup
+
+The R37 legacy-save replay copied only the selected save and the Account
+and Dashboard data used by its remembered slot. Native startup stopped
+before Storage with `0xC0000001`. The identity trace reached the explicit
+Live-enabled Account refusal in `EnqueuePrepared` and returned
+`operation_not_supported`. The original profile and save files matched
+their starting hashes.
+
+The native startup route now restores only eligible local slots. It
+applies the same policy to an explicit title-handoff roster, retains the
+remembered choices, and carries each chosen Account's exact expected row
+and source into the existing roster transaction. The transaction compares
+that row to the durable Account before publishing. A stale selection can
+fail approval without admitting a Live-enabled row. The explicit native
+logon path still owns its existing eligibility decision, and the host
+compatibility route uses its existing startup restoration policy.
+
+The R38 direct test preserved a valid local user alongside the remembered
+Live-enabled user and an unavailable device. It also exercised the host
+route and the native title-handoff policy, and compared the actual
+Account and settings bytes. The title-handoff and focused storage suites
+passed. In the real Dashboard the Live-enabled account remained visible
+while the session was signed out, and Skip Sign In opened Home. The
+isolated launcher later exited from a signal before its Storage capture.
+See `r38-local-roster-restore/focused/result.json` and
+`r38-stock-legacy-save/result.json`.
+
+R39 reached the HDD's Hydro Thunder Hurricane save through stock Storage.
+Copy required sign-in, then the original picker offered Create Profile.
+The stock device selector, profile-name OSK and Avatar Mini-Creator ran
+in sequence. A fresh local profile was written to HDD with a CON header,
+Account, gamer picture files and a 1,000-byte appearance setting. The
+mini-creator drew the model and Save Profile returned to Storage.
+
+R40 cold-started with that local profile and the preserved remembered
+Live Account. It restored the local user and retained the same Account,
+GPD, appearance and image hashes. The actual legacy save belonged to
+the other user. Its Copy reached USB selection, then Dashboard reported
+“This item cannot be transferred between profiles.” No transfer worker
+or destination write followed. The observed refusal preserves ownership
+and leaves same-owner save Copy and Move as separate cases. See
+`r39-stock-ordinary-save/result.json` and `r40-stock-save-cold/result.json`.
+
+R41 used a synthetic legacy saved-game folder and aggregate sidecar owned
+by the restored local profile. The native selector returned both devices.
+Dashboard reported “Can't Perform Action” after USB selection. The
+instrumented R42 replay reached the same result with both Copy and Move.
+Both operations reached the Dashboard transfer producer and took its
+pre-dispatch error path before the XAM transfer calls. The source payload
+and metadata hashes matched, and no USB destination appeared. See
+`r41-stock-local-save/result.json` and
+`r42-stock-transfer-preflight/result.json`.
+
+The matching Metro image fetches the source's metadata through
+`XamContentGetMetaDataInternal` before checking device and owner transfer
+attributes. On the host, the legacy metadata reader was reopening a
+selected package's sidecar against the request's fallback owner, which
+is zero for that internal call. A sidecar that records the actual owner
+then fails identity validation even when the first lookup selected the
+right directory. The common reader now carries the resolved record's
+owner and title into sidecar validation. This preserves older sidecars
+with unknown owners and continues to reject conflicting nonzero owners.
+The change addresses metadata lookup. Transfer flags, raw package
+projection, and publication still have their own runtime checks.
+
+The new metadata case failed with file-not-found when linked against R38's
+production code. R43 passed the same case with 24 assertions, including
+an omitted-owner sidecar and a mismatched owner. The 51 catalog cases, 14
+focused storage-transfer cases and the remembered-roster case passed with
+the matching kernel executable. See
+`r43-legacy-metadata-source/before/result.json` and
+`r43-legacy-metadata-source/focused/result.json`.
+
+R44 replayed the same stock USB Copy with the R43 ELF. The original
+metadata call and local owner lookup returned zero, and Dashboard advanced
+to “This item can't be moved or copied.” The mapped preflight checks the
+device-transfer bit of the returned metadata before reaching the Copy
+wrapper. The current legacy metadata projection has no such flags. That
+is a separate input contract from the successful lookup. The USB remained
+empty, the fixture and original files matched their hashes, and Afterdark
+closed normally. See `r44-stock-transfer-metadata-replay/result.json`.
+
+### Transfer policy for folder-backed saved games
+
+The matching 17559 create request carries its creation options through
+FE/`20001`. The native header producer at `8167F0A4..8167F108`
+carries move-only into metadata bit `0x20` and clears the ordinary
+permissions in that case. Otherwise it inverts the profile and device
+prohibitions into bits `0x80` and `0x40`. The Dashboard examines these
+bits before dispatch. In the worker, the read at `816862F0` asks for just
+the original byte at metadata offset `0x13CD`. The original policy uses
+it after the expansion probe.
+
+The folder writer records the stock permission bits when a game creates
+a save through XAM. The versioned tail follows the legacy license slot
+and shares the package creation transaction. Header updates preserve that
+tail and other unknown bytes. For the two known older sidecar sizes the
+original creation options were lost. Afterdark allows a validated owned
+legacy save to travel between its current owner's managed devices.
+Unknown sidecar tails confer no transfer permission.
+
+The public metadata reader and the worker use the same registered
+package identity and policy decoder. For a validated legacy folder,
+the admitted native Task's exact one-byte query reads through the folder
+metadata provider. Actual packed content continues through the stock raw
+reader and signature checks. The original packet, transfer attributes,
+progress and completion stay on their existing paths. The protected
+source snapshot is checked again before publication. Ownership changes
+and native move-only source preparation still require their own
+implementation and acceptance. The input image and bounded instruction
+hashes are in `r45-stock-managed-save-policy/17559-save-transfer-contract.json`.
+
+The first R45 focused run passed the legacy metadata and creation-policy
+cases, the 14 native storage/transfer cases, both original callback
+replays and the local roster regression. The broad catalog invocation
+overlapped the Dashboard replay and failed managed-root admission with
+`EBUSY`. See `r45-stock-managed-save-policy/focused/result.json`.
+
+R46 selected USB from the stock Copy dialog. The original `FE/2000C`
+worker returned zero from the one-byte source probe and completed the
+original overlap with success. Dashboard returned to the save list.
+The USB member and sidecar matched the HDD fixture byte for byte, and
+the originals still matched their recorded hashes. During normal window
+close, the process returned 1 after reporting its bootstrap/callback
+stop was unproven. The transfer outcome and shutdown failure have
+separate matrix entries. See `r46-stock-owned-save-copy/result.json`.
+
+R47 cold-started the same isolated state. The earlier Copy still had
+matching bytes on both volumes, and the Dashboard listed it. A different
+same-owner save then went through stock Move to USB. The original worker
+and overlap returned zero, the USB retained the exact 8 KiB member and
+sidecar, and both HDD paths were gone after completion. Dashboard
+returned to its list. Backing out of Storage before closing still
+produced the bootstrap stop refusal and exit 1. See
+`r47-stock-owned-save-move/result.json`.
+
+R48 cold-started again with no new transfer. Both test saves were visible,
+all surviving members and sidecars matched, and the moved source stayed
+retired. The originals were unchanged and window close returned zero.
+The failing transfer runs both reported `JoinBootstrap` failing to obtain
+the actual joined host stack at `native_system_ui_service.cc:3903`.
+That identifies the shutdown boundary. The remaining producer or
+callback responsible for the missing join is still unverified.
+
+The serial direct catalog rerun reproduced a segmentation fault during
+the installed Arcade entitlement fixture's teardown. That fixture passed
+alone on the same executable. A subsequent run under GDB passed all 52
+catalog cases and 2,409 assertions, and GDB observed normal inferior
+exit. Its batch wrapper returned 1 because the requested backtrace had
+no stopped process. The direct-run teardown failure remains open. See
+`r45-stock-managed-save-policy/catalog-recheck/result.json` and
+`r45-stock-managed-save-policy/catalog-teardown-diagnostic/catalog-under-gdb/result.log`.
+
+### Transfer worker retirement across a translated FE switch arm
+
+The exact FE dispatcher starts at `81687C00`, selects the transfer arm
+through CTR, calls the worker at `81687CC0`, and continues at
+`81687CC4` with instruction `4800026C`. R50 observed worker admission
+under the debugger and the successful original guest return in the PPC
+trace. The debugger breakpoint on the C++ return observer never ran.
+The fixture still reached USB with matching bytes. The debugger wrapper
+exited before providing a separate application shutdown result. See
+`r50-transfer-shutdown-watch/result.json`.
+
+The return hook now follows the exact return instruction into each
+translation of the switch arm. The observer requires the admitted
+worker's caller frame and original packet in r31, and verifies the
+native dispatcher module generation. The existing task owner still
+controls native completion. Returning from the host transfer hook and
+choosing a successful I/O status cannot retire an entered frame.
+
+R53 logged the post-call instruction in a translation starting at
+`81687CBC`, the transfer arm's entry. Stock Copy and Move both completed
+in the same process, returned success on their original overlaps, and
+wrote matching USB members and sidecars. The HDD copy source remained
+and the HDD move source was retired. The emulator logged teardown
+completion and exited zero after normal window close. The isolated
+compositor wrapper subsequently returned 143. Original profile and save
+hashes matched. See `r53-stock-transfer-retirement/result.json`.
+
+The new direct JIT test executed the matching return from its separately
+translated switch arm. The parent production objects missed that cut,
+while R51 passed it within 15 focused transfer cases and passed the two
+original callback replays, legacy metadata and roster checks. The serial
+R51 catalog executable passed all 52 cases and 2,409 assertions directly.
+An earlier R45 diagnostic run with a terminal-signal backtrace hook also
+passed all 52 without invoking the hook. No cause has been verified for
+the earlier intermittent catalog crash. See
+`r51-transfer-return-retirement/before/result.json`,
+`r51-transfer-return-retirement/focused/result.json`, and
+`r51-transfer-return-retirement/catalog-direct/result.json`.
+
+R54 checked the saved-game group through each explicit device filter after
+a cold restart. HDD listed the copied save and omitted the moved one.
+USB listed both. Surviving member and sidecar hashes matched R53 and the
+window closed with exit zero. The first Cancel gesture arrived before the
+native selector finished drawing, so this replay qualifies cold
+visibility and persistence only. See
+`r54-stock-transfer-cancel-after-restart/result.json`.
+
+R55 and R56 each waited for the native device rows to draw, then pressed B.
+The selector returned to the original USB save's Move menu. In each replay,
+the menu captures from before opening and after dismissing the selector were
+byte-identical. The FE transfer worker never entered, the existing copies
+remained byte-identical, and no HDD move destination appeared. R55 reached
+the launcher's 20-second close timeout and was killed while the Dashboard
+continued to log frames. Its older launcher recorded no close-event receipt.
+R56 recorded a synchronized `WM_DELETE_WINDOW` to the visible application
+window, logged teardown completion, and exited zero. The cause of the R55
+timeout remains unconfirmed. This qualifies cancellation at device selection.
+Cancel after a worker has begun and device removal need their own tests.
+See `r55-stock-transfer-selector-cancel/result.json` and
+`r56-stock-transfer-cancel-close-recheck/result.json`.
+
+### Stock Storage metadata readers
+
+The same Storage screens still show zero size and an incorrect owner
+label for these legacy folders. The aggregate enumerator copies
+`XContentMetadata::content_size`, which is zero in the legacy metadata
+projection. The separate path-size reader walks folder members outside
+the global critical region. Sharing that data needs to preserve the
+short namespace lock. The guest log also records unimplemented
+`XamProfileLoadAccountInfo` calls from Dashboard. The mapped 17559
+ordinal `23A` sends `FE/23004` a 0x18-byte packet containing device,
+XUID and Account output. The existing authenticated profile-package
+path already exercises that native service from Avatar Editor. The
+Dashboard-facing ordinal needs separate caller and result validation.
+
+The R57 Metro byte cuts confirm ordinal `23A` takes the device DWORD in
+`r3`, the XUID in `r4`, and the Account output address in `r5`. The stock
+XAM wrapper passes through the `FE/23004` result. Dashboard's profile-row
+name helper at `922FE240` calls the ordinal only for type `00010000`.
+It uses Account offset `+8` on a nonnegative return and the existing row
+name on failure. Dashboard has a separate forwarding adapter at
+`928B1E48`. An unimplemented ordinal in a Storage session does not
+identify which caller produced the owner label on the saved-game detail
+screen.
+
+The stock XAM size presenter at `81684B58` calls `81684688`, which queries
+`NtQueryFullAttributesFile` for the package. On success the helper writes
+the 64-bit size at aggregate row `+0x148` and the timestamp at `+0x150`.
+On failure it writes zero to both. The attribute worker starts with the
+package EOF and separately adds backing data for specific content types.
+This distinguishes the stock package-size path from the host metadata
+projection. The source module identities and bounded instruction cuts
+are in `r57-stock-storage-metadata-contract/`.
+
+R59 traced stock Storage using the host `XamContentAggregateCreateEnumerator`
+and `XamEnumerate` for rows, then `XamContentGetMetaDataInternal` on the
+Dashboard thread when the save detail opened. The size label was `0 KB`
+and the owner label was `Corrupted Profile`. No exported attribute query
+ran. The two unresolved `XamProfileLoadAccountInfo` calls occurred earlier,
+on the enumeration worker. Follow the device and XUID supplied by those
+calls before using Account data to resolve a label. The signed-in roster's
+current selection alone cannot answer a request naming a particular device.
+See `r59-stock-storage-metadata-export-trace/result.json`.
+
+The legacy folder metadata branch now fills `content_size` from the same
+attribute producer already used by the standalone attribute query. This
+covers the aggregate row and detail metadata through the same resolved
+package. It drops the namespace lock for the directory walk and checks
+the source generation before publishing the result. File links do not
+contribute bytes from outside the package. The R60 direct kernel executable
+passed the legacy metadata regression with 30 assertions and the serial
+catalog suite with all 52 cases and 2,415 assertions. The earlier catalog
+teardown fault did not recur. See `r60-legacy-content-size/catalog-direct/result.json`.
+
+R61 reopened the same native USB save detail with the R60 build. The
+Dashboard displayed `32 KB` for its 32,768-byte file, where R58 displayed
+`0 KB` for the same bytes. The owner field still read `Corrupted Profile`.
+Both managed devices retained their expected members and sidecars, original
+profile and save hashes matched, and the application exited zero. See
+`r61-stock-legacy-size/result.json`.
+
+R62 stopped on the missing Dashboard import itself. Both calls named
+`922F8110` as their return address. One carried HDD device `1` and the QA
+XUID, and the other carried USB device `3` and the second profile's XUID. The PPC
+slice reads the device and XUID from each type `00010000` aggregate row,
+calls `23A` at `922F810C`, clears the Account on a negative return, and
+copies exactly `0x17C` bytes into the storage profile table. The table
+insertion retains that row's XUID. This is the missing producer in the
+Dashboard profile-table path. It needs the authenticated Account from the
+specified device, matching the original `FE/23004` provider. The trace did
+not inspect the post-call Account bytes or prove the visible owner-label
+lookup. The debug inferior exited normally. See
+`r62-storage-owner-account-observation/result.json` and its two PPC cuts.
+
+The registered ordinal now invokes the exact 17559 XAM wrapper at
+`816DB020` through the existing original-caller service. The service retains
+the writable `0x17C` guest backing for this synchronous request. The shim
+passes the full XUID and supplied device, returns the native HRESULT, and
+converts admission errors to HRESULTs before returning to Dashboard.
+The original XAM read authenticates the Account and writes into the caller's
+record.
+
+The R63 kernel executable passed the three-argument public ABI check,
+all nine native System-content cases, 14 profile-persistence cases, and
+15 focused storage protocol cases. The ABI cases reject a widened device
+or pointer and an unaligned output. Direct receipts are in
+`r63-native-account-load/catalog-direct/result.json` and
+`r63-native-account-load/focused-profile-and-storage/result.json`.
+
+R64 exercised both original calls. On HDD, the native package mount returned
+zero, `XeKeysUnObfuscate` and the subsequent Account validator both returned
+true, and Dashboard received zero. The same 32 KiB save on USB now displayed
+its HDD account's name `Player1`. On USB device `3`, the other profile still
+had the 328-byte legacy sidecar. Its file-attributes query returned success,
+but the original package mount returned `0x80070003` before the Account read.
+Dashboard received that failure. The emulator exited zero and original
+profile/save hashes matched. See `r64-stock-profile-account-read/result.json`.
+
+The existing `FreshProfileConEpoch` repair transaction can preserve the
+legacy sidecar and files while publishing a signed package view. Its caller
+needs the complete native metadata, the original Account's exact device
+authority, and live namespace publication. R65's byte cuts distinguish a
+path-only callback from the metadata-producing call through `8167EFC8`.
+The producer tests the sink at vtable `+4`, allocates `0x93D6` bytes for the
+metadata-producing case, passes the live metadata to the stage `0x10` sink,
+and frees those bytes after the sink returns. A repair must acquire the
+complete result within that producer lifetime. See
+`r65-profile-repair-metadata-contract/native-xam-metadata-ppc.txt`.
+
+### Live publication of a repaired legacy profile
+
+The signed package publisher can now promote an existing managed folder at
+its exact mounted path to the authenticated raw package view. The mounted
+device, the profile's backing data, and sibling entries retain their
+identities. An open descendant keeps the loose namespace in use and causes a
+sharing violation. After that handle closes, the publisher can attach the
+signed view and retire the loose child entries. An unrelated source and a
+retired generation still fail admission.
+
+R67 exercised the live publication boundary on an isolated managed device.
+The three focused cases passed 232 assertions, including an open `Account`,
+retry after closing it, original backing-byte preservation, and rejection of
+the stale generation. The full VFS executable, relinked with the same R67 VFS
+archive and the recorded VFS test objects, passed 156 cases and 11,161
+assertions. See `r67-live-signed-profile-promotion/catalog-direct/result.json`
+and `r67-live-signed-profile-promotion/vfs-direct/result.json`.
+
+### Stock repair metadata producer
+
+R70 called the original device resolver `8167A560` and metadata factory
+`8167EFC8` from the isolated USB profile's Account lookup. The probe borrowed
+the stock buffer at the stage `0x10` sink and copied its `0x93D6` bytes before
+the factory freed it. The factory returned zero. The buffer contained profile
+content type `0x00010000`, metadata version 2, the exact offline XUID, and two
+64 × 64 PNG thumbnails. Its title slot at `+0x1C` was zero when the probe
+passed `FFFE07D1` as an explicit title. The stock `8167F5C0` adapter passes
+zero to the factory. On that lane, `8167F234` identifies profile content and
+`8167F2C8` stores `FFFE07D1` in the metadata. A repair must allow the stock
+factory to populate this field because `FreshProfileConEpoch` verifies it
+against the package's location.
+
+R71 requested that default through the same private diagnostic on the same
+isolated USB profile. Stock XAM returned zero and supplied `FFFE07D1`, the
+correct XUID, a declared size of zero, and two 7,479-byte PNG thumbnails at
+64 × 64. The 20-byte device field was empty in the stock record. The
+lookup still used the actual device record for USB device `3`. Dashboard's
+independent Account read continued to return `0x80070003` for the loose USB
+folder. The signed HDD Account read succeeded, the emulator exited zero,
+and original profile and save hashes matched. The earlier GDB harness
+exited before capturing the metadata. R70 and R71 used an in-process
+observer in private diagnostic builds. See `r66-legacy-profile-repair-producer`
+for the instruction cuts and `r70-stock-profile-metadata-in-process/result.json`
+and `r71-stock-profile-metadata-default-title/result.json` for the controls.
+
+### Native repair transaction and restart
+
+Dashboard Storage's exact `23A` caller attempts repair after stock XAM
+reports a missing raw package. The ProfileManager holds the exact device and
+authenticated Account. The stock metadata factory calls a scoped sink which
+copies the full record during its lifetime. The existing signed epoch joins
+that Account to the complete commit snapshot, backs up the old sidecar,
+and publishes the signed view. Dashboard's retry still returns the native
+reader's result. A committed Header can be reused on a later publication
+attempt after a sharing violation.
+
+The R72 runtime reached the first factory callback and faulted in the Linux
+x64 guest-to-host thunk. The trampoline had loaded its userdata into RSI and
+RDI, the JIT's context and memory-base registers. The receiving thunk expects
+its input in the same registers on every x64 host and handles the platform C
+ABI itself. R73 fixed the trampoline to preserve the JIT registers and ran
+the original callback and factory successfully.
+
+On the isolated USB profile, R73 committed the signed Header and verified an
+exact recovery copy of the original 328-byte sidecar. Stock XAM mounted the
+result, opened the original Account, and successfully deobfuscated it.
+XAM's separate Account validator rejected that payload with `0x80070570`.
+The authenticated copy carries the Live flag with an empty domain, realm,
+and key. The mapped `816DDED8` validator rejects that combination. The
+repair preserved the Account, GPD, owned saves, and original source hashes.
+
+The next launch mounted the same committed USB package. Its Account member
+open returned `STATUS_CANCELLED` and Dashboard received `0x800703E3` before
+deobfuscation. Startup also recorded a ProfileManager managed Account fence
+refusal. That ownership path needs its own consumer test on a valid offline
+USB Account. The stock Live validation result belongs to the existing
+account data and remains separate from package repair and mount lifetime.
+
+Both R73 launches exited zero. The direct kernel test executable passed four
+cases and 325 assertions, including exact device selection, unchanged
+members, refusal when the Account changes during metadata production, and
+reuse of the signed Header. See `r73-native-profile-trampoline-abi` for the
+runtime, input, direct test, validator, and original-hash receipts. This
+qualifies the repair transaction and signed package mount. Full profile
+availability remains open.
+
+### Signed-out USB Account reads across cold starts
+
+R74 reproduced the cold cancellation with a valid offline USB Account.
+The native raw package mount succeeded, then the original Account member
+open resolved to a matching physical registry row whose owner had expired.
+That closed policy returned `STATUS_CANCELLED`. The same sequence occurred
+after an in-session repair and after restart. See
+`r74-cold-managed-account-custody/result.json`.
+
+The native Account wrapper now retains the selected ProfileManager read
+mount throughout the original FE request. The initial read and any package
+repair retry share that mount. The original worker still opens and validates
+the actual Account. The read reference follows the real public invocation
+when completion is uncertain, and the existing generation-checked reaper
+settles an expired read. This also leaves the existing closed-file policy
+in force outside an admitted read.
+
+R76 exercised a fresh legacy USB profile and two previously repaired offline
+USB profiles while they were signed out. All three Accounts reached the
+stock validator and returned zero to Dashboard. The fresh profile repaired
+in the first run and reopened from the same Header after restart. The
+signed HDD profile remained readable throughout. Dashboard's cold USB save
+list displayed the fresh profile's name `StorageQC` and the correct
+`8 KB` size. Profile members, saves, original files and the recoverable
+legacy Header matched their recorded hashes. The preserved earlier
+Live-marked Account still reached the native validation failure
+`0x80070570` because its required Live fields were empty.
+
+The first R76 run exited zero. The extended restart replay reached the
+verified save list and then exceeded the harness's 20-second window-close
+wait. The harness terminated the process. This records a shutdown
+regression candidate independently of the successful Account and save
+reads. See `r76-native-account-custody-and-release/first/result.json`,
+`restart/result.json` and `restart/usb-saves.png`.
+
+A second cold R76 replay displayed the same USB save list. Returning to
+Dashboard Settings before closing gave a zero exit and completed emulator
+teardown. The same native Account results and file hashes passed again.
+See `r76-native-account-custody-and-release/cold-return/result.json` and
+`cold-return/after-storage-return.png`.
+
+The matching direct kernel executable passed six cases and 429 assertions.
+The Account opened through the admitted alias while signed out. The alias
+retired after the scope returned, and a separately retained read kept the
+alias available until the existing reaper settled that read.
+
+### Close with the USB save list open
+
+R77 repeated the timed-out route twice with the same R76 Release executable.
+Both runs reached the identical USB save list from the earlier run, including
+the `StorageQC` owner and `8 KB` size. The harness recorded the window's XID
+and advertised `WM_DELETE_WINDOW` protocol, then waited for an X server round
+trip. A test-only X11 observer recorded the same close event dequeued by
+Afterdark in both runs.
+
+Shutdown completed with the virtual controller still connected and again
+after SDL recorded the controller removal. Both runs confirmed the lifecycle
+worker returned from provider shutdown, then exited zero. Profile, save,
+recovery Header and original file hashes matched. The old close timeout
+remains recorded as a single failure with no delivery receipt. These reruns
+did not reproduce it and no emulator shutdown change was made. See
+`r77-storage-window-close/direct/result.json` and
+`r77-storage-window-close/controller-first/result.json`.
+
+### Copied profile metadata can prevent a whole volume from mounting
+
+R78 staged separate writable content roots from the disposable HDD and USB
+fixtures. The installed 17559 System was available through the supported
+read-only source. The registered HDD and USB roots each had a new managed
+UUID and directory identity. The signed profile Headers copied with those
+roots were byte-identical to the originals. Each canonical map still named
+its original UUID and directory identity. See
+`r78-stock-owned-save-delete/relocated-profile-proof.json`.
+
+The private Release diagnostic recorded `Bad message` from the profile
+folder policy (`00010000`) on both roots. In each case the folder-policy
+error aborted `MountManagedSourceDevices`, leaving the guest without
+`Partition1` and the USB volume. Native System startup then refused launch
+before any delete request ran. See
+`r78-stock-owned-save-delete/diagnostic-replay/xenia.log`. The earlier setup
+attempts separately document why copied host authority markers and a
+redirected nested System mount were refused.
+
+`FreshProfileConEpoch::ReadMetadataProof` currently checks the managed UUID,
+epoch, directory identity and exact package path before allowing a native
+profile view. That check is correct for publishing a view against an active
+source. Copied-state acceptance needs a package-scoped admission that first
+validates the copied Header, signer and member data, then updates its source
+binding through the existing transactional Header and recovery paths. A
+refused profile needs to remain recoverable while other content on an
+otherwise valid registered volume remains accessible. Copying the original
+authority markers into the destination would bypass the ownership question.
+
+### Adopting copied profiles on registered volumes
+
+The mount now distinguishes a profile copied from another managed source
+from a stale revision on its current source. On a copied profile it validates
+the complete member tree against the signed STFS descriptor, reserves the
+exact Header and publishes only the new managed-volume binding. The original
+Header goes through the same recovery-backed publication used for legacy
+Header repair. Valid profiles on their original device retain the existing
+metadata-only mount path. A refused canonical copy keeps its recoverable
+folder while the volume and its remaining package policies mount.
+
+R79 mounted both copied volumes and adopted the four USB Headers. The
+remembered HDD Account already had a reservation in ProfileManager and the
+HDD profile stayed unprojected. Dashboard returned `0x80070003` for it.
+R80 used that already-mounted view only when its source, device, generation
+and managed identity matched the copied package. It reused the GPD
+reservation path from legacy Header repair and let the existing Account
+owner keep its reservation.
+
+R80's first launch adopted all five copied Headers. Dashboard read the
+remembered HDD profile and all three valid offline USB Accounts. The older
+Live-marked Account still returned `0x80070570`. The signed part of each Header,
+profile members, unrelated saves and installed System matched their recorded
+hashes. Each recovery backup matched the original Header byte for byte. The
+second process read the same bound Headers and showed the same USB save
+owner. Both processes closed normally. See `first/result.json` and
+`cold/result.json` in `r80-copied-profile-mounted-adoption`.
+
+A separate fresh copy changed one byte in `StorageQA`'s dashboard GPD while
+keeping its length and Header. The signed profile view refused that payload.
+Its copied Header and altered member kept their exact bytes. Both volumes
+mounted, the remembered HDD profile and both other valid USB Accounts
+returned zero, and the USB save list matched the healthy run. Dashboard
+returned `0x80070003` for `StorageQA`. See `damaged/result.json`.
+
+The matching direct kernel executable passed six cases and 545 assertions.
+The copied-profile cases opened and read a neighboring save through the
+normal ContentManager package mount in both the adopted and damaged cases.
+They also verified the original Header backup, exact native bytes and an
+idempotent content-view refresh. The ordinary legacy repair and Account
+edit cases remained in the same test selection. See
+`focused-direct-with-save/result.json` and `focused-direct-with-save/result.log`.
+
+### Stock Delete on the two registered volumes
+
+An independent R78 replay added a newly named disposable `8 KB` save to
+both already registered test volumes. The stock details screen identified
+the selected USB copy and its owner `Player1`. Choosing No at the native
+Delete Content prompt preserved both copies and their Headers. Choosing Yes
+on the second attempt removed the USB package directory, its member, and its
+Header. The identical HDD copy remained. After a cold start Dashboard listed
+the HDD copy and the USB list matched its pre-fixture capture byte for byte.
+Both processes closed normally. Existing authoritative profile and save
+members and all 174 System files matched. The generated `CDIs.bin` records
+on both devices updated during the test. See `registered-after-cancel.json`,
+`registered-after-confirm.json` and `registered-after-restart.json` under
+`r78-stock-owned-save-delete`.
+
+The running Dashboard kept the deleted USB row after returning from the
+confirmation. Backing out of the title group and reopening it showed the
+same stale row with a warning icon. See `registered-delete/delete-settled.png`
+and `registered-delete/reopened-usb-save-list.png`. This is an in-session
+catalog refresh failure independent of durable deletion. The 17559 maps
+show Dashboard registering an `XamContentRegisterChangeCallback` at
+`0x9226529C`. The current export records the callback address in `XamState`,
+with no invocation path in the current source.
+
+Instruction windows from the hash-matched installed XEXs confirm that the
+run returned to the stock Delete call site at `0x922FFB10`. Native
+`XamContentDeleteInternal` submits FE `0x20004` with a `0x200` content
+descriptor in a `0x210` request. The stock XAM dispatcher calls the registered
+function with a change reason in `r3` and a translated content record in
+`r4`. The Dashboard callback copies `0x200` bytes into its own queued work.
+See `r78-stock-owned-save-delete/native-delete-change-callback-contract.json`.
+
+### Live save-list refresh after stock Delete
+
+The matched 17559 worker calls its change publisher only after `NtDeleteFile`
+succeeds. For removal it passes reason `1` and a zero-initialized `0x200` record
+with the device, package type, filename, owner XUID, and title from the resolved
+path. The Dashboard registers `0x92263530` and its handler copies the record
+into its own queue. The original overlap completes after the callback. See
+`r81-stock-delete-change-callback/packet-proof.json` for the matched instructions.
+
+The XAM Delete export now publishes this record after the managed package and
+Header commit. It uses the registry device and actual path spelling. The
+registered callback belongs to the calling title generation and its live
+executable module, which the invocation retains until it returns. It runs with
+the original guest thread and releases the temporary guest record after the
+Dashboard has copied it. Cancellation and failed deletion publish no record.
+The Profile Manager retirement route and the metadata-bearing change reasons
+for other mutations have separate acceptance cases.
+
+The R81 Dashboard replay used isolated HDD and USB copies of an `8 KB` save.
+Choosing No kept both copies. Choosing Yes removed only the USB copy and the
+running save list immediately replaced its row. Backing out and reopening
+produced the same capture as a cold restart and the original pre-fixture list.
+The trace shows the callback returning before the original overlap completed
+on the same request. Both runs closed normally. The original fixtures and all
+174 System files still matched. See `warm/result.json` and `cold/result.json`
+under `r81-stock-delete-change-callback`.
+
+The follow-up kernel binary passed eight selected cases with 403 assertions.
+The catalog regression checks that a locked or missing package produces no
+removal record and that success records the resolved device, owner, title,
+type, and physical filename with the display fields empty. The follow-up
+changes only the diagnostic's formatting of the record's big-endian type.
+See `r82-stock-delete-trace-byte-order/focused-direct/result.log` and
+`r82-stock-delete-trace-byte-order/revision.txt`.
+
+The stock Profile Only case on the follow-up executable reached USB Storage,
+listed the valid signed-out `StorageQC` test profile, and presented both native
+deletion choices. Choosing Delete Profile Only returned `0x80070005` and
+showed “Can't Perform Action.” The Account, GPD and Header and both files of
+the owned Hydro Thunder Hurricane save still matched the pre-operation bytes.
+The refusal preceded any removal notification and preserved the initial state
+on both devices. See `r82-stock-delete-trace-byte-order/profile/result.json`
+and `profile/profile-after-delete.png` in the same evidence directory.
+
+The identity trace repeated the refusal with the native request intact.
+`XamContentDeleteInternal` supplied device `3`, type `0x00010000`, title
+`FFFE07D1`, and `E03000000000D758` in both owner and filename. The shared
+write-target resolver returned `5` before the Profile Manager could admit
+retirement. The trace therefore isolates the failure to admission of the
+correct package on the selected volume. See
+`r83-stock-profile-only-identity-trace/profile/xenia.log` at lines 8986–8988.
+
+The namespace trace found the selected USB volume available and writable.
+The same profile path admitted reads and returned `device_or_resource_busy`
+for structural access, both before and after the existing expired-read cleanup.
+The write-target resolver translated that refusal to `0x80070005`. The
+outstanding storage reservation still needs to be attributed to its owner. See
+`r84-stock-profile-namespace-admission/profile/xenia.log` at lines 9019–9023.
+
+The following trace found the Profile Manager's exact memory-unit mount still
+registered for `StorageQC`. The mount reported zero raw, managed, and backing
+file opens. Its `Account` namespace remained reserved and the GPD leaf accepted
+access. The remaining ownership question is which mount reference survives the
+completed read. Retiring that reference must preserve any real open, writer,
+or signed-in owner on the selected device. See
+`r85-stock-profile-account-reservation/profile/result.json`.
+
+The lifecycle trace recorded the owner as the Dashboard's completed Account
+read. Startup discovery closed its ordinary mount. The later read opened a new
+mount with only one read reference, then lost the kernel namespace lock both
+when the read returned and when deletion retried retirement. At deletion the
+reference was already expired, with no ordinary or roster references. See
+`r86-profile-mount-reference-lifecycle/profile/result.json`.
+
+When the final profile reader expires, retirement acquires the kernel
+namespace lock before the Profile Manager lock, in the same order as mount
+admission. It revalidates the registered mount, reader generation and
+open-file checks there. A completed reader can drop its reference under the
+Profile Manager lock alone when another owner keeps the mount registered.
+Deletion reaps expired readers before resolving the write target and publishes
+the native change event after the profile transaction and cache retirement
+complete.
+
+The R87 Release replay cancelled once, then ran **Delete Profile Only** on
+the signed-out USB profile. Dashboard removed the row immediately. The
+removal callback carried the USB device, profile type, title and exact XUID
+before the original completion returned zero. Opening Profiles again in the
+same process and after a cold restart produced byte-identical screenshots.
+The target Account, dashboard GPD and Header were gone. Its owned Hydro
+Thunder Hurricane save and Header, the other profile payloads, and all sealed
+source and System files matched. See
+`r87-stock-signed-out-profile-delete/{profile,cold}/result.json`.
+
+The direct profile deletion, Account editing and content mutation selection
+passed nine cases and 1,155 assertions on the matching kernel objects. The
+new coverage exercises a live reader, deletion after that reader expires,
+and a read returning while another thread owns the kernel namespace lock.
+Existing cases cover signed-in refusal, storage identity, independent
+Header reads, and retry. See
+`r87-stock-signed-out-profile-delete/focused-direct/result.json`.
+
+The same R87 executable passed an independent ordinary save deletion replay
+on the USB device. Cancellation preserved both test copies. Confirmation
+retired only the selected USB copy and the Dashboard refreshed its live
+list after the change event. The HDD copy and the sealed fixtures matched.
+See `r88-r87-ordinary-save-regression/warm/result.json`.
+
+The final-reader refinement, R89, repeated the native Profile Only deletion
+and cold restart. The live and reopened lists again removed the selected row
+and preserved its save. The reopened and cold captures matched byte for byte.
+The direct Release selection passed 14 cases and 1,480 assertions, including
+non-final reads completing with the kernel lock held elsewhere, final
+retirement after that lock is released, and real open files retaining
+their authority. See
+`r89-final-reader-namespace-retirement/{profile,cold,focused-direct}/result.json`.
+
+The Profiles list still reports `0 KB` for signed, folder-backed profiles.
+Two surviving test profiles each have a 404-byte Account and a 14,642-byte
+GPD. Their signed Headers store zero at the big-endian size field at
+`0x34C`. The metadata query synthesizes a size for legacy folder sidecars
+and uses the stored metadata size for valid container Headers. The stock
+size query and signed folder's projected extent are the consumers to
+compare before changing that branch. See
+`r89-final-reader-namespace-retirement/profile-size-observation.json`.
+
+The matched Metro exports send two distinct synchronous Profile requests
+through the FE service. Ordinal `239` at `816DAFC8` sends `23005`. Its
+`0x18`-byte packet places the device at `+0`, XUID at `+8`, and the supplied
+Account pointer at `+0x10`. Ordinal `233` at `816DB078` sends `23006` with
+the device and XUID at the same offsets and a zeroed pointer field. The
+write and whole-profile deletion providers require separate runtime
+qualification. The verified Profile Only route uses ordinal `270`.
+
+### Signed profile size in native storage
+
+The 17559 routine at `81684B58` uses the file-attribute result from
+`81684688` for the aggregate row size at `+0x148` and creation time at
+`+0x150`. The latter issues `NtQueryFullAttributesFile` and uses EOF for
+profiles. The signed package metadata is read independently. Its content
+size field can be zero while the mounted CON file has a real extent.
+
+The aggregate row, standalone attributes query, and host catalog use the
+same file attributes already published by the mounted folder projection.
+They validate the selected source and exact mounted path. The lookup avoids
+walking package members or rewriting signed headers. Packed content and
+legacy folders continue through their existing reads.
+
+R90 displayed all three test USB profiles as `72 KB` in the stock Storage
+screen, matching each projected EOF of 73,728 bytes. The older Live-marked
+Account still appeared as `Corrupted Profile`. The resulting screenshot and
+signed header hashes matched after cold restart. Account and GPD bytes and
+the input System seal matched their originals. The focused direct run
+passed 14 cases and 1,742 assertions, including a damaged copy that cannot
+borrow another device's projection. See
+`r90-stock-profile-projected-size/{first-retry,cold,projection-priority}/result.json`.

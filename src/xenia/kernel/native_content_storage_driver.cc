@@ -187,10 +187,12 @@ class NativeContentStorageDriver::NamedPortableVolume final : public XObject {
   NamedPortableVolume(KernelState& kernel,
                       std::weak_ptr<NativeContentStorageDriver> owner,
                       const NativeContentStorageDevice& device, uint64_t cookie,
-                      uint32_t worker, uint32_t pcr, uint32_t worker_sp)
+                      uint32_t worker, uint32_t pcr, uint32_t worker_sp,
+                      std::weak_ptr<const vfs::Device> mount = {})
       : XObject(&kernel, Type::Device, true),
         owner_(std::move(owner)),
         device_(device),
+        mount_(std::move(mount)),
         cookie_(cookie),
         worker_(worker),
         pcr_(pcr),
@@ -225,6 +227,7 @@ class NativeContentStorageDriver::NamedPortableVolume final : public XObject {
 
   std::weak_ptr<NativeContentStorageDriver> owner_;
   const NativeContentStorageDevice device_;
+  const std::weak_ptr<const vfs::Device> mount_;
   const uint64_t cookie_;
   const uint32_t worker_, pcr_, worker_sp_;
   X_HANDLE primary_handle_;
@@ -318,26 +321,33 @@ void NativeContentStorageDriver::NamedPortableVolume::ReleasePublication() {
 bool NativeContentStorageDriver::NamedPortableVolume::CurrentBacking() const {
   const auto& proof = device_.selected_media_proof;
   const auto& volume = device_.source_volume;
-  if (!proof || !volume || !proof->SourceCurrentCached() ||
-      !volume->available_cached() ||
+  if (!volume || !volume->available_cached() ||
       volume->origin() != filesystem::ConsoleStorageVolume::Origin::kRegisteredSource ||
       volume->type() != xam::DeviceType::USBMASS ||
       volume->source_id() != device_.identity ||
-      volume->generation() != device_.generation || proof->source_id() != device_.identity ||
-      proof->generation() != device_.generation ||
-      proof->guest_volume_root_ != device_.guest_volume_root ||
-      volume->device_id() != proof->device_id_) {
+      volume->generation() != device_.generation) {
+    return false;
+  }
+  if (proof && (!proof->SourceCurrentCached() ||
+                proof->source_id() != device_.identity ||
+                proof->generation() != device_.generation ||
+                proof->guest_volume_root_ != device_.guest_volume_root ||
+                volume->device_id() != proof->device_id_)) {
     return false;
   }
   // The caller already holds GCRC. Read the exact published VFS generation
   // without taking a backing-owner reference or performing filesystem work.
   const auto* mounted = kernel_state()->file_system()->GetDevice(device_.guest_volume_root);
   if (!mounted || mounted->namespace_retiring() ||
-      !mounted->is_read_only() || mounted->storage_volume() != volume) {
+      mounted->is_read_only() != bool(proof) ||
+      mounted->storage_volume() != volume) {
     return false;
   }
   const auto exact = mounted->weak_from_this();
-  return !exact.owner_before(proof->device_) && !proof->device_.owner_before(exact);
+  if (proof) {
+    return !exact.owner_before(proof->device_) && !proof->device_.owner_before(exact);
+  }
+  return !exact.owner_before(mount_) && !mount_.owner_before(exact);
 }
 
 bool NativeContentStorageDriver::NamedPortableVolume::MatchesOriginalCall(
@@ -405,7 +415,7 @@ bool NativeContentStorageDriver::NamedPortableVolume::CurrentDelivery() const {
   const auto& state = *owner->state_;
   std::lock_guard lock(state.mutex);
   if (state.stopping || state.binding_failed || !state.queue.IsDesired(device_) ||
-      !device_.selected_media_proof->SourceCurrentCached() ||
+      (device_.selected_media_proof && !device_.selected_media_proof->SourceCurrentCached()) ||
       !device_.source_volume->available_cached()) {
     return false;
   }
@@ -443,8 +453,9 @@ X_STATUS NativeContentStorageDriver::NamedPortableVolume::QueryControl(
       xe::load_and_swap<uint32_t>(body.data()) != guest_object()) {
     return X_STATUS_INVALID_DEVICE_REQUEST;
   }
-  // For this verified no-buffer media probe, the exact live read-only VFS
-  // publication is the connected-volume result. It grants no other controls.
+  // The stock no-buffer connected-volume query checks the exact mounted VFS
+  // device. Media references and writable USB volumes use the same attachment
+  // protocol. The reply grants no other controls.
   return CurrentDelivery() ? X_STATUS_SUCCESS : kDeviceNotConnected;
 }
 
@@ -945,10 +956,13 @@ X_STATUS NativeContentStorageDriver::GetNotification(uint32_t guest_output) {
       auto portable_slot = SelectedMassSlot(path);
       const bool selected_portable = device.type == xam::DeviceType::USBMASS &&
                                      device.selected_media_proof;
+      const bool managed_portable = device.type == xam::DeviceType::USBMASS &&
+                                    portable_slot && device.source_volume &&
+                                    !device.selected_media_proof;
       if (selected_portable && !portable_slot) {
         return X_STATUS_INVALID_PARAMETER;
       }
-      if (selected_portable &&
+      if ((selected_portable || managed_portable) &&
           delivery->change().transition == NativeContentStorageTransition::kInserted) {
         if (!processing || processing_slot == state_->processing_deliveries.end() ||
             !device.available || !state_->queue.IsDesired(device)) {
@@ -957,15 +971,19 @@ X_STATUS NativeContentStorageDriver::GetNotification(uint32_t guest_output) {
         if (state_->portable_names[*portable_slot]) {
           return X_STATUS_OBJECT_NAME_COLLISION;
         }
+        // Borrow under the existing GCRC scope. A replacement mount must
+        // never inherit this pending native attachment.
+        const auto* mounted = config_.kernel->file_system()->GetDevice(path);
+        if (!mounted) return kDeviceNotConnected;
         portable_candidate = std::make_unique<NamedPortableVolume::Publication>();
         portable_candidate->body = object_ref<NamedPortableVolume>(
             new NamedPortableVolume(*config_.kernel, weak_from_this(), device,
                 processing->cookie, processing->thread, processing->pcr,
-                processing->worker_sp));
+                processing->worker_sp, mounted->weak_from_this()));
         if (!portable_candidate->body->CurrentBacking()) return kDeviceNotConnected;
         const auto status = portable_candidate->body->PublishName();
         if (XFAILED(status)) return status;
-      } else if (selected_portable &&
+      } else if ((selected_portable || managed_portable) &&
                  delivery->change().transition == NativeContentStorageTransition::kRemoved) {
         auto& published = state_->portable_names[*portable_slot];
         if (published && published->body->SameSource(device)) {

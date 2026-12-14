@@ -18,6 +18,7 @@
 #include <span>
 #include "third_party/fmt/include/fmt/format.h"
 #include "third_party/utfcpp/source/utf8.h"
+#include "xenia/base/clock.h"
 #include "xenia/base/content_mutation_owner.h"
 #include "xenia/base/content_package_mutation_wire.h"
 #include "xenia/base/filesystem.h"
@@ -28,6 +29,7 @@
 #include "xenia/kernel/guest_scheduler.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/guest_io_buffer.h"
+#include "xenia/kernel/xam/fresh_profile_con_epoch.h"
 #include "xenia/kernel/xam/legacy_title_update_import.h"
 #include "xenia/kernel/xam/legacy_title_update_name.h"
 #include "xenia/kernel/xam/local_profile_initial_recipe.h"
@@ -37,6 +39,7 @@
 #include "xenia/kernel/xam/user_profile.h"
 #include "xenia/kernel/xam/xam_content_device.h"
 #include "xenia/kernel/xam/xam_state.h"
+#include "xenia/kernel/xam/xdbf/gpd_snapshot.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_error.h"
 #include "xenia/kernel/xevent.h"
 #include "xenia/kernel/xfile.h"
@@ -1492,8 +1495,8 @@ folder_content_detail::PackageIdentity ContentPathIdentity(
 }  // namespace
 
 // Prepare exact existing source/package policies before HostPathDevice builds
-// its namespace. Retention belongs to the REAL mount resources, never another
-// source/device registry. No payload bytes are read, migrated or repacked here.
+// its namespace. Retention belongs to the real mount resources. Published
+// profiles use their existing metadata proof without reading payload bytes.
 // Legacy aggregate sidecars remain unchanged; their real native-layout producer
 // is a separate mandatory boundary and cannot be invented by this projection.
 X_STATUS ContentManager::PrepareNativeFolderPolicy(
@@ -1524,11 +1527,28 @@ X_STATUS ContentManager::PrepareNativeFolderPolicy(
     return X_STATUS_SUCCESS;
   }
   std::error_code error;
-  auto policy = NativeFolderContent::Prepare(binding, package, header,
-                                              ContentPathIdentity(package), error);
+  const auto expected = ContentPathIdentity(package);
+  auto policy = NativeFolderContent::Prepare(binding, package, header, expected, error);
+  const bool canonical_profile = allow_unsupported &&
+      FreshProfileConEpoch::HasCanonicalProofMarker(header->bytes()) &&
+      ProfileManager::CanonicalProfileRelative(package, expected.xuid);
+  const bool copied_profile = canonical_profile && error == std::errc::cross_device_link;
+  if (copied_profile) {
+    auto current = AdoptCopiedProfile(source, package, header, error);
+    if (current) {
+      policy = NativeFolderContent::Prepare(binding, package, std::move(current),
+                                            expected, error);
+    }
+  }
   if (!policy) {
-    // At cold mount, preserve the ordinary view of an unsupported foreign
-    // package. A known signed creation must furnish its actual raw policy.
+    // A damaged or unadmitted profile has no raw CON projection. Leave its
+    // original folder recoverable while mounting the other content. Explicit
+    // publication callers still require their actual signed projection.
+    if (canonical_profile && (copied_profile || error == std::errc::bad_message)) {
+      XELOGW("Native profile metadata unavailable on managed source {}: {}",
+             source.source.id, error.message());
+      return X_STATUS_SUCCESS;
+    }
     if (allow_unsupported && error == std::errc::operation_not_supported) {
       return X_STATUS_SUCCESS;
     }
@@ -1537,6 +1557,81 @@ X_STATUS ContentManager::PrepareNativeFolderPolicy(
   if (!fs->RegisterManagedFile(policy)) { return X_STATUS_ACCESS_DENIED; }
   retained = std::move(policy);
   return X_STATUS_SUCCESS;
+}
+
+std::shared_ptr<const filesystem::HostStorageSnapshotToken>
+ContentManager::AdoptCopiedProfile(
+    const ContentSourceState& source, const std::filesystem::path& package,
+    std::shared_ptr<const filesystem::HostStorageSnapshotToken> header,
+    std::error_code& error) {
+  error.clear();
+  const auto signer = kernel_state_->console_signing_identity();
+  if (!signer || !source.profile_writable || !sources_.CaptureStorageVolume(source)) {
+    error = std::make_error_code(std::errc::permission_denied);
+    return {};
+  }
+  auto claim = ClaimPackagePath(source.storage->path() / package, true);
+  if (!claim) {
+    error = std::make_error_code(std::errc::device_or_resource_busy);
+    return {};
+  }
+  // Cold startup can already have a remembered user mounted. In that case
+  // its Account reservation belongs to ProfileManager. Read through the same
+  // retained mount for this exact source and fence the dashboard GPD, as the
+  // legacy profile Header repair does. A duplicate XUID on another volume
+  // never lends its Account authority to the copy being adopted here.
+  const auto xuid = ContentPathIdentity(package).xuid;
+  const auto mounted = kernel_state_->xam_state()->profile_manager()
+                           ->AcquireProfileStorageLease(xuid, error);
+  if (!mounted && error != std::errc::no_such_device) {
+    return {};
+  }
+  error.clear();
+  const bool same_mount = mounted && mounted->source_id() == source.source.id &&
+      mounted->device_id() == source.source.device_id &&
+      mounted->source_generation() == source.generation &&
+      mounted->guest_generation() == source.storage &&
+      mounted->managed_identity() == source.managed_identity;
+  auto view = same_mount ? mounted->view() : source.storage->Subroot(package, false, error);
+  if (!view) {
+    return {};
+  }
+  const auto account = view->CaptureSnapshot(
+      "Account", ProfileAccountSnapshot::kMaximumBytes, error, true);
+  if (!account || !account->exists()) {
+    if (!error) {
+      error = std::make_error_code(std::errc::no_such_file_or_directory);
+    }
+    return {};
+  }
+  const auto gpd = view->CaptureSnapshot(
+      "FFFE07D1.gpd", GpdSnapshotStore::kMaximumBytes, error, true);
+  if (!gpd) {
+    return {};
+  }
+  auto members = filesystem::SnapshotPublicationSet::Reserve(view, {gpd}, error);
+  if (!members) {
+    return {};
+  }
+  auto adoption = FreshProfileConEpoch::PrepareCopied(
+      {source.volume, std::move(members), package}, header, signer->certificate(), error);
+  if (!adoption || error) {
+    return {};
+  }
+  const auto committed = adoption->Commit();
+  if (committed.error || !committed.published || !committed.durable) {
+    error = committed.error ? committed.error : std::make_error_code(std::errc::io_error);
+    return {};
+  }
+  adoption.reset();
+  if (!sources_.CaptureStorageVolume(source)) {
+    error = std::make_error_code(std::errc::no_such_device);
+    return {};
+  }
+  using Mutations = filesystem::ContentMutationOwner;
+  return source.volume->mutations()->CaptureMetadata(
+      Mutations::Kind::kHeader, package, header->relative(), error,
+      Mutations::HeaderParents::kExistingOnly);
 }
 
 X_STATUS ContentManager::PrepareNativeFolderPolicies(const ContentSourceState& source,
@@ -3724,6 +3819,98 @@ std::error_code ContentManager::RepairLooseProfileHeader(
       identity->cancellation());
 }
 
+X_STATUS ContentManager::RepairLegacyProfileForNativeRead(
+    const ContentSourceState& source, const ProfileAccountSnapshot& account,
+    const LegacyProfileMetadataProducer& produce) try {
+  auto error = account.CheckAvailable();
+  if (error) {
+    return vfs::HostStorageError(error);
+  }
+  const auto& identity = account.identity();
+  const auto& storage = identity->storage();
+  const auto signer = kernel_state_->console_signing_identity();
+  if (!signer || !source.profile_writable || !source.volume ||
+      !source.volume->mutations() || !source.storage ||
+      source.source.id != storage->source_id() ||
+      source.source.device_id != storage->device_id() ||
+      source.generation != storage->source_generation() ||
+      source.storage != storage->guest_generation() ||
+      source.managed_identity != storage->managed_identity() ||
+      !sources_.CaptureStorageVolume(source)) {
+    return X_STATUS_ACCESS_DENIED;
+  }
+  const auto& view = storage->view();
+  const auto relative = view->path().lexically_relative(source.storage->path());
+  if (!ProfileManager::CanonicalProfileRelative(relative, storage->xuid())) {
+    return X_STATUS_ACCESS_DENIED;
+  }
+  auto claim = ClaimPackagePath(view->path(), true);
+  if (!claim) {
+    return vfs::HostStorageError(std::make_error_code(std::errc::device_or_resource_busy));
+  }
+  const auto physical_header = sources_.Resolve(source, PackageHeaderPath(relative), false);
+  if (!physical_header) {
+    return X_STATUS_OBJECT_PATH_NOT_FOUND;
+  }
+  const auto header = physical_header->lexically_relative(source.storage->path());
+  using Mutations = filesystem::ContentMutationOwner;
+  const auto before = source.volume->mutations()->CaptureMetadata(
+      Mutations::Kind::kHeader, relative, header, error,
+      Mutations::HeaderParents::kExistingOnly);
+  if (!before || !before->exists()) {
+    return error ? vfs::HostStorageError(error) : X_STATUS_OBJECT_NAME_NOT_FOUND;
+  }
+  if (FreshProfileConEpoch::HasCanonicalMapMarker(before->bytes())) {
+    // A prior attempt may have committed while an old namespace handle was
+    // live. Resume the same signed Header once it is durably observable.
+    const auto observed = before->root()->ObserveSnapshotDurability(*before);
+    if (observed.error || !observed.matched || !observed.durable) {
+      return observed.error ? vfs::HostStorageError(observed.error) : X_STATUS_UNSUCCESSFUL;
+    }
+    return PublishCommittedInitialPackage(source, relative, true);
+  }
+  error = FreshProfileConEpoch::ValidateLegacyHeader(before->bytes(), relative);
+  if (error) {
+    return vfs::HostStorageError(error);
+  }
+  // The live Account already has its own reservation. Keep the dashboard
+  // database on the same mounted view while building and committing metadata.
+  const auto dashboard_database = view->CaptureSnapshot(
+      "FFFE07D1.gpd", GpdSnapshotStore::kMaximumBytes, error, true);
+  if (!dashboard_database) {
+    return vfs::HostStorageError(error);
+  }
+  auto members = filesystem::SnapshotPublicationSet::Reserve(view, {dashboard_database}, error);
+  if (!members) {
+    return vfs::HostStorageError(error);
+  }
+  vfs::XContentMetadata metadata{};
+  if (!produce(account.account(), metadata)) {
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  error = account.CheckAvailable();
+  if (error) {
+    return vfs::HostStorageError(error);
+  }
+  auto epoch = FreshProfileConEpoch::Prepare(
+      {source.volume, std::move(members), relative}, header,
+      {reinterpret_cast<const uint8_t*>(&metadata), sizeof(metadata)},
+      Clock::QueryGuestSystemTime(), *signer, error, identity->cancellation(),
+      account.token());
+  if (!epoch || error) {
+    return error ? vfs::HostStorageError(error) : X_STATUS_UNSUCCESSFUL;
+  }
+  const auto committed = epoch->Commit(identity->cancellation());
+  if (committed.error || !committed.published || !committed.durable) {
+    return committed.error ? vfs::HostStorageError(committed.error) : X_STATUS_UNSUCCESSFUL;
+  }
+  // Release the write reservations before opening the committed signed view.
+  epoch.reset();
+  return PublishCommittedInitialPackage(source, relative, true);
+} catch (const std::bad_alloc&) {
+  return X_STATUS_NO_MEMORY;
+}
+
 X_STATUS ContentManager::PublishCommittedInitialPackage(
     const ContentSourceState& source, const std::filesystem::path& package,
     bool signed_folder,
@@ -3970,12 +4157,84 @@ X_RESULT ContentManager::WriteContentHeaderFile(uint64_t xuid,
   return PublishContentHeader(xuid, std::move(data), false);
 }
 
+namespace {
+
+// Older Afterdark and upstream headers contain the aggregate record and may
+// follow it with a four-byte license mask. A new save records its transfer
+// attributes after that slot. Unrecognized tails remain opaque.
+constexpr size_t kLegacySavePolicyOffset =
+    sizeof(XCONTENT_AGGREGATE_DATA) + sizeof(uint32_t);
+constexpr std::array<uint8_t, 5> kLegacySavePolicyTag{'X', 'S', 'G', 'P', 1};
+constexpr size_t kLegacySavePolicySize = 8;
+
+uint8_t SavedGameTransferFlags(uint32_t create_flags) {
+  // 17559 XAM 8167F0A4..8167F108: move-only excludes both transfer
+  // permissions. Otherwise the two prohibition bits are inverted.
+  if (create_flags & vfs::XContentFlag::kMoveOnly) {
+    return MoveOnlyTransfer;
+  }
+  uint8_t result = 0;
+  if (!(create_flags & vfs::XContentFlag::kNoDeviceTransfer)) {
+    result |= DeviceTransfer;
+  }
+  if (!(create_flags & vfs::XContentFlag::kNoProfileTransfer)) {
+    result |= ProfileTransfer;
+  }
+  return result;
+}
+
+std::optional<uint8_t> DecodeLegacySavePolicy(
+    std::span<const uint8_t> header, uint64_t size, uint64_t owner) {
+  if (size == sizeof(XCONTENT_AGGREGATE_DATA) ||
+      size == kLegacySavePolicyOffset) {
+    // The old writer discarded the creation options. Preserve the existing
+    // owner and let its save travel between managed devices. The missing
+    // options confer no permission to change owners.
+    return owner ? DeviceTransfer : 0;
+  }
+  if (size != kLegacySavePolicyOffset + kLegacySavePolicySize ||
+      header.size() != size) {
+    return std::nullopt;
+  }
+  const auto policy = header.subspan(kLegacySavePolicyOffset);
+  const uint8_t flags = policy[kLegacySavePolicyTag.size()];
+  constexpr auto kTransferMask =
+      DeviceTransfer | ProfileTransfer | MoveOnlyTransfer;
+  if (!std::equal(kLegacySavePolicyTag.begin(), kLegacySavePolicyTag.end(),
+                  policy.begin()) ||
+      policy[6] || policy[7] || (flags & ~kTransferMask) ||
+      ((flags & MoveOnlyTransfer) && flags != MoveOnlyTransfer)) {
+    return std::nullopt;
+  }
+  return flags;
+}
+
+bool LegacyContentMatchesLocation(const XCONTENT_AGGREGATE_DATA& data,
+    uint64_t xuid, uint32_t title_id, XContentType content_type,
+    std::string_view physical_name) {
+  // Old sidecars could omit the owner and title. The resolved location
+  // supplies those fields, and any explicit values must agree with it.
+  if (data.content_type != content_type || !data.file_name_raw[0] ||
+      data.display_name_raw.uint[127] != 0 ||
+      (data.title_id && data.title_id != title_id) ||
+      (data.xuid && data.xuid != xuid)) {
+    return false;
+  }
+  std::string stored_name;
+  uint64_t stored_xuid = 0;
+  return !ResolveStoredPackageName(xuid, data, stored_name, stored_xuid) &&
+         stored_xuid == xuid && xe::utf8::equal_case(stored_name, physical_name);
+}
+
+}  // namespace
+
 X_RESULT ContentManager::PublishContentHeader(uint64_t xuid,
                                                XCONTENT_AGGREGATE_DATA data,
                                                bool create, PackageSelection* created_selection,
                                                std::span<const filesystem::ContentPackageInitialMember> initial_members,
                                                std::optional<ContentSourceState> expected_source,
-                                               bool* durable) {
+                                               bool* durable,
+                                               std::optional<uint32_t> create_flags) {
   // Only host-operation context may enter the durable owner. No filesystem
   // observation, space admission or callbacks under GCRC.
   if (global_critical_region::is_held_by_current_thread()) {
@@ -4055,7 +4314,15 @@ X_RESULT ContentManager::PublishContentHeader(uint64_t xuid,
       return X_ERROR_FILE_CORRUPT;
     }
     bytes.assign(old.begin(), old.end());
-  } else { bytes.resize(sizeof(data), 0); }
+  } else {
+    bytes.resize(sizeof(data));
+    if (create && create_flags && data.content_type == XContentType::kSavedGame) {
+      bytes.resize(kLegacySavePolicyOffset + kLegacySavePolicySize);
+      auto policy = bytes.begin() + kLegacySavePolicyOffset;
+      std::copy(kLegacySavePolicyTag.begin(), kLegacySavePolicyTag.end(), policy);
+      policy[kLegacySavePolicyTag.size()] = SavedGameTransferFlags(*create_flags);
+    }
+  }
   // Only declared fields change. Preserve padding/alignment bytes, appended
   // license mask and every unknown tail byte from the complete old snapshot.
   const auto* begin = reinterpret_cast<const uint8_t*>(&data);
@@ -4107,7 +4374,10 @@ X_RESULT ContentManager::ReadContentHeaderFile(
 X_RESULT ContentManager::ReadContentHeaderFileFromSource(
     const std::filesystem::path& package_path, uint64_t xuid, uint32_t title_id,
     XContentType content_type, XCONTENT_AGGREGATE_DATA& data,
-    std::string_view source_id) const {
+    std::string_view source_id, std::optional<uint8_t>* save_transfer_flags) const {
+  if (save_transfer_flags) {
+    save_transfer_flags->reset();
+  }
   if (!ResolveTitleId(title_id)) {
     return X_STATUS_INVALID_PARAMETER;
   }
@@ -4146,44 +4416,36 @@ X_RESULT ContentManager::ReadContentHeaderFileFromSource(
     }
     fseek(file, 0, SEEK_SET);
 
-    std::array<uint8_t, header_size> buffer;
-
     const auto file_size = std::filesystem::file_size(header_file_path, ec);
     if (ec || file_size < header_size) {
       fclose(file);
       return X_STATUS_END_OF_FILE;
     }
 
-    size_t result = fread(buffer.data(), 1, header_size, file);
-    if (result != header_size) {
+    std::array<uint8_t, kLegacySavePolicyOffset + kLegacySavePolicySize> buffer;
+    const size_t read_size = save_transfer_flags && file_size == buffer.size()
+                                 ? buffer.size()
+                                 : header_size;
+    if (fread(buffer.data(), 1, read_size, file) != read_size) {
       fclose(file);
       return X_STATUS_END_OF_FILE;
     }
 
     fclose(file);
-    std::memcpy(&data, buffer.data(), buffer.size());
-    // Legacy loose-content metadata has no magic. Validate its meaningful
-    // fields before exposing it as a different package or reading its strings.
-    // Older writers omitted the owning XUID, so zero remains an unknown value,
-    // not a reason to reassign the profile or declare its payload corrupt.
-    if (data.content_type != content_type || !data.file_name_raw[0] ||
-        data.display_name_raw.uint[127] != 0 ||
-        (data.title_id && data.title_id != title_id) ||
-        (data.xuid && data.xuid != xuid)) {
-      return X_STATUS_UNSUCCESSFUL;
-    }
-    std::string stored_name;
-    uint64_t stored_xuid = 0;
+    std::memcpy(&data, buffer.data(), header_size);
     const auto physical_name = xe::path_to_utf8(package_path.filename());
-    if (ResolveStoredPackageName(xuid, data, stored_name, stored_xuid) ||
-        stored_xuid != xuid ||
-        !xe::utf8::equal_case(stored_name, physical_name)) {
+    if (!LegacyContentMatchesLocation(data, xuid, title_id, content_type,
+                                      physical_name)) {
       return X_STATUS_UNSUCCESSFUL;
     }
     data.content_type = content_type;
     data.title_id = title_id;
     data.xuid = xuid;
     data.set_file_name(physical_name);
+    if (save_transfer_flags && content_type == XContentType::kSavedGame) {
+      *save_transfer_flags = DecodeLegacySavePolicy(
+          std::span(buffer).first(read_size), file_size, xuid);
+    }
     return X_STATUS_SUCCESS;
   }
   return X_STATUS_NO_SUCH_FILE;
@@ -4192,6 +4454,13 @@ X_RESULT ContentManager::ReadContentHeaderFileFromSource(
 X_RESULT ContentManager::CreatePackage(uint64_t xuid,
                                        const XCONTENT_AGGREGATE_DATA& data) {
   return PublishContentHeader(xuid, data, true);
+}
+
+X_RESULT ContentManager::CreatePackage(uint64_t xuid,
+                                       const XCONTENT_AGGREGATE_DATA& data,
+                                       std::optional<uint32_t> create_flags) {
+  return PublishContentHeader(xuid, data, true, nullptr, {}, {}, nullptr,
+                              create_flags);
 }
 
 X_RESULT ContentManager::CreateInitialPackage(
@@ -4207,6 +4476,20 @@ X_RESULT ContentManager::CreateInitialPackage(
 X_RESULT ContentManager::CreateContent(std::string_view root_name,
                                        uint64_t xuid,
                                        const XCONTENT_AGGREGATE_DATA& data) {
+  return CreateMountedContent(root_name, xuid, data, std::nullopt);
+}
+
+X_RESULT ContentManager::CreateContent(std::string_view root_name,
+                                       uint64_t xuid,
+                                       const XCONTENT_AGGREGATE_DATA& data,
+                                       uint32_t create_flags) {
+  return CreateMountedContent(root_name, xuid, data, create_flags);
+}
+
+X_RESULT ContentManager::CreateMountedContent(std::string_view root_name,
+                                       uint64_t xuid,
+                                       const XCONTENT_AGGREGATE_DATA& data,
+                                       std::optional<uint32_t> create_flags) {
   if (!kernel_state_) { return X_ERROR_NOT_SUPPORTED; }
   if (global_critical_region::is_held_by_current_thread()) { return X_ERROR_BUSY; }
   const auto canonical_root = CanonicalContentRoot(root_name);
@@ -4215,7 +4498,10 @@ X_RESULT ContentManager::CreateContent(std::string_view root_name,
   auto claim = ClaimRootName(root_name);
   if (!claim) { return X_ERROR_ALREADY_EXISTS; }
   PackageSelection selected;
-  if (const auto result = PublishContentHeader(xuid, data, true, &selected)) { return result; }
+  if (const auto result = PublishContentHeader(xuid, data, true, &selected, {},
+                                                {}, nullptr, create_flags)) {
+    return result;
+  }
   std::shared_ptr<ContentPackage> package = MountPackageSelection(root_name, data, selected, uint32_t(-1));
   if (!package) { return X_ERROR_ACCESS_DENIED; }
   return CommitPreparedContent(*claim, package);
@@ -4780,7 +5066,9 @@ X_RESULT ContentManager::ResolveReadPath(const uint64_t xuid,
                                          std::filesystem::path& path,
                                          bool* library, bool* read_only,
                                          std::string* source_id,
-                                         ContentSourceState* retained, PackageSelection* selecting) {
+                                         ContentSourceState* retained,
+                                         PackageSelection* selecting,
+                                         XCONTENT_AGGREGATE_DATA* resolved_record) {
   if (source_id) {
     source_id->clear();
   }
@@ -4864,6 +5152,9 @@ X_RESULT ContentManager::ResolveReadPath(const uint64_t xuid,
       if (read_only) {
         *read_only = source.source.read_only;
       }
+      if (resolved_record) {
+        *resolved_record = physical;
+      }
       return X_ERROR_SUCCESS;
     }
   }
@@ -4897,11 +5188,44 @@ static std::unique_ptr<vfs::XContentContainerHeader> MakeContentHeader(
   return header;
 }
 
+static X_RESULT ReadContentAttributesAtPath(
+    const std::filesystem::path& package_path, XContentType content_type,
+    ContentAttributes* attributes);
+
+std::optional<ContentAttributes> ContentManager::ReadFolderProjectionAttributes(
+    const ContentSourceState& source,
+    const std::filesystem::path& package_path) const {
+  if (!kernel_state_ || source.source.kind != ContentSourceKind::kManaged ||
+      !source.storage) {
+    return std::nullopt;
+  }
+  auto lock = global_critical_region::AcquireDirect();
+  const auto mount = kernel_state_->file_system()->AcquireDevice(
+      source.source.guest_root);
+  if (!mount || mount->namespace_retiring() ||
+      mount->storage_volume() != source.storage_volume ||
+      !sources_.CaptureStorageVolume(source)) {
+    return std::nullopt;
+  }
+  const auto relative = package_path.lexically_relative(source.storage->path());
+  const auto* entry = dynamic_cast<vfs::HostPathEntry*>(
+      mount->ResolvePath(xe::path_to_utf8(relative)));
+  if (!entry || entry->host_path() != package_path) {
+    return std::nullopt;
+  }
+  const auto info = entry->ProjectedFileInformation();
+  if (!info) {
+    return std::nullopt;
+  }
+  return ContentAttributes{info->create_timestamp, info->access_timestamp,
+                           info->write_timestamp, info->end_of_file};
+}
+
 X_RESULT ContentManager::GetContentMetadata(const uint64_t xuid,
                                             const XCONTENT_AGGREGATE_DATA& data,
                                             std::vector<uint8_t>* buffer,
                                             bool include_catalog_artwork,
-                                            MetadataLicense* license) {
+                                            ContentListingMetadata* listing) {
   auto global_lock = global_critical_region_.Acquire();
   std::optional<TitleCatalogVariant> title;
   if (const auto result = ResolveLibraryContent(data, title)) {
@@ -4909,10 +5233,13 @@ X_RESULT ContentManager::GetContentMetadata(const uint64_t xuid,
   }
   std::filesystem::path package_path;
   std::string source_id;
+  ContentSourceState package_source;
+  XCONTENT_AGGREGATE_DATA resolved_record{};
   if (title) {
     package_path = title->path;
   } else if (const X_RESULT result = ResolveReadPath(
-                 xuid, data, package_path, nullptr, nullptr, &source_id)) {
+                 xuid, data, package_path, nullptr, nullptr, &source_id,
+                 &package_source, nullptr, &resolved_record)) {
     return result;
   }
   std::error_code ec;
@@ -4938,8 +5265,8 @@ X_RESULT ContentManager::GetContentMetadata(const uint64_t xuid,
       header = vfs::XContentContainerDevice::ReadContainerHeader(*header_path);
     }
   }
-  MetadataLicense projection;
-  if (license) {
+  ContentListingMetadata projection;
+  if (listing) {
     if (title) {
       projection.catalog_effective = title->presentation.effective_license_mask;
     } else if (header && header->content_header.is_magic_valid() &&
@@ -4950,6 +5277,12 @@ X_RESULT ContentManager::GetContentMetadata(const uint64_t xuid,
       projection.installed_unrestricted =
           vfs::XContentContainerDevice::ReadPackageLicenseMasks(*header)
               .unrestricted;
+      if (extracted && data.content_type == XContentType::kProfile) {
+        // Stock XAM uses the mounted CON file's attributes for the row.
+        // The signed metadata returned by the header query is independent.
+        projection.projected_attributes =
+            ReadFolderProjectionAttributes(package_source, package_path);
+      }
     }
   }
   if (title && (!header || !header->content_header.is_magic_valid())) {
@@ -4967,16 +5300,40 @@ X_RESULT ContentManager::GetContentMetadata(const uint64_t xuid,
     header = MakeContentHeader(CatalogVariantContentType(*title), title->title_id,
                                xe::to_utf16(title->name), artwork);
   } else if (!header || !header->content_header.is_magic_valid()) {
-    // A header file with only the package's content data gives its type,
-    // title and name.
+    // Validate legacy metadata against the selected physical package. Internal
+    // callers pass no fallback owner, and shared or publisher content may
+    // resolve to a different owner or title than the raw request.
     XCONTENT_AGGREGATE_DATA stored;
+    std::optional<uint8_t> save_transfer_flags;
     if (!extracted ||
-        ReadContentHeaderFileFromSource(package_path, xuid, data.title_id,
-                                        data.content_type, stored, source_id)) {
+        ReadContentHeaderFileFromSource(
+            package_path, resolved_record.xuid, resolved_record.title_id,
+            resolved_record.content_type, stored, source_id,
+            &save_transfer_flags)) {
       return X_ERROR_FILE_NOT_FOUND;
     }
     header = MakeContentHeader(stored.content_type, stored.title_id,
                                stored.display_name(), {});
+    if (save_transfer_flags &&
+        package_source.source.kind == ContentSourceKind::kManaged &&
+        !package_source.source.read_only) {
+      header->content_metadata.flags.as_byte = *save_transfer_flags;
+    }
+    // The aggregate row and metadata query both consume this synthesized
+    // size. Read the same package members as the attributes query without
+    // holding the namespace lock through a recursive directory walk.
+    global_lock.unlock();
+    ContentAttributes attributes{};
+    if (const auto result = ReadContentAttributesAtPath(
+            package_path, stored.content_type, &attributes)) {
+      return result;
+    }
+    const auto relative =
+        package_path.lexically_relative(package_source.storage->path());
+    if (sources_.Resolve(package_source, relative, false) != package_path) {
+      return X_ERROR_DEVICE_NOT_CONNECTED;
+    }
+    header->content_metadata.content_size = attributes.size;
   } else if (title && include_catalog_artwork &&
              CatalogArtworkUsesPhysicalHeader(*title)) {
     FillMissingCatalogArtwork(header->content_metadata, *title);
@@ -4991,8 +5348,8 @@ X_RESULT ContentManager::GetContentMetadata(const uint64_t xuid,
   TerminateMetadataStrings(metadata);
   const auto* bytes = reinterpret_cast<const uint8_t*>(&metadata);
   buffer->assign(bytes, bytes + sizeof(metadata));
-  if (license) {
-    *license = projection;
+  if (listing) {
+    *listing = projection;
   }
   return X_ERROR_SUCCESS;
 }
@@ -5024,7 +5381,7 @@ static uint64_t FileSize(const std::filesystem::path& path) {
   for (; !ec && it != end; it.increment(ec)) {
     // A file it can't read leaves out only that file.
     std::error_code entry_ec;
-    if (it->is_regular_file(entry_ec)) {
+    if (std::filesystem::is_regular_file(it->symlink_status(entry_ec))) {
       const auto size = it->file_size(entry_ec);
       if (!entry_ec) {
         total += size;
@@ -5092,6 +5449,27 @@ bool ContentManager::IsContentLocationCurrent(
   descriptor.device_id = source->source.device_id;
   return descriptor == location.descriptor &&
          descriptor.xuid == location.descriptor.xuid;
+}
+
+std::optional<uint8_t> ContentManager::ReadLegacySaveTransferFlags(
+    const ContentCatalogLocation& location) const {
+  if (!location.directory || location.read_only ||
+      location.descriptor.content_type != XContentType::kSavedGame ||
+      !IsContentLocationCurrent(location)) {
+    return std::nullopt;
+  }
+  const auto source = sources_.Source(location.source_id);
+  if (!source || source->generation != location.source_generation ||
+      source->source.kind != ContentSourceKind::kManaged ||
+      source->source.read_only) {
+    return std::nullopt;
+  }
+  XCONTENT_AGGREGATE_DATA stored{};
+  std::optional<uint8_t> flags;
+  const auto result = ReadContentHeaderFileFromSource(
+      location.package_path, location.descriptor.xuid, location.descriptor.title_id,
+      XContentType::kSavedGame, stored, location.source_id, &flags);
+  return XSUCCEEDED(result) ? flags : std::nullopt;
 }
 
 X_RESULT ContentManager::CaptureRegisteredContentLocation(
@@ -5183,9 +5561,15 @@ X_RESULT ContentManager::DescribeContentLocation(
   const auto info = xe::filesystem::GetInfo(result.package_path);
   if (!info) { return X_ERROR_FILE_NOT_FOUND; }
   result.directory = info->type == xe::filesystem::FileInfo::Type::kDirectory;
-  const auto attributes = ReadContentAttributesAtPath(
-      result.package_path, type, &result.attributes);
-  if (attributes) { return attributes; }
+  const auto projection = result.directory && type == XContentType::kProfile
+      ? ReadFolderProjectionAttributes(source, result.package_path)
+      : std::nullopt;
+  if (projection) {
+    result.attributes = *projection;
+  } else if (const auto status = ReadContentAttributesAtPath(
+                 result.package_path, type, &result.attributes)) {
+    return status;
+  }
   if (!IsContentLocationCurrent(result)) { return X_ERROR_DEVICE_NOT_CONNECTED; }
   output = std::move(result);
   return X_ERROR_SUCCESS;
@@ -5213,7 +5597,8 @@ X_RESULT ContentManager::TransferManagedContent(
     const ContentCatalogLocation& location,
     const ContentSourceState& selected_destination, bool move,
     const std::atomic<bool>* canceled, std::atomic<uint64_t>* progress,
-    filesystem::ContentPackageTransferObserver* observer) try {
+    filesystem::ContentPackageTransferObserver* observer,
+    std::optional<uint8_t> probed_flags) try {
   if (global_critical_region::is_held_by_current_thread()) { return X_ERROR_BUSY; }
   if (canceled && canceled->load(std::memory_order_acquire)) {
     return X_ERROR_CANCELLED;
@@ -5257,6 +5642,25 @@ X_RESULT ContentManager::TransferManagedContent(
     auto input = source_owner->BeginFolderTransfer(
         relative, PackageHeaderPath(relative), source->storage, error, move);
     if (!input) { return ContentMutationError(error); }
+    if (location.descriptor.content_type == XContentType::kSavedGame) {
+      // Use the protected Header snapshot that will actually be copied.
+      // A path match alone cannot carry stale permission from the guest probe.
+      const auto flags = DecodeLegacySavePolicy(
+          input->header(), input->header().size(), location.descriptor.xuid);
+      if ((probed_flags && flags != probed_flags) ||
+          (flags && (!(*flags & DeviceTransfer) || (*flags & MoveOnlyTransfer)))) {
+        return X_ERROR_ACCESS_DENIED;
+      }
+      if (flags) {
+        XCONTENT_AGGREGATE_DATA stored;
+        std::memcpy(&stored, input->header().data(), sizeof(stored));
+        if (!LegacyContentMatchesLocation(
+                stored, location.descriptor.xuid, location.descriptor.title_id,
+                XContentType::kSavedGame, location.descriptor.file_name())) {
+          return X_ERROR_FILE_CORRUPT;
+        }
+      }
+    }
     auto absent = destination_owner->CaptureMetadata(
         filesystem::ContentMutationOwner::Kind::kCreate, relative,
         PackageHeaderPath(relative), error);
@@ -5305,8 +5709,15 @@ X_RESULT ContentManager::GetContentAttributes(
       return X_ERROR_SUCCESS;
     }
   }
-  if (const X_RESULT result = ResolveReadPath(xuid, data, package_path)) {
+  ContentSourceState source;
+  if (const X_RESULT result = ResolveReadPath(
+          xuid, data, package_path, nullptr, nullptr, nullptr,
+          data.content_type == XContentType::kProfile ? &source : nullptr)) {
     return result;
+  }
+  if (const auto projection = ReadFolderProjectionAttributes(source, package_path)) {
+    *attributes = *projection;
+    return X_ERROR_SUCCESS;
   }
   return ReadContentAttributesAtPath(package_path, data.content_type, attributes);
 }
@@ -6032,12 +6443,48 @@ X_RESULT ContentManager::ResolvePackageMutation(
 X_RESULT ContentManager::TruncateContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
   return MutateContentPackage(xuid, data, true);
 }
-X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+
+static std::optional<XCONTENT_DATA_INTERNAL> MakeContentRemovalRecord(
+    uint32_t device_id, const std::filesystem::path& package) {
+  if (!filesystem::content_mutation_wire::ValidPackage(package)) {
+    return std::nullopt;
+  }
+  // The native removal record identifies the translated path. Display
+  // metadata is unavailable after the package has been deleted.
+  const auto identity = ContentPathIdentity(package);
+  XCONTENT_DATA_INTERNAL removal{};
+  removal.device_id = device_id;
+  removal.content_type = identity.content_type;
+  removal.set_file_name(package.filename().string());
+  removal.xuid = identity.xuid;
+  removal.title_id = identity.title_id;
+  return removal;
+}
+
+X_RESULT ContentManager::DeleteContent(uint64_t xuid,
+                                       const XCONTENT_AGGREGATE_DATA& data) {
+  return DeleteContent(xuid, data, nullptr);
+}
+
+X_RESULT ContentManager::DeleteContent(
+    uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+    std::optional<XCONTENT_DATA_INTERNAL>* removed) {
+  if (removed) {
+    removed->reset();
+  }
   // Runtime profile deletion shares the PM retirement/cache handoff. Catalog-
   // only instances have no PM cache; their ordinary mutation facade remains.
   if (data.content_type == XContentType::kProfile && kernel_state_ &&
       kernel_state_->xam_state() && kernel_state_->xam_state()->profile_manager()) {
     if (global_critical_region::is_held_by_current_thread()) { return X_ERROR_BUSY; }
+    auto& profiles = *kernel_state_->xam_state()->profile_manager();
+    // The Account namespace blocks structural path admission until the last
+    // completed profile reader releases it.
+    try {
+      profiles.ReapReleasedProfileReads();
+    } catch (const std::bad_alloc&) {
+      return X_ERROR_NOT_ENOUGH_MEMORY;
+    }
     PackageMutationTarget target;
     if (const auto result = ResolvePackageMutation(xuid, data, target, true)) { return result; }
     std::string name; uint64_t stored_xuid = 0;
@@ -6062,14 +6509,20 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
         return X_ERROR_ACCESS_DENIED; // Do not erase another canonical profile through a host alias.
       }
     }
-    const auto error = kernel_state_->xam_state()->profile_manager()->DeleteProfileContent(
-        target.source, target.relative, stored_xuid);
+    const auto removal = removed ? MakeContentRemovalRecord(
+        target.source.source.device_id, target.relative) : std::nullopt;
+    const auto error = profiles.DeleteProfileContent(target.source, target.relative,
+                                                     stored_xuid);
+    if (!error && removed) {
+      *removed = removal;
+    }
     return error ? ContentMutationError(error) : X_ERROR_SUCCESS;
   }
-  return MutateContentPackage(xuid, data, false);
+  return MutateContentPackage(xuid, data, false, removed);
 }
-X_RESULT ContentManager::MutateContentPackage(const uint64_t xuid,
-                                       const XCONTENT_AGGREGATE_DATA& data, bool truncate) {
+X_RESULT ContentManager::MutateContentPackage(
+    uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data, bool truncate,
+    std::optional<XCONTENT_DATA_INTERNAL>* removed) {
   if (global_critical_region::is_held_by_current_thread()) { return X_ERROR_BUSY; }
   PackageMutationTarget target;
   if (const X_RESULT result = ResolvePackageMutation(xuid, data, target, true)) { return result; }
@@ -6090,8 +6543,13 @@ X_RESULT ContentManager::MutateContentPackage(const uint64_t xuid,
   auto header = owner->CaptureMetadata(filesystem::ContentMutationOwner::Kind::kHeader,
       target.relative, checked->lexically_relative(target.source.storage->path()), error);
   if (!header) { return ContentMutationError(error); }
+  const auto removal = removed ? MakeContentRemovalRecord(
+      target.source.source.device_id, target.relative) : std::nullopt;
   const auto result = truncate ? owner->Truncate(std::move(tree), std::move(header))
                                : owner->Delete(std::move(tree), std::move(header));
+  if (result.complete && removed) {
+    *removed = removal;
+  }
   return result.complete ? X_ERROR_SUCCESS : ContentMutationError(result.error ? result.error :
       std::make_error_code(std::errc::io_error));
 }

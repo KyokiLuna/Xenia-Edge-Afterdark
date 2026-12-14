@@ -1338,7 +1338,7 @@ X_STATUS Emulator::SetupInternal(
   }
 #endif
   kernel_state_->xam_state()->profile_manager()->InitializeProfiles(
-      relaunch_roster);
+      relaunch_roster, cvars::native_system_ui);
   if (installed_system_source_) {
     const auto image = installed_system_source_->snapshot();
     const auto catalog =

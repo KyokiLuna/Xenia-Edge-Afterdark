@@ -3859,6 +3859,46 @@ TEST_CASE("A title reset keeps the empty roster until a cold startup",
   profile.Unchanged();
 }
 
+TEST_CASE("Native startup restores local slots around a remembered Live account",
+          "[kernel][profile][roster][native_local_restore]") {
+  ProfileAbiRuntime runtime;
+  ReadFixtureProfile local(runtime, 0xE000000000000345ull, 54);
+  constexpr uint64_t live_xuid = 0xE000000000000346ull;
+  X_XAMACCOUNTINFO live{};
+  live.reserved_flags = X_XAMACCOUNTINFO::kLiveEnabled;
+  live.xuid_online = 0x0009000000000346ull;
+  const auto live_bytes = SeedOwnedAccount(runtime, live_xuid, live);
+  ReadFixtureWrite(runtime.root.path / "content" /
+      ProfileStorageLease::ProfileRelative(live_xuid) / "FFFE07D1.gpd",
+      local.dashboard);
+  auto& manager = *runtime.emulator->kernel_state()->xam_state()->profile_manager();
+  REQUIRE(manager.LoadAccount(live_xuid));
+  const auto remembered_live = fmt::format("{:016X}", live_xuid);
+  cvars::logged_profile_slot_0_xuid = remembered_live;
+  cvars::logged_profile_slot_0_source_id = "hdd";
+  cvars::logged_profile_slot_1_xuid = fmt::format("{:016X}", local.xuid);
+  cvars::logged_profile_slot_1_source_id = "";
+  cvars::logged_profile_slot_2_xuid = "E000000000000347";
+  cvars::logged_profile_slot_2_source_id = "removed-memory-unit";
+
+  manager.InitializeProfiles(nullptr, true);
+  CheckRoster(manager, {0, local.xuid, 0, 0});
+  CHECK(cvars::logged_profile_slot_0_xuid == remembered_live);
+  CHECK(cvars::logged_profile_slot_0_source_id == "hdd");
+  CHECK(cvars::logged_profile_slot_2_source_id == "removed-memory-unit");
+
+  // Compatibility mode can still restore the saved offline representation
+  // of this account. A native title handoff applies the same local policy.
+  cvars::logged_profile_slot_2_xuid = "";
+  manager.InitializeProfiles(nullptr);
+  CheckRoster(manager, {live_xuid, local.xuid, 0, 0});
+  const auto handoff = manager.CaptureRelaunchRoster();
+  manager.InitializeProfiles(&handoff, true);
+  CheckRoster(manager, {0, local.xuid, 0, 0});
+  CHECK(OwnedAccountDisk(runtime, live_xuid) == live_bytes);
+  local.Unchanged();
+}
+
 TEST_CASE("A title handoff refuses a replacement with the same HDD id and XUID",
           "[kernel][profile][roster][title_handoff]") {
   ProfileAbiRuntime outgoing;
@@ -6671,6 +6711,68 @@ TEST_CASE("Registered profile-only content deletion joins exact storage and cach
     REQUIRE_FALSE(pm.CaptureCachedAccount(uid,error));
     CheckProfileDeleteCompletion(CallProfileDelete270(runtime,data,true),true,X_ERROR_SUCCESS);
     CHECK_FALSE(std::filesystem::exists(path));CHECK_FALSE(std::filesystem::exists(header));
+  }
+  SECTION("Deletion reaps an expired native reader before resolving the package") {
+    std::shared_ptr<const ProfileSettingsReadUse> reader;
+    REQUIRE(pm.WithNativeProfileReadMount(
+        data.device_id, uid, [&](const ContentSourceState&, const auto& use) {
+          reader = use;
+        }));
+    REQUIRE(reader);
+    std::optional<XCONTENT_DATA_INTERNAL> removed;
+    CHECK(manager->DeleteContent(0, data, &removed) == X_ERROR_ACCESS_DENIED);
+    CHECK_FALSE(removed);
+    CHECK(ReadFixtureDisk(path / "Account") == original);
+    reader.reset();
+    REQUIRE(manager->DeleteContent(0, data, &removed) == X_ERROR_SUCCESS);
+    REQUIRE(removed);
+    CHECK(uint32_t(removed->device_id) == uint32_t(data.device_id));
+    CHECK(removed->content_type == XContentType::kProfile);
+    CHECK(uint64_t(removed->xuid) == uid);
+    CHECK(uint32_t(removed->title_id) == kDashboardID);
+    CHECK(removed->file_name() == data.file_name());
+    CHECK(removed->display_name().empty());
+    CHECK_FALSE(std::filesystem::exists(path));
+    CHECK_FALSE(std::filesystem::exists(header));
+    CHECK(manager->DeleteContent(0, data, &removed) == X_ERROR_FILE_NOT_FOUND);
+    CHECK_FALSE(removed);
+  }
+  SECTION("A completed native read can release its mount during kernel contention") {
+    const bool keep_mount = GENERATE(false, true);
+    if (keep_mount) {
+      REQUIRE(pm.MountProfile(uid));
+    }
+    std::promise<void> mounted;
+    auto mounted_ready = mounted.get_future();
+    std::promise<void> return_from_read;
+    auto may_return = return_from_read.get_future();
+    auto read = std::async(std::launch::async, [&] {
+      return pm.WithNativeProfileReadMount(
+          data.device_id, uid, [&](const ContentSourceState&, const auto&) {
+            mounted.set_value();
+            may_return.wait();
+          });
+    });
+    const auto ready = mounted_ready.wait_for(std::chrono::seconds(2));
+    auto global = xe::global_critical_region::AcquireDirect();
+    return_from_read.set_value();
+    const auto while_held = read.wait_for(std::chrono::milliseconds(100));
+    global.unlock();
+    REQUIRE(ready == std::future_status::ready);
+    CHECK(while_held == (keep_mount ? std::future_status::ready
+                                    : std::future_status::timeout));
+    REQUIRE(read.get());
+    const auto source = manager->sources().Source("hdd");
+    REQUIRE(source);
+    if (keep_mount) {
+      CHECK(source->storage->CheckGuestAccess(
+          ProfileStorageLease::ProfileRelative(uid), true));
+      REQUIRE(pm.DismountProfile(uid));
+    }
+    CHECK_FALSE(source->storage->CheckGuestAccess(
+        ProfileStorageLease::ProfileRelative(uid), true));
+    CheckProfileDeleteCompletion(CallProfileDelete270(runtime, data, false), false,
+                                 X_ERROR_SUCCESS);
   }
   SECTION("A signed-in cached profile refuses without an implicit host signout") {
     REQUIRE(pm.LoadAccount(uid));pm.Login(uid,1,false);CheckRoster(pm,{0,uid,0,0});

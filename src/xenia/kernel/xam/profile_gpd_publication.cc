@@ -829,21 +829,33 @@ ProfileAccountAttempt ProfileAccountByteSession::Flush() {
   }
   return out;
 }
+namespace {
+std::array<uint8_t, NativeLogonAccountInputs::kRowBytes> EncodeAccountRow(
+    uint64_t xuid, uint32_t device, const X_XAMACCOUNTINFO& account) {
+  static_assert(sizeof(account) == 0x17c);
+  std::array<uint8_t, NativeLogonAccountInputs::kRowBytes> row{};
+  for (size_t i = 0; i != 8; ++i) { row[i] = uint8_t(xuid >> ((7 - i) * 8)); }
+  std::memcpy(row.data() + 8, &account, sizeof(account));
+  for (size_t i = 0; i != 4; ++i) { row[0x184 + i] = uint8_t(device >> ((3 - i) * 8)); }
+  return row;
+}
+}  // namespace
+
+std::array<uint8_t, NativeLogonAccountInputs::kRowBytes>
+NativeLogonAccountInputs::EncodeExpectedRow(const ProfileAccountMetadata& metadata) {
+  return EncodeAccountRow(metadata.xuid(), metadata.device_id(), metadata.account());
+}
+
 std::error_code NativeLogonAccountInputs::EncodeRow(
     const ProfileAccountSnapshot& snapshot, std::span<uint8_t> output) {
-  static_assert(sizeof(X_XAMACCOUNTINFO) == 0x17c);
   if (output.size() != kRowBytes || snapshot.identity()->slot() >= 4 ||
       !snapshot.identity()->sign_in_generation() ||
       snapshot.identity()->retired() || snapshot.identity()->storage()->retiring()) {
     return std::make_error_code(std::errc::invalid_argument);
   }
-  std::array<uint8_t, kRowBytes> row{};
   const auto storage = snapshot.identity()->storage();
-  const uint64_t xuid = storage->xuid();
-  for (size_t i = 0; i != 8; ++i) { row[i] = uint8_t(xuid >> ((7 - i) * 8)); }
-  std::memcpy(row.data() + 8, &snapshot.account(), sizeof(X_XAMACCOUNTINFO));
-  const uint32_t device = storage->device_id();
-  for (size_t i = 0; i != 4; ++i) { row[0x184 + i] = uint8_t(device >> ((3 - i) * 8)); }
+  const auto row = EncodeAccountRow(storage->xuid(), storage->device_id(),
+                                    snapshot.account());
   std::copy(row.begin(), row.end(), output.begin());
   return {};
 }

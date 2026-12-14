@@ -33,6 +33,7 @@
 #include "xenia/base/string_key.h"
 #include "xenia/base/string_util.h"
 #include "xenia/kernel/xam/content_source.h"
+#include "xenia/kernel/xam/profile_account_snapshot.h"
 #include "xenia/title_catalog.h"
 #include "xenia/vfs/entry.h"
 #include "xenia/xbox.h"
@@ -55,6 +56,7 @@ class ManagedFileService;
 
 namespace xe {
 namespace kernel {
+class NativeContentTransferStorage;
 namespace xam {
 
 class ProfileManager;
@@ -537,6 +539,8 @@ class ContentManager {
   // Makes the package without mounting it.
   X_RESULT CreatePackage(const uint64_t xuid,
                          const XCONTENT_AGGREGATE_DATA& data);
+  X_RESULT CreatePackage(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+                         std::optional<uint32_t> create_flags);
   // Complete initial tree and Header share the same durable creation owner.
   // No member is exposed through an empty public package before completion.
   // The original profile creation task retains this exact transaction before
@@ -577,6 +581,9 @@ class ContentManager {
       bool* durable = nullptr);
   X_RESULT CreateContent(const std::string_view root_name, const uint64_t xuid,
                          const XCONTENT_AGGREGATE_DATA& data);
+  X_RESULT CreateContent(std::string_view root_name, uint64_t xuid,
+                         const XCONTENT_AGGREGATE_DATA& data,
+                         uint32_t create_flags);
   // Empties the package but for its thumbnail.
   X_RESULT TruncateContent(const uint64_t xuid,
                            const XCONTENT_AGGREGATE_DATA& data);
@@ -645,15 +652,16 @@ class ContentManager {
                                std::vector<uint8_t>* buffer);
   // The package header's metadata, an XContentMetadata. Enumeration can
   // skip projecting embedded artwork because its row has no image fields.
-  struct MetadataLicense {
+  struct ContentListingMetadata {
     std::optional<uint32_t> catalog_effective;
     std::optional<uint32_t> installed_unrestricted;
+    std::optional<ContentAttributes> projected_attributes;
   };
   X_RESULT GetContentMetadata(const uint64_t xuid,
                               const XCONTENT_AGGREGATE_DATA& data,
                               std::vector<uint8_t>* buffer,
                               bool include_catalog_artwork = true,
-                              MetadataLicense* license = nullptr);
+                              ContentListingMetadata* listing = nullptr);
   // The package's file times and size. A game's size includes its data files.
   X_RESULT GetContentAttributes(const uint64_t xuid,
                                 const XCONTENT_AGGREGATE_DATA& data,
@@ -667,6 +675,8 @@ class ContentManager {
   X_RESULT CaptureRegisteredContentLocation(const ContentSourceState&,
       const XCONTENT_AGGREGATE_DATA&, ContentCatalogLocation&) const;
   bool IsContentLocationCurrent(const ContentCatalogLocation&) const;
+  std::optional<uint8_t> ReadLegacySaveTransferFlags(
+      const ContentCatalogLocation&) const;
   // Copy the captured physical record to the exact selected managed device.
   // The caller owns UI policy, task cancellation and the result delivery.
   X_RESULT CopyManagedContent(const ContentCatalogLocation&,
@@ -705,6 +715,8 @@ class ContentManager {
                                std::vector<uint8_t> buffer);
   X_RESULT DeleteContent(const uint64_t xuid,
                          const XCONTENT_AGGREGATE_DATA& data);
+  X_RESULT DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+                         std::optional<XCONTENT_DATA_INTERNAL>* removed);
   std::filesystem::path ResolveGameUserContentPath(const uint64_t xuid);
   // Includes prepare-only and closing roots, before namespace publication.
   bool IsRootTaken(std::string_view root_name) const;
@@ -721,6 +733,9 @@ class ContentManager {
   friend class test::ProfileSettingsReadTestAccess;
   friend class test::InitialPackagePublicationTestAccess;
   std::error_code RepairLooseProfileHeader(const ProfileAccountSnapshot&);
+  X_STATUS RepairLegacyProfileForNativeRead(
+      const ContentSourceState&, const ProfileAccountSnapshot&,
+      const LegacyProfileMetadataProducer&);
   std::shared_ptr<ProfilePackageDeletion> PrepareProfilePackageDeletion(
       const ContentSourceState&, uint64_t xuid, std::error_code&);
   std::shared_ptr<ProfilePackageDeletion> PrepareProfilePackageDeletion(
@@ -736,7 +751,8 @@ class ContentManager {
     ContentSourceState source;
     std::filesystem::path relative;
   };
-  X_RESULT MutateContentPackage(uint64_t, const XCONTENT_AGGREGATE_DATA&, bool truncate);
+  X_RESULT MutateContentPackage(uint64_t, const XCONTENT_AGGREGATE_DATA&, bool truncate,
+                               std::optional<XCONTENT_DATA_INTERNAL>* removed = nullptr);
   X_RESULT ResolvePackageMutation(uint64_t xuid,
                                    const XCONTENT_AGGREGATE_DATA&,
                                    PackageMutationTarget&, bool retain_source = false);
@@ -770,9 +786,11 @@ class ContentManager {
       BorrowedContentMountDiagnostic* diagnostic = nullptr);
   bool CanClaimPackagePath(const PackageAdmission&,
                            BorrowedContentMountDiagnostic*) const;
+  friend class xe::kernel::NativeContentTransferStorage;
   X_RESULT TransferManagedContent(const ContentCatalogLocation&,
       const ContentSourceState&, bool move, const std::atomic<bool>*,
-      std::atomic<uint64_t>*, filesystem::ContentPackageTransferObserver*);
+      std::atomic<uint64_t>*, filesystem::ContentPackageTransferObserver*,
+      std::optional<uint8_t> probed_flags = {});
   std::array<std::shared_ptr<PackageAdmission>, 2> ClaimTransferPackages(
       const std::filesystem::path& source,
       const std::filesystem::path& destination, bool move);
@@ -810,6 +828,10 @@ class ContentManager {
   uint64_t next_content_flush_ = 1;
   X_STATUS PrepareNativeFolderPolicies(const ContentSourceState&,
       std::vector<std::shared_ptr<vfs::ManagedFileService>>&);
+  std::shared_ptr<const filesystem::HostStorageSnapshotToken> AdoptCopiedProfile(
+      const ContentSourceState&, const std::filesystem::path& package,
+      std::shared_ptr<const filesystem::HostStorageSnapshotToken> header,
+      std::error_code&);
   X_STATUS PrepareNativeFolderPolicy(const ContentSourceState&,
       const std::filesystem::path&,
       const std::shared_ptr<const filesystem::HostStorageSnapshotToken>&,
@@ -823,7 +845,8 @@ class ContentManager {
                                std::span<const filesystem::ContentPackageInitialMember>
                                    initial_members = {},
                                std::optional<ContentSourceState> expected_source = {},
-                               bool* durable = nullptr);
+                               bool* durable = nullptr,
+                               std::optional<uint32_t> create_flags = {});
   // Resolve an auxiliary file through the same live source as its package.
   // Both paths are checked, including symlinks in Headers or thumbnail names.
   std::optional<std::filesystem::path> ResolveSourcePath(
@@ -835,13 +858,16 @@ class ContentManager {
                                XContentType content_type,
                                XCONTENT_AGGREGATE_DATA& data,
                                std::string_view source_id) const;
+  X_RESULT CreateMountedContent(std::string_view root_name, uint64_t xuid,
+      const XCONTENT_AGGREGATE_DATA&, std::optional<uint32_t> create_flags);
   X_RESULT DescribeContentLocation(const ContentSourceState&,
       std::filesystem::path, XContentType, bool read_only,
       ContentCatalogLocation&) const;
   X_RESULT ReadContentHeaderFileFromSource(
       const std::filesystem::path& package_path, uint64_t xuid,
       uint32_t title_id, XContentType content_type,
-      XCONTENT_AGGREGATE_DATA& data, std::string_view source_id) const;
+      XCONTENT_AGGREGATE_DATA& data, std::string_view source_id,
+      std::optional<uint8_t>* save_transfer_flags = nullptr) const;
   struct PackageSourcePath {
     std::string source_id;
     std::filesystem::path path;
@@ -871,7 +897,11 @@ class ContentManager {
                            bool* read_only = nullptr,
                            std::string* source_id = nullptr,
                            ContentSourceState* retained = nullptr,
-                           PackageSelection* selecting = nullptr);
+                           PackageSelection* selecting = nullptr,
+                           XCONTENT_AGGREGATE_DATA* resolved_record = nullptr);
+  std::optional<ContentAttributes> ReadFolderProjectionAttributes(
+      const ContentSourceState& source,
+      const std::filesystem::path& package_path) const;
   std::string ResolveDiscPackageRoot(const uint64_t xuid, uint32_t title_id,
                                      const XContentType content_type) const;
   vfs::Entry* ResolveDiscPackage(const XCONTENT_AGGREGATE_DATA& data) const;

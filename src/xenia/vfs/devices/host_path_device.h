@@ -181,7 +181,8 @@ class HostPathDevice : public Device {
   bool canonical_mount_=false;
   void ApplySnapshotCache(SnapshotCacheCommit&) noexcept;
   // Publish a committed managed path without replacing the mount or any
-  // existing entries. The packed leaf has no signed-folder projection.
+  // existing prefix entries. A verified signed projection can promote its
+  // own drained folder leaf in place.
   X_STATUS PublishCreatedPath(const std::filesystem::path& relative,
       const std::shared_ptr<ManagedFileService>& raw_policy,
       bool packed_leaf = false);

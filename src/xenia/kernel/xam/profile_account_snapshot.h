@@ -4,6 +4,7 @@
 #include <atomic>
 #include <array>
 #include <bitset>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -14,9 +15,14 @@
 #include "xenia/base/snapshot_publisher.h"
 #include "xenia/kernel/xam/profile_gpd_publication.h"
 #include "xenia/kernel/xam/xam.h"
+namespace xe::vfs { struct XContentMetadata; }
 namespace xe::kernel::xam {
 class ProfileManager;
 class ProfileRosterIntent;
+// The original XAM caller builds the full header metadata from this Account.
+// Called synchronously while the exact selected profile remains mounted.
+using LegacyProfileMetadataProducer = std::function<bool(
+    const X_XAMACCOUNTINFO&, vfs::XContentMetadata&)>;
 // An immutable ownership record. Retirement is one-way and independent of GPD
 // model revisions. The manager retains the exact record for a signed-in slot.
 class ProfileAccountIdentity final
@@ -256,6 +262,10 @@ class NativeLogonAccountInputs final {
   // receipt. Only exact full rows are accepted; output is untouched on error.
   static std::error_code EncodeRow(const ProfileAccountSnapshot&,
                                     std::span<uint8_t>);
+  // An expected row for restore. Roster preparation must compare it with
+  // the durable Account from the selected source before committing.
+  static std::array<uint8_t, kRowBytes> EncodeExpectedRow(
+      const ProfileAccountMetadata&);
  private:
   friend class ProfileManager;
   NativeLogonAccountInputs() = default;

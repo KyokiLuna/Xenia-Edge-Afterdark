@@ -872,6 +872,16 @@ arguments = [0, 0]
 result = "any"
 caller = "original"
 
+# FE/23004 synchronously reads Account from the exact device and offline XUID.
+[[phase.call]]
+identity = "native-public-profile-load-account"
+rva = 0xEB020
+code_size = 0x58
+code_sha256 = "9e3ae3e2f661453727ce01c465863a9442315657e570dca2fe34580b45b80cfe"
+arguments = [0, 0, 0]
+result = "any"
+caller = "original"
+
 # FC/58072 is the synchronous local descriptor workspace query also used
 # before the stock Dashboard starts a managed storage operation.
 [[phase]]

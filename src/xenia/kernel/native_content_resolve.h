@@ -15,6 +15,7 @@ class NativeImportDomain;
 class NativeSystemAllocationAuthority;
 class NativeSystemUiStartupCatalog;
 class NativeSystemUiService;
+enum class NativeContentTransferKind;
 namespace test { class NativeContentResolveTestAccess; }
 // Owns the original17559 268/276 -> FE20016 request, not a host replacement
 // formatter/dispatcher. The actual native producer deep-copies its packet,
@@ -26,11 +27,32 @@ class NativeContentResolve final : public std::enable_shared_from_this<NativeCon
   // foundation. TITLE HLE exports keep their canonical device-ID policy until
   // the complete selector/namespace adapter is independently integrated.
   static constexpr bool HooksFunction(uint32_t at) {
-    return at==0x816EE7B0 || at==0x8167F988;
+    return at==0x816EE7B0 || at==0x8167F988 || at==kTransferWorker;
   }
   static constexpr uint32_t kProducerFunction=0x816EE7B0;
   static constexpr uint32_t kProducerInstruction=0x816EE87C;
   static constexpr uint32_t kProducerWord=0x4BFB494D;
+  static constexpr uint32_t kTransferProducer = 0x816EEA78;
+  static constexpr uint32_t kTransferRequestEx = 0x816EEB50;
+  static constexpr uint32_t kTransferRequestExWord = 0x4BFB4679;
+  static constexpr uint32_t kTransferWorker = 0x81686248;
+  static constexpr uint32_t kTransferMetadataCall = 0x816862F0;
+  static constexpr uint32_t kTransferMetadataCallWord = 0x4BFFD3E1;
+  static constexpr uint32_t kTransferExpansionReturn = 0x81686330;
+  static constexpr uint32_t kTransferExpansionReturnWord = 0x2C030000;
+  static constexpr uint32_t kTransferPolicy = 0x816863D4;
+  static constexpr uint32_t kTransferPolicyWord = 0x3D408007;
+  static constexpr uint32_t kTransferWorkerExit = 0x81686860;
+  static constexpr uint32_t kTransferDispatcher = 0x81687C00;
+  static constexpr uint32_t kTransferWorkerLink = 0x81687CC4;
+  static constexpr uint32_t kTransferWorkerLinkWord = 0x4800026C;
+  static X_RESULT StartDashboardTransfer(KernelState*, NativeContentTransferKind,
+                                         std::span<const uint32_t, 7>) noexcept;
+  static void ObserveTransferProducer(void*) noexcept;
+  static bool ReadFolderTransferMetadata(void*) noexcept;
+  static void ObserveTransferExpansionReturn(void*) noexcept;
+  static bool ExecuteTransferAtPolicy(void*) noexcept;
+  static void ObserveTransferWorkerReturn(void*) noexcept;
   static void ObserveProducerInstruction(void*,uint32_t) noexcept;
   static uint64_t GuardEntry(void*, uint64_t) noexcept;
   static void ObserveReturn(void*, uint64_t) noexcept;

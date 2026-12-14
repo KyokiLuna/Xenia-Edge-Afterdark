@@ -349,6 +349,43 @@ bool ValidMapOrigin(std::span<const uint8_t> magic, std::span<const uint8_t> bef
 bool ProofMap(std::span<const uint8_t> magic) {
   return Same(magic, kMagic) || Same(magic, kFreshMagic);
 }
+
+enum class CanonicalBinding { kCurrent, kCopied };
+
+constexpr size_t kMapBindingOffset = kAligned + 8 + 4;
+
+bool ReadCanonicalBinding(Reader& r, const fs::ManagedDeviceIdentity& managed,
+                          const std::filesystem::path& package,
+                          CanonicalBinding use, std::error_code& error) {
+  const auto version = r.U32();
+  const auto uuid = r.Take(16);
+  const auto epoch = r.U64();
+  const auto directory = r.U64();
+  const auto recorded_package = r.Path();
+  if (!r.good || version != vfs::StfsLogicalSnapshot::kLayoutVersion ||
+      std::ranges::all_of(uuid, [](uint8_t value) { return value == 0; }) ||
+      !epoch || !directory || recorded_package != package) {
+    error = Error(std::errc::bad_message);
+    return false;
+  }
+  const bool copied = !Same(uuid, managed.uuid());
+  if (use == CanonicalBinding::kCopied && copied) {
+    return true;
+  }
+  if (use == CanonicalBinding::kCurrent) {
+    if (!copied && epoch == managed.content_epoch() &&
+        directory == managed.directory_file_id()) {
+      return true;
+    }
+    if (copied) {
+      error = Error(std::errc::cross_device_link);
+      return false;
+    }
+  }
+  error = Error(std::errc::bad_message);
+  return false;
+}
+
 // Decode only format facts from an ALREADY owned complete immutable source.
 // Both cold read and live-session binding use the exact same digest, FAT,
 // allocation and signed descriptor checks. Their distinct final source/Header
@@ -357,7 +394,7 @@ std::unique_ptr<FreshProfileConEpoch::Reopened> DecodeCanonical(
     std::span<const uint8_t> bytes, const fs::ManagedDeviceIdentity& managed,
     const std::filesystem::path& package, con::PackageIdentity identity,
     fs::HostStorageContentSnapshot& snapshot, std::span<const uint8_t> trusted,
-    std::error_code& error) {
+    std::error_code& error, CanonicalBinding binding = CanonicalBinding::kCurrent) {
   // Both callers check the bounded aligned Header shape BEFORE capturing
   // members. No extra shape pass or malformed-header IO is introduced here.
   Reader r{bytes.subspan(kAligned, bytes.size() - kAligned - 32)};
@@ -366,13 +403,11 @@ std::unique_ptr<FreshProfileConEpoch::Reopened> DecodeCanonical(
   const auto magic=r.Take(8);
   const bool proof_epoch = ProofMap(magic);
   if (error || !Same(encoded_digest, bytes.last(32)) ||
-      (!proof_epoch && !Same(magic,kLegacyMagic)) ||
-      r.U32() != vfs::StfsLogicalSnapshot::kLayoutVersion ||
-      !Same(r.Take(16), managed.uuid()) ||
-      r.U64() != managed.content_epoch() ||
-      r.U64() != managed.directory_file_id() ||
-      r.Path() != package) {
+      (!proof_epoch && !Same(magic, kLegacyMagic))) {
     error = Error(std::errc::bad_message);
+    return {};
+  }
+  if (!ReadCanonicalBinding(r, managed, package, binding, error)) {
     return {};
   }
   auto out = std::make_unique<FreshProfileConEpoch::Reopened>();
@@ -539,8 +574,10 @@ std::vector<uint8_t> FreshProfileConEpoch::InitialAllocation::BindSignedHeader(
 
 struct FreshProfileConEpoch::Data {
   Source source;
+  std::shared_ptr<const fs::HostStorageSnapshotToken> metadata_account;
   std::shared_ptr<fs::ContentMutationOwner> owner;
   std::shared_ptr<fs::HostStorageRoot> header_reservation;
+  std::shared_ptr<const fs::HostStorageSnapshotToken> header_before;
   std::unique_ptr<fs::HostStorageContentSnapshot> snapshot;
   std::unique_ptr<fs::PreparedSnapshotPublication> prepared;
   fs::SnapshotPublicationReceipt failed;
@@ -549,6 +586,7 @@ struct FreshProfileConEpoch::Data {
   ~Data() {
     prepared.reset();
     snapshot.reset();
+    header_before.reset();
     if (header_reservation) {
       header_reservation->Retire();
       header_reservation->ReleaseRetiredSnapshotReservation();
@@ -564,25 +602,37 @@ FreshProfileConEpoch::~FreshProfileConEpoch() = default;
 const fs::SnapshotPublicationReceipt& FreshProfileConEpoch::receipt() const {
   return data_->prepared ? data_->prepared->receipt() : data_->failed;
 }
+std::error_code FreshProfileConEpoch::ValidateLegacyHeader(
+    std::span<const uint8_t> bytes, const std::filesystem::path& package) {
+  const auto expected = Profile(package);
+  return expected ? Legacy(bytes, *expected, package)
+                  : Error(std::errc::permission_denied);
+}
 std::unique_ptr<FreshProfileConEpoch> FreshProfileConEpoch::Prepare(
     Source source, const std::filesystem::path& physical_header,
     std::span<const uint8_t> metadata, uint64_t declared,
     const ConsoleSigningIdentity& signer, std::error_code& error,
     const std::atomic<bool>* canceled) {
+  return Prepare(std::move(source), physical_header, metadata, declared, signer,
+                 error, canceled, nullptr);
+}
+std::unique_ptr<FreshProfileConEpoch::Data>
+FreshProfileConEpoch::ReserveColdHeader(
+    Source source, const std::filesystem::path& physical_header,
+    std::shared_ptr<const fs::HostStorageSnapshotToken> metadata_account,
+    std::error_code& error) {
   error.clear();
   if (global_critical_region::is_held_by_current_thread() || !source.volume ||
       source.volume->error() || !source.volume->identity() ||
       !source.volume->mutations() || !source.volume->recovery() ||
       !source.members || !source.members->base() ||
       !source.members->base()->directory_identity() ||
-      metadata.size() != sizeof(vfs::XContentMetadata)) {
+      (metadata_account &&
+       (metadata_account->root() != source.members->base() ||
+        !metadata_account->exists() ||
+        !xe::utf8::equal_case(
+            metadata_account->relative().generic_string(), "Account")))) {
     error = Error(std::errc::invalid_argument);
-    return {};
-  }
-  fs::FileInfo declaration{};
-  declaration.create_timestamp = declaration.write_timestamp = declared;
-  if (!vfs::StfsSnapshotMetadata::FromFileInfo("declared", declaration,
-                                               error)) {
     return {};
   }
   auto expected = Profile(source.package);
@@ -608,11 +658,10 @@ std::unique_ptr<FreshProfileConEpoch> FreshProfileConEpoch::Prepare(
   }
   auto data = std::make_unique<Data>();
   data->source = std::move(source);
+  data->metadata_account = std::move(metadata_account);
   data->owner = owner;
   owner->active_.fetch_add(1, std::memory_order_acq_rel);
   data->active = true;
-  // Existing-only repair: unlike the ordinary create producer, this admission
-  // must not create missing Headers directories while classifying a before.
   using Mutations = fs::ContentMutationOwner;
   auto before = owner->CaptureMetadata(
       Mutations::Kind::kHeader, data->source.package, physical_header, error,
@@ -621,10 +670,6 @@ std::unique_ptr<FreshProfileConEpoch> FreshProfileConEpoch::Prepare(
     return {};
   }
   const auto& target = before->relative();
-  error = Legacy(before->bytes(), *expected, data->source.package);
-  if (error) {
-    return {};
-  }
   auto parent = owner->content_->Subroot(target.parent_path(), false, error);
   if (!parent) {
     return {};
@@ -657,8 +702,40 @@ std::unique_ptr<FreshProfileConEpoch> FreshProfileConEpoch::Prepare(
     }
     return {};
   }
+  data->header_before = std::move(local);
+  return data;
+}
+
+std::unique_ptr<FreshProfileConEpoch> FreshProfileConEpoch::Prepare(
+    Source source, const std::filesystem::path& physical_header,
+    std::span<const uint8_t> metadata, uint64_t declared,
+    const ConsoleSigningIdentity& signer, std::error_code& error,
+    const std::atomic<bool>* canceled,
+    std::shared_ptr<const fs::HostStorageSnapshotToken> metadata_account) {
+  error.clear();
+  if (metadata.size() != sizeof(vfs::XContentMetadata)) {
+    error = Error(std::errc::invalid_argument);
+    return {};
+  }
+  fs::FileInfo declaration{};
+  declaration.create_timestamp = declaration.write_timestamp = declared;
+  if (!vfs::StfsSnapshotMetadata::FromFileInfo("declared", declaration,
+                                               error)) {
+    return {};
+  }
+  auto data = ReserveColdHeader(std::move(source), physical_header,
+                               std::move(metadata_account), error);
+  if (!data) {
+    return {};
+  }
+  const auto expected = Profile(data->source.package);
+  const auto& before = data->header_before;
+  error = Legacy(before->bytes(), *expected, data->source.package);
+  if (error) {
+    return {};
+  }
   data->snapshot = data->source.members->CaptureContentSnapshotForCM(
-      *owner->content_, data->source.package, error);
+      *data->owner->content_, data->source.package, error);
   if (!data->snapshot) {
     return {};
   }
@@ -740,7 +817,7 @@ std::unique_ptr<FreshProfileConEpoch> FreshProfileConEpoch::Prepare(
   // Stage+exact old Header backup precede publication. No profile file copies,
   // Account mutation, guest completion or native control grant are performed.
   data->prepared = fs::SnapshotPublisher::Prepare(
-      *data->source.volume->recovery(), local, intended, canceled);
+      *data->source.volume->recovery(), before, intended, canceled);
   if (!data->prepared) {
     error = Error(std::errc::not_enough_memory);
     return {};
@@ -749,6 +826,66 @@ std::unique_ptr<FreshProfileConEpoch> FreshProfileConEpoch::Prepare(
   return std::unique_ptr<FreshProfileConEpoch>(
       new FreshProfileConEpoch(std::move(data)));
 }
+
+std::unique_ptr<FreshProfileConEpoch> FreshProfileConEpoch::PrepareCopied(
+    Source source, std::shared_ptr<const fs::HostStorageSnapshotToken> header,
+    std::span<const uint8_t> trusted, std::error_code& error) {
+  if (!header || !header->exists()) {
+    error = Error(std::errc::invalid_argument);
+    return {};
+  }
+  auto data = ReserveColdHeader(std::move(source), header->relative(), {}, error);
+  if (!data) {
+    return {};
+  }
+  const auto& before = data->header_before;
+  const auto bytes = before->bytes();
+  if (header->root() != data->owner->content_ ||
+      before->info().file_id != header->info().file_id ||
+      before->info().filesystem_id != header->info().filesystem_id ||
+      !Same(bytes, header->bytes()) || bytes.size() < kAligned + 32 ||
+      !HasCanonicalProofMarker(bytes) || con::NativeHeaderAlignedSize(bytes) != kAligned) {
+    error = Error(std::errc::bad_message);
+    return {};
+  }
+
+  data->snapshot = data->source.members->CaptureContentSnapshotForCM(
+      *data->owner->content_, data->source.package, error);
+  if (!data->snapshot) {
+    return {};
+  }
+  const auto& managed = *data->source.volume->identity();
+  const auto expected = Profile(data->source.package);
+  // A relocated profile must prove the complete member tree against the
+  // signed native root. A valid tail checksum alone does not authenticate it.
+  if (!DecodeCanonical(bytes, managed, data->source.package, *expected,
+                       *data->snapshot, trusted, error, CanonicalBinding::kCopied)) {
+    return {};
+  }
+
+  Writer binding;
+  binding.Blob(managed.uuid());
+  binding.U64(managed.content_epoch());
+  binding.U64(managed.directory_file_id());
+  std::vector<uint8_t> intended(bytes.begin(), bytes.end());
+  std::ranges::copy(binding.bytes, intended.begin() + kMapBindingOffset);
+  const auto tail = std::span(intended).subspan(kAligned, intended.size() - kAligned - 32);
+  const auto digest = wire::Digest(tail, error);
+  if (error) {
+    return {};
+  }
+  std::ranges::copy(digest, intended.end() - digest.size());
+  data->prepared = fs::SnapshotPublisher::Prepare(
+      *data->source.volume->recovery(), before, intended);
+  if (!data->prepared) {
+    error = Error(std::errc::not_enough_memory);
+    return {};
+  }
+  error = data->prepared->receipt().error;
+  return std::unique_ptr<FreshProfileConEpoch>(
+      new FreshProfileConEpoch(std::move(data)));
+}
+
 fs::SnapshotPublicationReceipt FreshProfileConEpoch::Commit(
     const std::atomic<bool>* canceled) {
   if (global_critical_region::is_held_by_current_thread()) {
@@ -769,6 +906,22 @@ fs::SnapshotPublicationReceipt FreshProfileConEpoch::Commit(
     auto failed = receipt();
     failed.error = error;
     return failed;
+  }
+  // A concurrent Account edit can change the name used by the native factory.
+  // Join the authenticated input to the existing full-member commit guard so
+  // an otherwise valid replacement Header cannot describe an older Account.
+  if (const auto& before = data_->metadata_account) {
+    const bool present = std::ranges::any_of(guard->tokens(), [&](const auto& member) {
+      return member->relative() == before->relative() && member->exists() &&
+             member->info().filesystem_id == before->info().filesystem_id &&
+             member->info().file_id == before->info().file_id &&
+             Same(member->bytes(), before->bytes());
+    });
+    if (!present) {
+      auto failed = receipt();
+      failed.error = Error(std::errc::state_not_recoverable);
+      return failed;
+    }
   }
   // The full actual tree membership and every immutable byte token remain
   // guarded until the SAME native Header rename and durability barrier finish.
@@ -1701,10 +1854,12 @@ FreshProfileConEpoch::ReadMetadataProof(std::span<const uint8_t> bytes,
   Reader r{bytes.subspan(kAligned,bytes.size()-kAligned-32)};
   const auto digest=wire::Digest(r.bytes,error);
   const auto magic = r.Take(8);
-  if(error || !Same(digest,bytes.last(32)) || !ProofMap(magic) ||
-      r.U32()!=vfs::StfsLogicalSnapshot::kLayoutVersion || !Same(r.Take(16),managed.uuid()) ||
-      r.U64()!=managed.content_epoch() || r.U64()!=managed.directory_file_id() || r.Path()!=package) {
-    error=Error(std::errc::bad_message);return {};
+  if (error || !Same(digest, bytes.last(32)) || !ProofMap(magic)) {
+    error = Error(std::errc::bad_message);
+    return {};
+  }
+  if (!ReadCanonicalBinding(r, managed, package, CanonicalBinding::kCurrent, error)) {
+    return {};
   }
   r.U64(); // Global declaration is provenance, NEVER synthetic root birth.
   const auto count=r.U32(),legacy_bytes=r.U32();const auto legacy=r.Take(legacy_bytes);

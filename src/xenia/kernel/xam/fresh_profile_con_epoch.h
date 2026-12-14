@@ -255,6 +255,8 @@ class FreshProfileConEpoch final {
     std::shared_ptr<filesystem::SnapshotPublicationSet> members;
     std::filesystem::path package;
   };
+  static std::error_code ValidateLegacyHeader(
+      std::span<const uint8_t>, const std::filesystem::path& package);
   // Cold repair/reopen take the exact relative Header coordinate already
   // resolved on this source. Validate it against the package role and the
   // retained root before capturing it. These paths only use existing files.
@@ -263,6 +265,18 @@ class FreshProfileConEpoch final {
       std::span<const uint8_t> actual_complete_native_metadata,
       uint64_t declared_new_creation_filetime, const ConsoleSigningIdentity&,
       std::error_code&, const std::atomic<bool>* canceled = nullptr);
+  static std::unique_ptr<FreshProfileConEpoch> Prepare(
+      Source, const std::filesystem::path& physical_header,
+      std::span<const uint8_t> actual_complete_native_metadata,
+      uint64_t declared_new_creation_filetime, const ConsoleSigningIdentity&,
+      std::error_code&, const std::atomic<bool>* canceled,
+      std::shared_ptr<const filesystem::HostStorageSnapshotToken> metadata_account);
+  // Adopt an authentic copy into the selected volume. Only the host binding
+  // in the canonical tail changes. The signed native Header and members stay
+  // byte-identical, and the source Header remains in recovery.
+  static std::unique_ptr<FreshProfileConEpoch> PrepareCopied(
+      Source, std::shared_ptr<const filesystem::HostStorageSnapshotToken> header,
+      std::span<const uint8_t> trusted_public_certificate, std::error_code&);
   static std::unique_ptr<Reopened> Open(
       Source, const std::filesystem::path& physical_header,
       std::span<const uint8_t> trusted_public_certificate, std::error_code&);
@@ -286,6 +300,10 @@ class FreshProfileConEpoch final {
       const filesystem::ManagedDeviceIdentity&,const std::filesystem::path&,
       std::error_code&);
   struct Data;
+  static std::unique_ptr<Data> ReserveColdHeader(
+      Source, const std::filesystem::path& physical_header,
+      std::shared_ptr<const filesystem::HostStorageSnapshotToken> metadata_account,
+      std::error_code&);
   explicit FreshProfileConEpoch(std::unique_ptr<Data>);
   std::unique_ptr<Data> data_;
 };

@@ -31,6 +31,7 @@
 #include "xenia/kernel/xam/xam_state.h"
 #include "xenia/kernel/xam/xam_content_device.h"
 #include "xenia/vfs/devices/host_path_device.h"
+#include "xenia/vfs/host_storage_errors.h"
 #include <set>
 #include "xenia/base/xdbf_view.h"
 
@@ -346,6 +347,11 @@ ProfileManager::ProfileManager(KernelState* kernel_state,
 void ProfileManager::InitializeProfiles() { InitializeProfiles(nullptr); }
 
 void ProfileManager::InitializeProfiles(const ProfileRelaunchRoster* relaunch) {
+  InitializeProfiles(relaunch, false);
+}
+
+void ProfileManager::InitializeProfiles(const ProfileRelaunchRoster* relaunch,
+                                        bool local_only) {
   std::error_code error;
   const auto expected = CaptureRosterExpected(error);
   if (error) {
@@ -401,7 +407,9 @@ void ProfileManager::InitializeProfiles(const ProfileRelaunchRoster* relaunch) {
           if (!source || !source->available || !source->profile_writable) {
             XELOGW("Remembered profile source {} is unavailable",
                    configured_sources[slot]);
-            return;
+            if (!local_only) { return; }
+            desired.xuids[slot] = 0;
+            continue;
           }
           desired.origins[slot] =
               ProfileRosterSelectionOrigin{source->source.device_id,
@@ -410,6 +418,31 @@ void ProfileManager::InitializeProfiles(const ProfileRelaunchRoster* relaunch) {
                                            {}};
         }
       }
+    }
+  }
+  if (local_only) {
+    // The resident Dashboard can start signed out. Keep the remembered
+    // selection and the Account intact when its Live logon is unavailable.
+    for (size_t slot = 0; slot < desired.xuids.size(); ++slot) {
+      if (!desired.xuids[slot]) { continue; }
+      auto& origin = desired.origins[slot];
+      std::error_code discovery_error;
+      const auto account = CaptureCachedAccount(desired.xuids[slot], discovery_error);
+      const bool known_origin = account &&
+          (!origin || (origin->device_id == account->device_id() &&
+                       origin->source_id == account->source_id() &&
+                       origin->source_generation == account->source_generation()));
+      if (!known_origin || account->account().IsLiveEnabled()) {
+        desired.xuids[slot] = 0;
+        origin.reset();
+        continue;
+      }
+      if (!origin) {
+        origin = ProfileRosterSelectionOrigin{account->device_id(),
+            account->source_id(), account->source_generation(), {}};
+      }
+      origin->original_account_row =
+          NativeLogonAccountInputs::EncodeExpectedRow(*account);
     }
   }
   const auto result = AdoptRoster(desired, expected);
@@ -1143,8 +1176,11 @@ bool ProfileManager::DismountProfileInternal(std::string_view mount_path,
   if (xe::global_critical_region::is_held_by_current_thread()) {
     return false;
   }
-  if(roster && (!roster->data_ || roster->data_->manager!=account_commit_gate_ ||
-      expected_read || edit))return false;
+  if ((expected_read && edit) ||
+      (roster && (!roster->data_ || roster->data_->manager != account_commit_gate_ ||
+                  expected_read || edit))) {
+    return false;
+  }
   // Keep native directory/device/transaction destructors outside both guards.
   ProfileRosterMountTicket::Data::Resources retired_roster;
   std::shared_ptr<const ProfileGpdPendingMutation> observed_pending;
@@ -1153,8 +1189,7 @@ bool ProfileManager::DismountProfileInternal(std::string_view mount_path,
   std::shared_ptr<vfs::Device> detached;
   decltype(profile_mounts_)::node_type retired_mount;
   decltype(account_identities_)::node_type retired_account;
-  std::unique_lock lock(profile_mount_mutex_, std::try_to_lock);
-  if (!lock.owns_lock() || mount_path.empty()) {
+  if (mount_path.empty()) {
     return false;
   }
   std::string path(mount_path);
@@ -1162,6 +1197,44 @@ bool ProfileManager::DismountProfileInternal(std::string_view mount_path,
     path += ':';
   }
   const auto key = xe::utf8::lower_ascii(path);
+  auto global = xe::global_critical_region::AcquireDeferred();
+  std::unique_lock lock(profile_mount_mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    return false;
+  }
+  if (expected_read) {
+    for (;;) {
+      const auto found_read = profile_mounts_.find(key);
+      if (found_read == profile_mounts_.end() || !expected_read->use.expired() ||
+          expected_read->mount_generation != found_read->second.mount_generation) {
+        return false;
+      }
+      auto& mount = found_read->second;
+      auto* read_link = &mount.read_head;
+      while (*read_link && *read_link != expected_read) {
+        read_link = &(*read_link)->next;
+      }
+      if (!*read_link || !mount.read_references) {
+        return false;
+      }
+      if (mount.references || mount.read_references > 1) {
+        *read_link = expected_read->next;
+        --mount.read_references;
+        return true;
+      }
+      if (global.owns_lock()) {
+        break;
+      }
+      // The final reader withdraws the registered VFS device. Join the
+      // namespace before taking the PM lock again, as mount admission does,
+      // then revalidate the exact reader and generation.
+      lock.unlock();
+      global.lock();
+      if (!lock.try_lock()) {
+        return false;
+      }
+    }
+  }
   const auto found = profile_mounts_.find(key);
   if(roster) {
     const auto& stamp=*roster->data_;
@@ -1197,7 +1270,7 @@ bool ProfileManager::DismountProfileInternal(std::string_view mount_path,
         kernel_state_->file_system()->AcquireDevice(old.device->mount_path())==old.device)return false;
     discharge_roster();return true;
   }
-  if (edit && (expected_read || !edit->mounted || !edit->mount_generation ||
+  if (edit && (!edit->mounted || !edit->mount_generation ||
       !edit->device || !edit->view)) { return false; }
   const bool same_edit = !edit || (found != profile_mounts_.end() &&
       found->second.xuid == edit->xuid &&
@@ -1218,19 +1291,7 @@ bool ProfileManager::DismountProfileInternal(std::string_view mount_path,
   }
   if (found == profile_mounts_.end()) { return false; }
   auto& held = found->second;
-  std::shared_ptr<ProfileReadMountNode>* read_link = nullptr;
-  if (expected_read) {
-    if (!expected_read->use.expired() ||
-        expected_read->mount_generation != held.mount_generation) { return false; }
-    read_link = &held.read_head;
-    while (*read_link && *read_link != expected_read) { read_link = &(*read_link)->next; }
-    if (!*read_link || !held.read_references) { return false; }
-    if (held.references || held.read_references > 1) {
-      *read_link = expected_read->next;
-      --held.read_references;
-      return true;
-    }
-  } else if(roster) {
+  if (roster) {
     if(!held.references || !held.roster_references || held.roster_references>held.references)return false;
     auto global=xe::global_critical_region::TryAcquire();
     if(!global.owns_lock() || !held.device || held.device->storage()!=held.view)return false;
@@ -1239,7 +1300,7 @@ bool ProfileManager::DismountProfileInternal(std::string_view mount_path,
     if(held.references>1 || held.read_references) {
       --held.references;--held.roster_references;discharge_roster();return true;
     }
-  } else {
+  } else if (!expected_read) {
     // A generic/editor release owns only its own ordinary reference. It may
     // never consume the last ref reserved for one of the opaque roster tickets.
     if (!held.references || held.references<=held.roster_references) { return false; }
@@ -1282,8 +1343,7 @@ bool ProfileManager::DismountProfileInternal(std::string_view mount_path,
       if (!owner->second->writes_drained()) { return false; }
     }
   }
-  auto global = xe::global_critical_region::TryAcquire();
-  if (!global.owns_lock()) {
+  if (!global.owns_lock() && !global.try_lock()) {
     return false;
   }
   retiring_device = held.device;
@@ -1337,8 +1397,8 @@ bool ProfileManager::DismountProfileInternal(std::string_view mount_path,
   }
   if(roster) {--held.references;--held.roster_references;discharge_roster();}
   retired_mount = profile_mounts_.extract(found);
-  global.unlock();
   lock.unlock();
+  global.unlock();
   if (detached) { detached->Retire(); }
   return true;
 }
@@ -2911,6 +2971,59 @@ ProfileManager::CaptureDurableAccount(uint64_t xuid, std::error_code& error) {
   return identity ? ProfileAccountSnapshot::Load(std::move(identity), error)
                   : nullptr;
 }
+bool ProfileManager::WithNativeProfileReadMount(
+    uint32_t device_id, uint64_t xuid,
+    const std::function<void(const ContentSourceState&,
+        const std::shared_ptr<const ProfileSettingsReadUse>&)>& read) {
+  if (!device_id || !xuid || !read ||
+      global_critical_region::is_held_by_current_thread()) {
+    return false;
+  }
+  auto use = account_commit_gate_->Acquire();
+  if (!use) {
+    return false;
+  }
+  const auto source = content_manager_.sources().WritableSource(device_id);
+  if (!source || !source->profile_writable || !source->storage ||
+      !source->volume || source->source.kind != ContentSourceKind::kManaged) {
+    return false;
+  }
+  std::shared_ptr<const ProfileSettingsReadUse> read_use = std::make_shared<ProfileSettingsReadUse>(
+      settings_read_lifetime_, account_commit_gate_);
+  auto read_node = std::make_shared<ProfileReadMountNode>();
+  read_node->use = read_use;
+  const auto mount = fmt::format(kDefaultMountFormat, xuid) + ':';
+  if (!MountProfileInternal(xuid, mount, read_node, &*source)) {
+    return false;
+  }
+  auto release = [&](ProfileReadMountNode*) noexcept {
+    read_use.reset();
+    if (!read_node->use.expired()) {
+      return;
+    }
+    try {
+      DismountProfileInternal(mount, read_node);
+    } catch (const std::bad_alloc&) {
+      // The ordinary reaper can release this exact expired node later.
+    }
+  };
+  const std::unique_ptr<ProfileReadMountNode, decltype(release)>
+      retained(read_node.get(), release);
+  read(*source, read_use);
+  return true;
+}
+
+X_STATUS ProfileManager::RepairLegacyProfileForNativeRead(
+    const ContentSourceState& source, uint64_t xuid,
+    const LegacyProfileMetadataProducer& produce) {
+  std::error_code error;
+  const auto account = CaptureDurableAccount(xuid, error);
+  if (!account) {
+    return error ? vfs::HostStorageError(error) : X_STATUS_UNSUCCESSFUL;
+  }
+  return content_manager_.RepairLegacyProfileForNativeRead(source, *account, produce);
+}
+
 std::shared_ptr<const NativeLogonAccountInputs>
 ProfileManager::PrepareNativeLogonAccounts(std::error_code& error) {
   error.clear();
@@ -3400,7 +3513,6 @@ std::error_code ProfileManager::DeleteProfileContent(const ContentSourceState& s
   if (xe::global_critical_region::is_held_by_current_thread()) { return std::make_error_code(std::errc::device_or_resource_busy); }
   auto use = account_commit_gate_->Acquire();
   if (!use) { return std::make_error_code(std::errc::operation_canceled); }
-  ReapReleasedProfileReads();
   auto deletion = std::make_shared<ProfileDeletionReservation>();
   deletion->owner = this; deletion->xuid = xuid; deletion->relative = relative;
   deletion->source = std::make_shared<const ContentSourceState>(source);

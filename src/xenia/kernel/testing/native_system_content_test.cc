@@ -186,6 +186,7 @@ TEST_CASE("Avatar catalog documents prerequisites without enabling its routes",
   size_t package_manager = 0;
   size_t profile_creation = 0;
   size_t profile_sync = 0;
+  size_t profile_account = 0;
   size_t request_workspace = 0;
   for (const auto& profile : NativeSystemUiPublicProfiles()) {
     REQUIRE(ordinals.insert(uint16_t(profile.call)).second);
@@ -236,6 +237,25 @@ TEST_CASE("Avatar catalog documents prerequisites without enabling its routes",
       CHECK_FALSE(NativeSystemUiPublicArgumentsValid(profile.call, invalid));
       continue;
     }
+    if (profile.family == NativeSystemPublicFamily::kProfileAccount) {
+      ++profile_account;
+      CHECK(profile.call == NativeSystemUiPublicCall::kProfileLoadAccount);
+      CHECK(profile.ExportAddress() == 0x816DB020);
+      CHECK(profile.code_size == 0x58);
+      CHECK(profile.uint64_register_mask == (1u << 1));
+      REQUIRE(NativeSystemPublicFamilyRouteEnabled(profile.family));
+      const std::array<uint64_t, 3> hdd{1, 0xE000000000000123, 0x70001004};
+      CHECK(NativeSystemUiPublicArgumentsValid(profile.call, hdd));
+      auto invalid = hdd;
+      invalid[2] = 0x170001004;
+      CHECK_FALSE(NativeSystemUiPublicArgumentsValid(profile.call, invalid));
+      invalid[2] = 0x70001002;
+      CHECK_FALSE(NativeSystemUiPublicArgumentsValid(profile.call, invalid));
+      invalid[2] = hdd[2];
+      invalid[0] = 0x100000003;
+      CHECK_FALSE(NativeSystemUiPublicArgumentsValid(profile.call, invalid));
+      continue;
+    }
     if (profile.family == NativeSystemPublicFamily::kImageCodec) {
       CHECK((profile.call == NativeSystemUiPublicCall::kPngDecode ||
              profile.call == NativeSystemUiPublicCall::kPngEncodeEx));
@@ -279,6 +299,7 @@ TEST_CASE("Avatar catalog documents prerequisites without enabling its routes",
   CHECK(package_manager == 1);
   CHECK(profile_creation == 2);
   CHECK(profile_sync == 1);
+  CHECK(profile_account == 1);
   CHECK(request_workspace == 1);
   CHECK(notifications == 6);
 
